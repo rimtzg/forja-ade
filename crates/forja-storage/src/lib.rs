@@ -31,6 +31,18 @@ pub struct ChatSessionRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessageRecord {
+    pub id: String,
+    pub session_id: String,
+    pub sender: String,
+    pub role: String,
+    pub content: String,
+    pub tool_calls_json: Option<String>,
+    pub tool_results_json: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionWorktreeRecord {
     pub id: String,
     pub session_id: String,
@@ -179,6 +191,81 @@ impl Storage {
         Ok(())
     }
 
+    /// Lista las sesiones de chat de un workspace ordenadas por actualización reciente.
+    pub async fn list_chat_sessions(
+        &self,
+        workspace_id: &str,
+    ) -> anyhow::Result<Vec<ChatSessionRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, title, parent_session_id
+             FROM chat_sessions WHERE workspace_id = ? ORDER BY updated_at DESC, rowid DESC",
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| ChatSessionRecord {
+                id: r.get("id"),
+                workspace_id: r.get("workspace_id"),
+                title: r.get("title"),
+                parent_session_id: r.get("parent_session_id"),
+            })
+            .collect())
+    }
+
+    /// Inserta un mensaje en una sesión de chat y actualiza `updated_at` de la sesión.
+    pub async fn append_chat_message(&self, msg: &ChatMessageRecord) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO chat_messages (id, session_id, sender, role, content, tool_calls_json, tool_results_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&msg.id)
+        .bind(&msg.session_id)
+        .bind(&msg.sender)
+        .bind(&msg.role)
+        .bind(&msg.content)
+        .bind(&msg.tool_calls_json)
+        .bind(&msg.tool_results_json)
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query("UPDATE chat_sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+            .bind(&msg.session_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Lista todos los mensajes de una sesión de chat en orden cronológico de inserción.
+    pub async fn list_chat_messages(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<ChatMessageRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, session_id, sender, role, content, tool_calls_json, tool_results_json, CAST(created_at AS TEXT) AS created_at
+             FROM chat_messages WHERE session_id = ? ORDER BY rowid ASC",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| ChatMessageRecord {
+                id: r.get("id"),
+                session_id: r.get("session_id"),
+                sender: r.get("sender"),
+                role: r.get("role"),
+                content: r.get("content"),
+                tool_calls_json: r.get("tool_calls_json"),
+                tool_results_json: r.get("tool_results_json"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
     /// Registra un worktree asociado a una sesión de chat.
     pub async fn record_session_worktree(
         &self,
@@ -315,5 +402,60 @@ mod tests {
         storage.delete_workspace("ws-1").await.unwrap();
         assert!(storage.list_workspaces().await.unwrap().is_empty());
         assert!(storage.list_session_worktrees("sess-1").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn chat_sessions_branching_and_message_history() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        let layout = WorkspaceLayout::default_for_workspace("WS", "/tmp/ws");
+        storage
+            .upsert_workspace("ws-1", "WS", "/tmp/ws/.forja/workspace.json", &layout)
+            .await
+            .unwrap();
+
+        storage
+            .create_chat_session("sess-root", "ws-1", "Sesión principal", None)
+            .await
+            .unwrap();
+        storage
+            .create_chat_session("sess-branch", "ws-1", "Rama refactor", Some("sess-root"))
+            .await
+            .unwrap();
+
+        storage
+            .append_chat_message(&ChatMessageRecord {
+                id: "m1".into(),
+                session_id: "sess-root".into(),
+                sender: "user".into(),
+                role: "user".into(),
+                content: "Analiza el proyecto".into(),
+                tool_calls_json: None,
+                tool_results_json: None,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+        storage
+            .append_chat_message(&ChatMessageRecord {
+                id: "m2".into(),
+                session_id: "sess-root".into(),
+                sender: "claude".into(),
+                role: "assistant".into(),
+                content: "Plan listo".into(),
+                tool_calls_json: Some("[]".into()),
+                tool_results_json: None,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let sessions = storage.list_chat_sessions("ws-1").await.unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.iter().any(|s| s.parent_session_id.as_deref() == Some("sess-root")));
+
+        let msgs = storage.list_chat_messages("sess-root").await.unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].content, "Analiza el proyecto");
+        assert_eq!(msgs[1].role, "assistant");
     }
 }

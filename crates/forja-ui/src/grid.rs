@@ -7,7 +7,7 @@ use gpui_kit::component::button::*;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::*;
 use gpui_kit::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -94,6 +94,8 @@ pub struct TilingGridView {
     target_window_id: Uuid,
     is_main_window: bool,
     terminal_focus_handles: HashMap<Uuid, FocusHandle>,
+    file_manager_scroll_handles: HashMap<Uuid, ScrollHandle>,
+    pending_scroll_to_right: HashSet<Uuid>,
     selected_process_id: Option<String>,
     next_tool_counter: usize,
     status_message: String,
@@ -136,6 +138,8 @@ impl TilingGridView {
             target_window_id,
             is_main_window,
             terminal_focus_handles: HashMap::new(),
+            file_manager_scroll_handles: HashMap::new(),
+            pending_scroll_to_right: HashSet::new(),
             selected_process_id,
             next_tool_counter: 0,
             status_message: if is_main_window {
@@ -260,6 +264,14 @@ impl TilingGridView {
         let theme = cx.theme().clone();
         let active_path = PathBuf::from(&current_path);
         let columns = build_miller_columns(&self.state.workspace_root, &active_path);
+        let scroll_handle = self
+            .file_manager_scroll_handles
+            .entry(cell_id)
+            .or_insert_with(ScrollHandle::new)
+            .clone();
+        if self.pending_scroll_to_right.remove(&cell_id) && !columns.is_empty() {
+            scroll_handle.scroll_to_item(columns.len() - 1);
+        }
 
         let header = div()
             .h_flex()
@@ -299,12 +311,13 @@ impl TilingGridView {
                     .unwrap_or(&entry.path)
                     .to_string_lossy()
                     .into_owned();
+                let is_dir = entry.is_dir;
                 let drag_payload = DraggedFile {
                     path: entry.path.clone(),
                     name: entry.name.clone(),
-                    is_dir: entry.is_dir,
+                    is_dir,
                 };
-                let icon = if entry.is_dir { "▸ 📁" } else { "  📄" };
+                let icon = if is_dir { "▸ 📁" } else { "  📄" };
 
                 let row = div()
                     .id(ElementId::Name(
@@ -331,6 +344,9 @@ impl TilingGridView {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let target = rel_path.clone();
+                        if is_dir {
+                            this.pending_scroll_to_right.insert(cell_id);
+                        }
                         this.mutate_layout(format!("Abierto: {target}"), cx, |layout| {
                             layout.set_file_manager_path(cell_id, tab_index, target)
                         });
@@ -373,6 +389,7 @@ impl TilingGridView {
             .child(
                 div()
                     .id(ElementId::Name(format!("fm-scroll-{cell_id}").into()))
+                    .track_scroll(&scroll_handle)
                     .h_flex()
                     .flex_1()
                     .size_full()
