@@ -158,9 +158,207 @@ impl WorkspaceLayout {
         Err(ForjaError::LayoutNodeNotFound(cell_id))
     }
 
+    /// Selecciona una pestaña por índice dentro de la celda indicada.
+    pub fn select_tab(&mut self, cell_id: Uuid, index: usize) -> Result<()> {
+        for window in self.windows_mut() {
+            for col in &mut window.columns {
+                if let Some(cell) = col.cells.iter_mut().find(|c| c.id == cell_id) {
+                    if index < cell.tabs.len() {
+                        cell.active_tab_index = index;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(cell_id))
+    }
+
+    /// Cierra la pestaña indicada. Si la celda queda vacía y no es la última de `main_window`, la colapsa.
+    pub fn close_tab(&mut self, cell_id: Uuid, index: usize) -> Result<()> {
+        let total_main_cells: usize = self.main_window.columns.iter().map(|c| c.cells.len()).sum();
+        let in_main = self
+            .main_window
+            .columns
+            .iter()
+            .any(|c| c.cells.iter().any(|cell| cell.id == cell_id));
+
+        for window in self.windows_mut() {
+            for col_idx in 0..window.columns.len() {
+                if let Some(cell_idx) = window.columns[col_idx]
+                    .cells
+                    .iter()
+                    .position(|c| c.id == cell_id)
+                {
+                    let cell = &mut window.columns[col_idx].cells[cell_idx];
+                    if index >= cell.tabs.len() {
+                        return Ok(());
+                    }
+                    if cell.tabs.len() == 1 && in_main && total_main_cells <= 1 {
+                        return Ok(());
+                    }
+                    cell.tabs.remove(index);
+                    if cell.tabs.is_empty() {
+                        window.columns[col_idx].cells.remove(cell_idx);
+                        if window.columns[col_idx].cells.is_empty() {
+                            window.columns.remove(col_idx);
+                        }
+                    } else if cell.active_tab_index >= cell.tabs.len() {
+                        cell.active_tab_index = cell.tabs.len() - 1;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(cell_id))
+    }
+
+    /// Elimina una celda si no es la última de `main_window`, colapsando la columna si queda vacía.
+    pub fn close_cell(&mut self, cell_id: Uuid) -> Result<()> {
+        let total_main_cells: usize = self.main_window.columns.iter().map(|c| c.cells.len()).sum();
+        let in_main = self
+            .main_window
+            .columns
+            .iter()
+            .any(|c| c.cells.iter().any(|cell| cell.id == cell_id));
+        if in_main && total_main_cells <= 1 {
+            return Ok(());
+        }
+
+        for window in self.windows_mut() {
+            for col_idx in 0..window.columns.len() {
+                if let Some(cell_idx) = window.columns[col_idx]
+                    .cells
+                    .iter()
+                    .position(|c| c.id == cell_id)
+                {
+                    window.columns[col_idx].cells.remove(cell_idx);
+                    if window.columns[col_idx].cells.is_empty() {
+                        window.columns.remove(col_idx);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(cell_id))
+    }
+
+    /// Ajusta el peso horizontal de una columna (clamped a `0.2..=5.0`).
+    pub fn adjust_column_weight(&mut self, column_id: Uuid, delta: f32) -> Result<()> {
+        for window in self.windows_mut() {
+            if let Some(col) = window.columns.iter_mut().find(|c| c.id == column_id) {
+                col.width_weight = (col.width_weight + delta).clamp(0.2, 5.0);
+                return Ok(());
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(column_id))
+    }
+
+    /// Ajusta el peso vertical de una celda (clamped a `0.2..=5.0`).
+    pub fn adjust_cell_weight(&mut self, cell_id: Uuid, delta: f32) -> Result<()> {
+        for window in self.windows_mut() {
+            for col in &mut window.columns {
+                if let Some(cell) = col.cells.iter_mut().find(|c| c.id == cell_id) {
+                    cell.height_weight = (cell.height_weight + delta).clamp(0.2, 5.0);
+                    return Ok(());
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(cell_id))
+    }
+
+    /// Devuelve `(columnas, celdas, pestañas)` de `main_window`.
+    pub fn window_stats(&self) -> (usize, usize, usize) {
+        let cols = self.main_window.columns.len();
+        let cells: usize = self.main_window.columns.iter().map(|c| c.cells.len()).sum();
+        let tabs: usize = self
+            .main_window
+            .columns
+            .iter()
+            .flat_map(|c| &c.cells)
+            .map(|cell| cell.tabs.len())
+            .sum();
+        (cols, cells, tabs)
+    }
+
     fn windows_mut(&mut self) -> impl Iterator<Item = &mut WindowNode> {
         std::iter::once(&mut self.main_window).chain(self.detached_windows.iter_mut())
     }
+}
+
+impl ToolTab {
+    pub fn display_title(&self) -> String {
+        match self {
+            Self::Chat { .. } => "Chat".into(),
+            Self::MarkdownEditor { path, .. } => format!("MD: {}", short_name(path)),
+            Self::CodeEditor { path, .. } => short_name(path),
+            Self::GitVisual { repository_id } => format!("Git: {repository_id}"),
+            Self::Terminal { title, .. } => title.clone(),
+            Self::ProcessOrchestrator { .. } => "Procesos".into(),
+            Self::ChromiumBrowser { debug_port, .. } => format!("Browser :{debug_port}"),
+            Self::MobileEmulator { platform, .. } => format!("Mobile ({platform})"),
+            Self::FileManager { .. } => "Archivos".into(),
+            Self::DatabaseClient { connection_id } => format!("DB: {connection_id}"),
+            Self::DockerManager => "Docker".into(),
+            Self::MediaPdfViewer { path } => format!("Media: {}", short_name(path)),
+            Self::RestClient { .. } => "REST Client".into(),
+        }
+    }
+
+    pub fn badge(&self) -> &'static str {
+        match self {
+            Self::Chat { .. } => "AGENT",
+            Self::MarkdownEditor { .. } => "MARKDOWN",
+            Self::CodeEditor { .. } => "CODE",
+            Self::GitVisual { .. } => "GIT",
+            Self::Terminal { .. } => "PTY",
+            Self::ProcessOrchestrator { .. } => "MPROCS",
+            Self::ChromiumBrowser { .. } => "CDP PANEL",
+            Self::MobileEmulator { .. } => "MOBILE",
+            Self::FileManager { .. } => "FILES",
+            Self::DatabaseClient { .. } => "DATA",
+            Self::DockerManager => "DOCKER",
+            Self::MediaPdfViewer { .. } => "MEDIA",
+            Self::RestClient { .. } => "HTTP",
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Chat { session_id } => format!("Sesión de chat: {session_id}"),
+            Self::MarkdownEditor { path, mode } => format!("Archivo: {path} (modo {mode:?})"),
+            Self::CodeEditor { path, cursor_line } => match cursor_line {
+                Some(line) => format!("Archivo: {path} (línea {line})"),
+                None => format!("Archivo: {path}"),
+            },
+            Self::GitVisual { repository_id } => format!("Repositorio Git: {repository_id}"),
+            Self::Terminal { pty_id, title } => format!("Terminal PTY '{title}' ({pty_id})"),
+            Self::ProcessOrchestrator { workspace_id } => {
+                format!("Orquestador de procesos del workspace '{workspace_id}'")
+            }
+            Self::ChromiumBrowser { url, debug_port } => {
+                format!("Panel de control/red/consola CDP en :{debug_port} -> {url}")
+            }
+            Self::MobileEmulator { device_id, platform } => {
+                format!("Emulador {platform}: {device_id}")
+            }
+            Self::FileManager { current_path } => format!("Directorio activo: {current_path}"),
+            Self::DatabaseClient { connection_id } => format!("Conexión de BD: {connection_id}"),
+            Self::DockerManager => "Orquestador de contenedores Docker/Compose".into(),
+            Self::MediaPdfViewer { path } => format!("Visualizador multimedia/PDF: {path}"),
+            Self::RestClient { active_collection_id } => match active_collection_id {
+                Some(id) => format!("Colección REST activa: {id}"),
+                None => "Cliente HTTP/REST listo".into(),
+            },
+        }
+    }
+}
+
+fn short_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.to_string())
 }
 
 #[cfg(test)]
@@ -202,5 +400,38 @@ mod tests {
         let json = serde_json::to_string(&layout).unwrap();
         let restored: WorkspaceLayout = serde_json::from_str(&json).unwrap();
         assert_eq!(layout, restored);
+    }
+
+    #[test]
+    fn select_close_and_weight_adjustments() {
+        let mut layout = WorkspaceLayout::default_for_workspace("Forja Test", "/tmp/repo");
+        let col_id = layout.main_window.columns[0].id;
+        let cell_id = layout.main_window.columns[0].cells[0].id;
+
+        // No debe cerrar la única pestaña de la única celda
+        layout.close_tab(cell_id, 0).unwrap();
+        assert_eq!(layout.window_stats(), (1, 1, 1));
+
+        let new_col = layout
+            .split_column(col_id, ToolTab::DockerManager)
+            .unwrap();
+        let new_cell = layout.main_window.columns[1].cells[0].id;
+        layout
+            .add_tab(new_cell, ToolTab::RestClient { active_collection_id: None })
+            .unwrap();
+        assert_eq!(layout.window_stats(), (2, 2, 3));
+
+        layout.select_tab(new_cell, 0).unwrap();
+        assert_eq!(layout.main_window.columns[1].cells[0].active_tab_index, 0);
+
+        layout.adjust_column_weight(new_col, 1.0).unwrap();
+        assert!(layout.main_window.columns[1].width_weight > 1.0);
+        layout.adjust_cell_weight(new_cell, -10.0).unwrap();
+        assert_eq!(layout.main_window.columns[1].cells[0].height_weight, 0.2);
+
+        // Cerrar todas las pestañas de la segunda celda colapsa la celda y la columna
+        layout.close_tab(new_cell, 1).unwrap();
+        layout.close_tab(new_cell, 0).unwrap();
+        assert_eq!(layout.window_stats(), (1, 1, 1));
     }
 }
