@@ -8,7 +8,7 @@ Entorno de desarrollo agéntico (*Agentic Development Environment*) de código a
 forja-ade/
 ├── Cargo.toml
 └── crates/
-    ├── forja-core/      # Layout Tiling Grid, configuración JSON, puertos, git worktrees y permisos
+    ├── forja-core/      # Layout Tiling Grid, i18n, configuración JSON, puertos, git worktrees y permisos
     ├── forja-storage/   # Persistencia SQLite (migraciones, workspaces, chat, worktrees)
     ├── forja-agents/    # Trait AgentProvider, CliAgentAdapter y OrchestratorDispatcher paralelo
     ├── forja-tools/     # Terminal PTY (portable-pty), orquestador mprocs y Miller Columns
@@ -29,6 +29,7 @@ forja-ade/
   - **Parte 2.2:** Interfaz interactiva de **Chat Agéntico y Planificador** (`PlanFirst`/`Direct`, selector de proveedor, streaming en vivo, tarjetas de aprobación de permisos y ramificación de sesiones).
   - **Parte 2.3:** **Editor de código estilo Sublime Text** (`tree-sitter`, números de línea, minimapa interactivo, *Go to Line* `Cmd/Ctrl+G`, *Find & Replace* `Cmd/Ctrl+F` y guardado explícito `Cmd/Ctrl+S`).
   - **Parte 2.4:** **Editor/lector Markdown estilo StackEdit** (barra de formato, modos `Raw` / `Split` / `Preview`, *scroll sync*) y **comparador visual de diffs** (*Inline* y *Side-by-Side*).
+  - **Pulido de UX e Internacionalización:** menús nativos del sistema (`Forja ADE` / `Ventana` con selector de apariencia `Sistema`/`Claro`/`Oscuro` y detección automática del tema del SO / `Tools`), localización automática en inglés/español (`i18n` con `sys-locale`), reordenamiento y arrastre de pestañas intra-grid y entre ventanas, divisores redimensionables y atajos `Cmd/Ctrl+W` y `Cmd/Ctrl+Q`.
 - **Siguiente — Fase 3:** Servidor MCP interno (`forja-mcp-bridge`), Cliente REST/HTTP, controlador Chromium CDP (`chromiumoxide`) y cliente Git visual de 3 paneles con *Squash & Merge*.
 
 ## Requisitos y Comandos

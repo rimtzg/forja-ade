@@ -1,3 +1,5 @@
+use forja_core::{Locale, TextKey, t};
+
 /// Modo de visualización del comparador de diferencias.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiffViewMode {
@@ -16,11 +18,11 @@ impl DiffViewMode {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, locale: Locale) -> &'static str {
         match self {
-            Self::Off => "Diff: Off",
-            Self::Inline => "Diff: Inline",
-            Self::Split => "Diff: Split",
+            Self::Off => t(locale, TextKey::DiffOff),
+            Self::Inline => t(locale, TextKey::DiffInline),
+            Self::Split => t(locale, TextKey::DiffSplit),
         }
     }
 }

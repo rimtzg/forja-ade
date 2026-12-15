@@ -5,6 +5,10 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "Forja-ADE"
+path = "src/main.rs"
+
 [dependencies]
 forja-core.workspace = true
 forja-storage.workspace = true

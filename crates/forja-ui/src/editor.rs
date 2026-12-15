@@ -1,3 +1,4 @@
+use forja_core::{Locale, TextKey, t};
 use gpui_kit::component::input::{EditorState, InputState, Position};
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
@@ -86,6 +87,7 @@ impl CodeEditorBuffer {
         workspace_root: &Path,
         rel_path: &str,
         initial_line: Option<usize>,
+        locale: Locale,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -116,11 +118,14 @@ impl CodeEditorBuffer {
             st
         });
 
-        let goto_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Línea (ej. 42)"));
-        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Buscar..."));
-        let replace_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Reemplazar con..."));
+        let goto_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(locale, TextKey::PlaceholderGoToLine))
+        });
+        let find_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t(locale, TextKey::PlaceholderFind)));
+        let replace_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(locale, TextKey::PlaceholderReplace))
+        });
 
         Self {
             path: full_path,

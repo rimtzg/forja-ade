@@ -5,7 +5,9 @@ use crate::diff::{
 use crate::editor::{CodeEditorBuffer, build_minimap_bars};
 use crate::markdown::MarkdownBuffer;
 use forja_agents::ExecutionMode;
-use forja_core::{GridCellNode, MarkdownViewMode, ToolTab, WorkspaceLayout};
+use forja_core::{
+    ColumnInsertEdge, GridCellNode, Locale, MarkdownViewMode, TextKey, ToolTab, WorkspaceLayout, t,
+};
 use forja_storage::Storage;
 use forja_tools::{
     ProcessOrchestrator, ProcessStatus, PtyManager, build_miller_columns, quote_shell_path,
@@ -23,6 +25,131 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
+
+gpui_kit::actions!(forja, [QuitApp, CloseActiveTab, ResetLayoutAction, ReattachWindowAction]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppearancePreference {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(gpui_kit::Action, Clone, PartialEq)]
+#[action(namespace = forja, no_json)]
+pub struct SetAppearanceAction {
+    pub preference: AppearancePreference,
+}
+
+/// Aplica la preferencia de apariencia (`Sistema`, `Claro` u `Oscuro`) al tema global de `gpui-kit`.
+pub fn apply_appearance(
+    preference: AppearancePreference,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    match preference {
+        AppearancePreference::System => Theme::sync_system_appearance(window, cx),
+        AppearancePreference::Light => Theme::change(ThemeMode::Light, window, cx),
+        AppearancePreference::Dark => Theme::change(ThemeMode::Dark, window, cx),
+    }
+}
+
+#[derive(gpui_kit::Action, Clone, PartialEq)]
+#[action(namespace = forja, no_json)]
+pub struct OpenToolAction {
+    pub tool: ToolKind,
+    pub placement: ToolPlacement,
+}
+
+/// Construye la barra de menú nativa del sistema para Forja ADE en el idioma activo.
+pub fn build_app_menus(locale: Locale, appearance: AppearancePreference) -> Vec<Menu> {
+    let mut tool_items: Vec<MenuItem> = ToolKind::ALL
+        .iter()
+        .map(|&tool| {
+            MenuItem::submenu(Menu {
+                name: tool.menu_label(locale).into(),
+                items: vec![
+                    MenuItem::action(
+                        t(locale, TextKey::MenuOpenActiveTab),
+                        OpenToolAction {
+                            tool,
+                            placement: ToolPlacement::ActiveTab,
+                        },
+                    ),
+                    MenuItem::action(
+                        t(locale, TextKey::MenuColumnLeft),
+                        OpenToolAction {
+                            tool,
+                            placement: ToolPlacement::ColumnLeft,
+                        },
+                    ),
+                    MenuItem::action(
+                        t(locale, TextKey::MenuRowBelow),
+                        OpenToolAction {
+                            tool,
+                            placement: ToolPlacement::RowBelow,
+                        },
+                    ),
+                    MenuItem::action(
+                        t(locale, TextKey::MenuColumnRight),
+                        OpenToolAction {
+                            tool,
+                            placement: ToolPlacement::ColumnRight,
+                        },
+                    ),
+                ],
+                disabled: false,
+            })
+        })
+        .collect();
+    tool_items.push(MenuItem::separator());
+    tool_items.push(MenuItem::action(
+        t(locale, TextKey::MenuResetLayout),
+        ResetLayoutAction,
+    ));
+
+    vec![
+        Menu {
+            name: "Forja ADE".into(),
+            items: vec![MenuItem::action(t(locale, TextKey::MenuQuit), QuitApp)],
+            disabled: false,
+        },
+        Menu {
+            name: t(locale, TextKey::MenuWindow).into(),
+            items: vec![
+                MenuItem::action(t(locale, TextKey::MenuCloseTab), CloseActiveTab),
+                MenuItem::action(t(locale, TextKey::MenuReattachWindow), ReattachWindowAction),
+                MenuItem::separator(),
+                MenuItem::submenu(Menu {
+                    name: t(locale, TextKey::MenuAppearance).into(),
+                    items: [
+                        (AppearancePreference::System, TextKey::MenuAppearanceSystem),
+                        (AppearancePreference::Light, TextKey::MenuAppearanceLight),
+                        (AppearancePreference::Dark, TextKey::MenuAppearanceDark),
+                    ]
+                    .into_iter()
+                    .map(|(pref, key)| {
+                        let base = t(locale, key);
+                        let label = if appearance == pref {
+                            format!("✓ {base}")
+                        } else {
+                            base.to_string()
+                        };
+                        MenuItem::action(label, SetAppearanceAction { preference: pref })
+                    })
+                    .collect(),
+                    disabled: false,
+                }),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: t(locale, TextKey::MenuTools).into(),
+            items: tool_items,
+            disabled: false,
+        },
+    ]
+}
 
 /// Payload arrastrado desde el gestor de archivos Miller Columns hacia cualquier celda o terminal.
 #[derive(Clone)]
@@ -57,9 +184,162 @@ impl Render for DraggedFilePreview {
     }
 }
 
+/// Payload arrastrado al mover una pestaña de herramienta entre celdas del *Tiling Grid*.
+#[derive(Clone)]
+pub struct DraggedTab {
+    pub source_cell_id: Uuid,
+    pub tab_index: usize,
+    pub title: String,
+    pub tab: ToolTab,
+}
+
+struct DraggedTabPreview {
+    title: String,
+}
+
+impl Render for DraggedTabPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(theme.primary)
+            .bg(theme.secondary)
+            .text_color(theme.foreground)
+            .text_xs()
+            .child(format!("⇄ {}", self.title))
+    }
+}
+
+/// Posición donde abrir una herramienta respecto al grid activo.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToolPlacement {
+    ActiveTab,
+    ColumnLeft,
+    RowBelow,
+    ColumnRight,
+}
+
+/// Catálogo de herramientas nativas disponibles desde el menú del sistema.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToolKind {
+    Chat,
+    FileManager,
+    Terminal,
+    ProcessOrchestrator,
+    CodeEditor,
+    MarkdownEditor,
+    GitVisual,
+    ChromiumBrowser,
+    RestClient,
+    DatabaseClient,
+    DockerManager,
+    MobileEmulator,
+    MediaPdfViewer,
+}
+
+impl ToolKind {
+    const ALL: [Self; 13] = [
+        Self::Chat,
+        Self::FileManager,
+        Self::Terminal,
+        Self::ProcessOrchestrator,
+        Self::CodeEditor,
+        Self::MarkdownEditor,
+        Self::GitVisual,
+        Self::ChromiumBrowser,
+        Self::RestClient,
+        Self::DatabaseClient,
+        Self::DockerManager,
+        Self::MobileEmulator,
+        Self::MediaPdfViewer,
+    ];
+
+    fn menu_label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Chat => t(locale, TextKey::ToolChat),
+            Self::FileManager => t(locale, TextKey::ToolFiles),
+            Self::Terminal => t(locale, TextKey::ToolTerminal),
+            Self::ProcessOrchestrator => t(locale, TextKey::ToolProcesses),
+            Self::CodeEditor => t(locale, TextKey::ToolCodeEditor),
+            Self::MarkdownEditor => t(locale, TextKey::ToolMarkdown),
+            Self::GitVisual => t(locale, TextKey::ToolGitVisual),
+            Self::ChromiumBrowser => t(locale, TextKey::ToolBrowserCdp),
+            Self::RestClient => t(locale, TextKey::ToolRestClient),
+            Self::DatabaseClient => t(locale, TextKey::ToolDatabase),
+            Self::DockerManager => t(locale, TextKey::ToolDocker),
+            Self::MobileEmulator => t(locale, TextKey::ToolMobile),
+            Self::MediaPdfViewer => t(locale, TextKey::ToolMediaPdf),
+        }
+    }
+
+    fn into_tab(self, workspace_id: &str) -> ToolTab {
+        match self {
+            Self::Chat => ToolTab::Chat {
+                session_id: Uuid::new_v4(),
+            },
+            Self::FileManager => ToolTab::FileManager {
+                current_path: ".".into(),
+            },
+            Self::Terminal => ToolTab::Terminal {
+                pty_id: Uuid::new_v4(),
+                title: "zsh".into(),
+            },
+            Self::ProcessOrchestrator => ToolTab::ProcessOrchestrator {
+                workspace_id: workspace_id.to_string(),
+            },
+            Self::CodeEditor => ToolTab::CodeEditor {
+                path: "Cargo.toml".into(),
+                cursor_line: Some(1),
+            },
+            Self::MarkdownEditor => ToolTab::MarkdownEditor {
+                path: "README.md".into(),
+                mode: MarkdownViewMode::Split,
+            },
+            Self::GitVisual => ToolTab::GitVisual {
+                repository_id: "forja-ade".into(),
+            },
+            Self::ChromiumBrowser => ToolTab::ChromiumBrowser {
+                url: "http://localhost:3000".into(),
+                debug_port: 9222,
+            },
+            Self::RestClient => ToolTab::RestClient {
+                active_collection_id: None,
+            },
+            Self::DatabaseClient => ToolTab::DatabaseClient {
+                connection_id: "postgres-dev".into(),
+            },
+            Self::DockerManager => ToolTab::DockerManager,
+            Self::MobileEmulator => ToolTab::MobileEmulator {
+                device_id: "pixel-8".into(),
+                platform: "Android".into(),
+            },
+            Self::MediaPdfViewer => ToolTab::MediaPdfViewer {
+                path: "docs/diagram.png".into(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResizeAxis {
+    Column { left_id: Uuid, right_id: Uuid },
+    Cell { top_id: Uuid, bottom_id: Uuid },
+}
+
+#[derive(Clone, Copy)]
+struct ActiveResize {
+    axis: ResizeAxis,
+    last_mouse_pos: Point<Pixels>,
+}
+
 /// Estado compartido entre la ventana principal y las ventanas desacopladas del workspace.
 #[derive(Clone)]
 pub struct SharedAppState {
+    pub locale: Locale,
+    pub appearance_preference: Arc<Mutex<AppearancePreference>>,
     pub workspace_id: String,
     pub workspace_name: String,
     pub workspace_root: PathBuf,
@@ -71,6 +351,7 @@ pub struct SharedAppState {
     pub pty_manager: Arc<PtyManager>,
     pub orchestrator: Arc<ProcessOrchestrator>,
     pub chat_hub: Arc<ChatHub>,
+    pub cross_window_drag_tab: Arc<Mutex<Option<(PathBuf, DraggedTab)>>>,
 }
 
 /// Abre una ventana nativa GPUI para `target_window_id` (principal o desacoplada).
@@ -86,15 +367,52 @@ pub fn open_window_for_state(
         size(px(860.0), px(580.0))
     };
 
+    let locale = state.locale;
     gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None, win_size, cx,
             ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(
+                    if is_main_window {
+                        "Forja ADE"
+                    } else {
+                        t(locale, TextKey::WindowDetachedTitle)
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            }),
             ..WindowOptions::default()
         },
         cx,
-        move |_, cx| cx.new(|cx| TilingGridView::new(state, target_window_id, is_main_window, cx)),
+        move |window, cx| {
+            let initial_pref = *state
+                .appearance_preference
+                .lock()
+                .expect("mutex appearance envenenado");
+            if initial_pref == AppearancePreference::System {
+                apply_appearance(initial_pref, Some(window), cx);
+            }
+            let appearance_pref = Arc::clone(&state.appearance_preference);
+            window
+                .observe_window_appearance(move |window, cx| {
+                    let pref = *appearance_pref
+                        .lock()
+                        .expect("mutex appearance envenenado");
+                    if pref == AppearancePreference::System {
+                        apply_appearance(pref, Some(window), cx);
+                    }
+                })
+                .detach();
+
+            let view =
+                cx.new(|cx| TilingGridView::new(state, target_window_id, is_main_window, cx));
+            let focus_handle = view.read(cx).root_focus_handle.clone();
+            window.focus(&focus_handle, cx);
+            view
+        },
     )
     .detach_and_log_err(cx);
 }
@@ -104,6 +422,8 @@ pub struct TilingGridView {
     state: SharedAppState,
     target_window_id: Uuid,
     is_main_window: bool,
+    root_focus_handle: FocusHandle,
+    active_cell_id: Option<Uuid>,
     terminal_focus_handles: HashMap<Uuid, FocusHandle>,
     file_manager_scroll_handles: HashMap<Uuid, ScrollHandle>,
     pending_scroll_to_right: HashSet<Uuid>,
@@ -112,7 +432,7 @@ pub struct TilingGridView {
     markdown_editors: HashMap<(Uuid, String), MarkdownBuffer>,
     diff_modes: HashMap<(Uuid, String), DiffViewMode>,
     selected_process_id: Option<String>,
-    next_tool_counter: usize,
+    active_resize: Option<ActiveResize>,
     status_message: String,
 }
 
@@ -124,6 +444,14 @@ impl TilingGridView {
         cx: &mut Context<Self>,
     ) -> Self {
         let selected_process_id = state.orchestrator.snapshot().first().map(|p| p.id.clone());
+        let initial_active_cell = state
+            .layout
+            .lock()
+            .expect("mutex layout envenenado")
+            .window_by_id(target_window_id)
+            .and_then(|w| w.columns.first())
+            .and_then(|c| c.cells.first())
+            .map(|cell| cell.id);
 
         let pty_bg = Arc::clone(&state.pty_manager);
         let orch_bg = Arc::clone(&state.orchestrator);
@@ -151,10 +479,17 @@ impl TilingGridView {
         })
         .detach();
 
+        let initial_status = if is_main_window {
+            t(state.locale, TextKey::StatusLayoutLoaded)
+        } else {
+            t(state.locale, TextKey::StatusDetachedWindow)
+        };
         Self {
             state,
             target_window_id,
             is_main_window,
+            root_focus_handle: cx.focus_handle(),
+            active_cell_id: initial_active_cell,
             terminal_focus_handles: HashMap::new(),
             file_manager_scroll_handles: HashMap::new(),
             pending_scroll_to_right: HashSet::new(),
@@ -163,12 +498,8 @@ impl TilingGridView {
             markdown_editors: HashMap::new(),
             diff_modes: HashMap::new(),
             selected_process_id,
-            next_tool_counter: 0,
-            status_message: if is_main_window {
-                "Layout cargado desde SQLite".into()
-            } else {
-                "Ventana desacoplada".into()
-            },
+            active_resize: None,
+            status_message: initial_status.into(),
         }
     }
 
@@ -211,47 +542,6 @@ impl TilingGridView {
         layout
     }
 
-    fn next_sample_tab(&mut self) -> ToolTab {
-        let idx = self.next_tool_counter;
-        self.next_tool_counter += 1;
-        match idx % 10 {
-            0 => ToolTab::Terminal {
-                pty_id: Uuid::new_v4(),
-                title: format!("zsh-{}", idx + 1),
-            },
-            1 => ToolTab::FileManager {
-                current_path: ".".into(),
-            },
-            2 => ToolTab::ProcessOrchestrator {
-                workspace_id: self.state.workspace_id.clone(),
-            },
-            3 => ToolTab::Chat {
-                session_id: Uuid::new_v4(),
-            },
-            4 => ToolTab::CodeEditor {
-                path: "crates/forja-core/src/layout.rs".into(),
-                cursor_line: Some(1),
-            },
-            5 => ToolTab::MarkdownEditor {
-                path: "README.md".into(),
-                mode: MarkdownViewMode::Split,
-            },
-            6 => ToolTab::GitVisual {
-                repository_id: "forja-ade".into(),
-            },
-            7 => ToolTab::ChromiumBrowser {
-                url: "http://localhost:3000".into(),
-                debug_port: 9222,
-            },
-            8 => ToolTab::RestClient {
-                active_collection_id: None,
-            },
-            _ => ToolTab::DatabaseClient {
-                connection_id: "postgres-dev".into(),
-            },
-        }
-    }
-
     fn persist_snapshot(&mut self, layout_snapshot: WorkspaceLayout, label: impl Into<String>, cx: &mut Context<Self>) {
         self.state.layout_revision.fetch_add(1, Ordering::Relaxed);
         let storage = self.state.storage.clone();
@@ -261,6 +551,103 @@ impl TilingGridView {
         });
         self.status_message = label.into();
         cx.notify();
+    }
+
+    fn open_tool_relative_to_active(
+        &mut self,
+        tab: ToolTab,
+        placement: ToolPlacement,
+        cx: &mut Context<Self>,
+    ) {
+        let target_window_id = self.target_window_id;
+        let preferred_cell = self.active_cell_id;
+        let title = tab.display_title();
+
+        let new_active = self.mutate_layout(format!("Tool abierto: {title}"), cx, |layout| {
+            let win = layout
+                .window_by_id(target_window_id)
+                .ok_or(forja_core::ForjaError::LayoutNodeNotFound(target_window_id))?;
+
+            let (col_id, cell_id) = preferred_cell
+                .and_then(|cid| {
+                    win.columns.iter().find_map(|c| {
+                        c.cells
+                            .iter()
+                            .find(|cell| cell.id == cid)
+                            .map(|cell| (c.id, cell.id))
+                    })
+                })
+                .or_else(|| {
+                    win.columns
+                        .first()
+                        .and_then(|c| c.cells.first().map(|cell| (c.id, cell.id)))
+                })
+                .ok_or(forja_core::ForjaError::LayoutNodeNotFound(target_window_id))?;
+
+            match placement {
+                ToolPlacement::ActiveTab => {
+                    layout.add_tab(cell_id, tab)?;
+                    Ok(cell_id)
+                }
+                ToolPlacement::ColumnLeft => {
+                    let new_col_id = layout.split_column_left(col_id, tab)?;
+                    let new_cell = layout
+                        .window_by_id(target_window_id)
+                        .and_then(|w| w.columns.iter().find(|c| c.id == new_col_id))
+                        .and_then(|c| c.cells.first())
+                        .map(|c| c.id)
+                        .unwrap_or(cell_id);
+                    Ok(new_cell)
+                }
+                ToolPlacement::RowBelow => layout.split_cell(cell_id, tab),
+                ToolPlacement::ColumnRight => {
+                    let new_col_id = layout.split_column(col_id, tab)?;
+                    let new_cell = layout
+                        .window_by_id(target_window_id)
+                        .and_then(|w| w.columns.iter().find(|c| c.id == new_col_id))
+                        .and_then(|c| c.cells.first())
+                        .map(|c| c.id)
+                        .unwrap_or(cell_id);
+                    Ok(new_cell)
+                }
+            }
+        });
+
+        if let Some(cell_id) = new_active {
+            self.active_cell_id = Some(cell_id);
+        }
+        cx.notify();
+    }
+
+    fn open_tool_kind(
+        &mut self,
+        kind: ToolKind,
+        placement: ToolPlacement,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = kind.into_tab(&self.state.workspace_id);
+        self.open_tool_relative_to_active(tab, placement, cx);
+    }
+
+    fn reset_layout(&mut self, cx: &mut Context<Self>) {
+        if !self.is_main_window {
+            return;
+        }
+        let default_layout =
+            Self::default_demo_layout(&self.state.workspace_id, &self.state.workspace_name);
+        let new_main_id = default_layout.main_window.id;
+        self.target_window_id = new_main_id;
+        self.active_cell_id = default_layout
+            .main_window
+            .columns
+            .first()
+            .and_then(|c| c.cells.first())
+            .map(|c| c.id);
+        let reset_label = t(self.state.locale, TextKey::StatusLayoutReset);
+        self.mutate_layout(reset_label, cx, |layout| {
+            *layout = default_layout;
+            Ok(())
+        });
     }
 
     fn mutate_layout<F, R>(&mut self, label: impl Into<String>, cx: &mut Context<Self>, f: F) -> Option<R>
@@ -284,6 +671,307 @@ impl TilingGridView {
                 None
             }
             _ => None,
+        }
+    }
+
+    fn cleanup_tab_state(&mut self, cell_id: Uuid, tab: &ToolTab) {
+        match tab {
+            ToolTab::Terminal { pty_id, .. } => {
+                self.state.pty_manager.remove(*pty_id);
+                self.terminal_focus_handles.remove(pty_id);
+            }
+            ToolTab::CodeEditor { path, .. } => {
+                self.code_editors.remove(&(cell_id, path.clone()));
+                self.diff_modes.remove(&(cell_id, path.clone()));
+            }
+            ToolTab::MarkdownEditor { path, .. } => {
+                self.markdown_editors.remove(&(cell_id, path.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    fn close_tab_in_window(
+        &mut self,
+        cell_id: Uuid,
+        tab_idx: usize,
+        status_label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (tab_to_close, is_last_tab_in_window) = {
+            let guard = self.state.layout.lock().expect("mutex layout envenenado");
+            let Some(win) = guard.window_by_id(self.target_window_id) else {
+                return;
+            };
+            let Some(cell) = win
+                .columns
+                .iter()
+                .flat_map(|c| &c.cells)
+                .find(|cell| cell.id == cell_id)
+            else {
+                return;
+            };
+            let tab = cell.tabs.get(tab_idx).cloned();
+            let total_tabs: usize = win.columns.iter().flat_map(|c| &c.cells).map(|c| c.tabs.len()).sum();
+            (tab, total_tabs <= 1)
+        };
+
+        if is_last_tab_in_window {
+            if !self.is_main_window {
+                let win_id = self.target_window_id;
+                if self
+                    .mutate_layout("Ventana desacoplada cerrada", cx, |layout| {
+                        layout.close_detached_window(win_id)
+                    })
+                    .is_some()
+                {
+                    if let Some(tab) = tab_to_close {
+                        self.cleanup_tab_state(cell_id, &tab);
+                    }
+                    window.remove_window();
+                }
+            } else {
+                if let Some(tab) = tab_to_close {
+                    self.cleanup_tab_state(cell_id, &tab);
+                }
+                window.remove_window();
+            }
+            return;
+        }
+
+        if let Some(tab) = tab_to_close {
+            self.cleanup_tab_state(cell_id, &tab);
+        }
+        if self
+            .mutate_layout(status_label, cx, |layout| {
+                layout.close_tab(cell_id, tab_idx)
+            })
+            .is_some()
+        {
+            let next_active_cell = {
+                let guard = self.state.layout.lock().expect("mutex layout envenenado");
+                guard.window_by_id(self.target_window_id).and_then(|win| {
+                    let cell_still_exists = win
+                        .columns
+                        .iter()
+                        .flat_map(|c| &c.cells)
+                        .any(|c| c.id == cell_id);
+                    if cell_still_exists {
+                        None
+                    } else {
+                        win.columns
+                            .first()
+                            .and_then(|c| c.cells.first())
+                            .map(|c| Some(c.id))
+                    }
+                })
+            };
+            if let Some(next_id) = next_active_cell {
+                self.active_cell_id = next_id;
+                cx.notify();
+            }
+        }
+    }
+
+    fn close_active_tab_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = {
+            let guard = self.state.layout.lock().expect("mutex layout envenenado");
+            let Some(win) = guard.window_by_id(self.target_window_id) else {
+                return;
+            };
+            let cell = self
+                .active_cell_id
+                .and_then(|cid| {
+                    win.columns
+                        .iter()
+                        .flat_map(|c| &c.cells)
+                        .find(|cell| cell.id == cid)
+                })
+                .or_else(|| win.columns.first().and_then(|c| c.cells.first()));
+            cell.map(|cell| {
+                let idx = cell
+                    .active_tab_index
+                    .min(cell.tabs.len().saturating_sub(1));
+                (cell.id, idx)
+            })
+        };
+        let Some((target_cell, active_idx)) = target else {
+            return;
+        };
+        let close_label = t(self.state.locale, TextKey::StatusTabClosedShortcut);
+        self.close_tab_in_window(target_cell, active_idx, close_label, window, cx);
+    }
+
+    fn migrate_tab_state(&mut self, from_cell_id: Uuid, to_cell_id: Uuid, tab: &ToolTab) {
+        if from_cell_id == to_cell_id {
+            return;
+        }
+        match tab {
+            ToolTab::CodeEditor { path, .. } => {
+                let old_key = (from_cell_id, path.clone());
+                let new_key = (to_cell_id, path.clone());
+                if let Some(buf) = self.code_editors.remove(&old_key) {
+                    self.code_editors.insert(new_key.clone(), buf);
+                }
+                if let Some(mode) = self.diff_modes.remove(&old_key) {
+                    self.diff_modes.insert(new_key, mode);
+                }
+            }
+            ToolTab::MarkdownEditor { path, .. } => {
+                let old_key = (from_cell_id, path.clone());
+                let new_key = (to_cell_id, path.clone());
+                if let Some(buf) = self.markdown_editors.remove(&old_key) {
+                    self.markdown_editors.insert(new_key, buf);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_tab_drop(&mut self, dragged: &DraggedTab, target_cell_id: Uuid, cx: &mut Context<Self>) {
+        if dragged.source_cell_id == target_cell_id {
+            let tab_index = dragged.tab_index;
+            let title = dragged.title.clone();
+            self.active_cell_id = Some(target_cell_id);
+            self.mutate_layout(format!("Pestaña reordenada: {title}"), cx, |layout| {
+                layout.reorder_tab(target_cell_id, tab_index, usize::MAX)
+            });
+            return;
+        }
+        let source_cell_id = dragged.source_cell_id;
+        let tab_index = dragged.tab_index;
+        let title = dragged.title.clone();
+        let tab = dragged.tab.clone();
+        if self
+            .mutate_layout(format!("Pestaña movida: {title}"), cx, |layout| {
+                layout.move_tab(source_cell_id, tab_index, target_cell_id)
+            })
+            .is_some()
+        {
+            self.migrate_tab_state(source_cell_id, target_cell_id, &tab);
+        }
+    }
+
+    fn handle_tab_reorder_drop(
+        &mut self,
+        dragged: &DraggedTab,
+        target_cell_id: Uuid,
+        target_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if dragged.source_cell_id == target_cell_id {
+            if dragged.tab_index == target_index {
+                return;
+            }
+            let tab_index = dragged.tab_index;
+            let title = dragged.title.clone();
+            self.active_cell_id = Some(target_cell_id);
+            self.mutate_layout(format!("Pestaña reordenada: {title}"), cx, |layout| {
+                layout.reorder_tab(target_cell_id, tab_index, target_index)
+            });
+        } else {
+            self.handle_tab_drop(dragged, target_cell_id, cx);
+        }
+    }
+
+    fn handle_tab_edge_drop(
+        &mut self,
+        dragged: &DraggedTab,
+        edge: ColumnInsertEdge,
+        cx: &mut Context<Self>,
+    ) {
+        let source_cell_id = dragged.source_cell_id;
+        let tab_index = dragged.tab_index;
+        let title = dragged.title.clone();
+        let tab = dragged.tab.clone();
+        let target_window_id = self.target_window_id;
+        let side_label = match edge {
+            ColumnInsertEdge::Left => "izquierda",
+            ColumnInsertEdge::Right => "derecha",
+        };
+        if let Some(Some(new_cell_id)) = self.mutate_layout(
+            format!("Nueva columna a la {side_label}: {title}"),
+            cx,
+            |layout| layout.move_tab_to_new_column(source_cell_id, tab_index, target_window_id, edge),
+        ) {
+            self.migrate_tab_state(source_cell_id, new_cell_id, &tab);
+        }
+    }
+
+    fn handle_external_edge_drop(
+        &mut self,
+        external: &ExternalPaths,
+        edge: ColumnInsertEdge,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dragged_tab) =
+            consume_cross_window_tab(external, &self.state.cross_window_drag_tab)
+        {
+            self.handle_tab_edge_drop(&dragged_tab, edge, cx);
+        }
+    }
+
+    fn handle_tab_split_below_drop(
+        &mut self,
+        dragged: &DraggedTab,
+        target_cell_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let source_cell_id = dragged.source_cell_id;
+        let tab_index = dragged.tab_index;
+        let title = dragged.title.clone();
+        let tab = dragged.tab.clone();
+        if let Some(Some(new_cell_id)) = self.mutate_layout(
+            format!("Celda dividida abajo: {title}"),
+            cx,
+            |layout| layout.move_tab_to_split_cell_below(source_cell_id, tab_index, target_cell_id),
+        ) {
+            self.migrate_tab_state(source_cell_id, new_cell_id, &tab);
+        }
+    }
+
+    fn handle_external_split_below_drop(
+        &mut self,
+        external: &ExternalPaths,
+        target_cell_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dragged_tab) =
+            consume_cross_window_tab(external, &self.state.cross_window_drag_tab)
+        {
+            self.handle_tab_split_below_drop(&dragged_tab, target_cell_id, cx);
+        }
+    }
+
+    fn handle_external_drop(
+        &mut self,
+        external: &ExternalPaths,
+        target_cell_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dragged_tab) =
+            consume_cross_window_tab(external, &self.state.cross_window_drag_tab)
+        {
+            self.handle_tab_drop(&dragged_tab, target_cell_id, cx);
+            return;
+        }
+
+        for path in external.paths() {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("archivo")
+                .to_string();
+            let dragged = DraggedFile {
+                path: path.clone(),
+                name: name.clone(),
+                is_dir: path.is_dir(),
+            };
+            let tab = tool_tab_for_dropped_path(&this_root(&self.state.workspace_root), &dragged);
+            self.mutate_layout(format!("Abierto por Drop: {name}"), cx, |layout| {
+                layout.add_tab(target_cell_id, tab)
+            });
         }
     }
 
@@ -313,6 +1001,7 @@ impl TilingGridView {
             .h_flex()
             .items_center()
             .justify_between()
+            .gap_1()
             .px_2()
             .py_1()
             .border_b_1()
@@ -320,9 +1009,12 @@ impl TilingGridView {
             .bg(theme.secondary)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("Miller Columns · {current_path} (arrastra a Terminal o celda)")),
+                    .child(format!("📁 {current_path}")),
             )
             .child(
                 div()
@@ -334,7 +1026,7 @@ impl TilingGridView {
                             Button::new(ElementId::Name(format!("fm-open-{cell_id}").into()))
                                 .xsmall()
                                 .primary()
-                                .label("Abrir")
+                                .label(t(self.state.locale, TextKey::BtnOpen))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let dragged = DraggedFile {
                                         path: this.state.workspace_root.join(&active_path_for_open),
@@ -357,7 +1049,7 @@ impl TilingGridView {
                         Button::new(ElementId::Name(format!("fm-root-{cell_id}").into()))
                             .xsmall()
                             .ghost()
-                            .label("↑ Raíz")
+                            .label(t(self.state.locale, TextKey::BtnRoot))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mutate_layout("Directorio raíz", cx, |layout| {
                                     layout.set_file_manager_path(cell_id, tab_index, ".".into())
@@ -378,9 +1070,11 @@ impl TilingGridView {
                     .to_string_lossy()
                     .into_owned();
                 let is_dir = entry.is_dir;
+                let entry_path = entry.path.clone();
+                let entry_name = entry.name.clone();
                 let drag_payload = DraggedFile {
-                    path: entry.path.clone(),
-                    name: entry.name.clone(),
+                    path: entry_path.clone(),
+                    name: entry_name.clone(),
                     is_dir,
                 };
                 let icon = if is_dir { "▸ 📁" } else { "  📄" };
@@ -408,12 +1102,28 @@ impl TilingGridView {
                         theme.muted_foreground
                     })
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        if !is_dir && event.click_count() >= 2 {
+                            let dragged = DraggedFile {
+                                path: entry_path.clone(),
+                                name: entry_name.clone(),
+                                is_dir: false,
+                            };
+                            let tab = tool_tab_for_dropped_path(
+                                &this.state.workspace_root,
+                                &dragged,
+                            );
+                            let opened_name = entry_name.clone();
+                            this.mutate_layout(format!("Abierto: {opened_name}"), cx, |layout| {
+                                layout.add_tab(cell_id, tab)
+                            });
+                            return;
+                        }
                         let target = rel_path.clone();
                         if is_dir {
                             this.pending_scroll_to_right.insert(cell_id);
                         }
-                        this.mutate_layout(format!("Abierto: {target}"), cx, |layout| {
+                        this.mutate_layout(format!("Seleccionado: {target}"), cx, |layout| {
                             layout.set_file_manager_path(cell_id, tab_index, target)
                         });
                     }))
@@ -422,6 +1132,12 @@ impl TilingGridView {
                             label: dragged.name.clone(),
                             is_dir: dragged.is_dir,
                         })
+                    })
+                    .external_drag_payload::<DraggedFile>(|dragged, _, _| {
+                        Some(ExternalDragPayload::Files(FileDragPaths::new([(
+                            dragged.path.clone(),
+                            dragged.is_dir,
+                        )])))
                     })
                     .child(format!("{icon} {}", entry.name))
                     .into_any_element();
@@ -454,20 +1170,37 @@ impl TilingGridView {
             .child(header)
             .child(
                 div()
-                    .id(ElementId::Name(format!("fm-scroll-{cell_id}").into()))
-                    .track_scroll(&scroll_handle)
-                    .h_flex()
+                    .relative()
                     .flex_1()
                     .size_full()
                     .min_w_0()
                     .min_h_0()
-                    .overflow_x_scroll()
-                    .children(col_elements),
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("fm-scroll-{cell_id}").into()))
+                            .track_scroll(&scroll_handle)
+                            .h_flex()
+                            .size_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_x_scroll()
+                            .children(col_elements),
+                    )
+                    .child(
+                        gpui_kit::component::scroll::Scrollbar::horizontal(&scroll_handle)
+                            .id(ElementId::Name(format!("fm-hbar-{cell_id}").into()))
+                            .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                    ),
             )
             .into_any_element()
     }
 
-    fn render_terminal_body(&mut self, pty_id: Uuid, cx: &mut Context<Self>) -> AnyElement {
+    fn render_terminal_body(
+        &mut self,
+        cell_id: Uuid,
+        pty_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let focus_handle = self
             .terminal_focus_handles
@@ -504,6 +1237,7 @@ impl TilingGridView {
         let pty_clear = Arc::clone(&session);
         let pty_key = Arc::clone(&session);
         let pty_drop = Arc::clone(&session);
+        let pty_ext_drop = Arc::clone(&session);
         let focus_click = focus_handle.clone();
 
         let controls = div()
@@ -546,7 +1280,7 @@ impl TilingGridView {
                         Button::new(ElementId::Name(format!("pty-clear-{pty_id}").into()))
                             .xsmall()
                             .ghost()
-                            .label("Clear")
+                            .label(t(self.state.locale, TextKey::BtnClear))
                             .on_click(move |_, _, _| {
                                 pty_clear.clear();
                             }),
@@ -555,7 +1289,7 @@ impl TilingGridView {
                         Button::new(ElementId::Name(format!("pty-restart-{pty_id}").into()))
                             .xsmall()
                             .ghost()
-                            .label("Restart")
+                            .label(t(self.state.locale, TextKey::BtnRestart))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let _ = this
                                     .state
@@ -591,6 +1325,20 @@ impl TilingGridView {
                 let quoted = format!("{} ", quote_shell_path(&dragged.path));
                 let _ = pty_drop.write_bytes(quoted.as_bytes());
                 this.status_message = format!("Ruta inyectada en terminal: {}", dragged.name);
+                cx.notify();
+            }))
+            .on_drop(cx.listener(move |this, external: &ExternalPaths, _, cx| {
+                if let Some(dragged_tab) =
+                    consume_cross_window_tab(external, &this.state.cross_window_drag_tab)
+                {
+                    this.handle_tab_drop(&dragged_tab, cell_id, cx);
+                    return;
+                }
+                for path in external.paths() {
+                    let quoted = format!("{} ", quote_shell_path(path));
+                    let _ = pty_ext_drop.write_bytes(quoted.as_bytes());
+                }
+                this.status_message = "Ruta inyectada en terminal".into();
                 cx.notify();
             }))
             .child(output_text);
@@ -681,7 +1429,11 @@ impl TilingGridView {
                             ))
                             .xsmall()
                             .ghost()
-                            .label(if is_running { "Stop" } else { "Start" })
+                            .label(if is_running {
+                                t(self.state.locale, TextKey::BtnStop)
+                            } else {
+                                t(self.state.locale, TextKey::BtnStart)
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 let orch = Arc::clone(&this.state.orchestrator);
@@ -730,8 +1482,9 @@ impl TilingGridView {
                 let tail_start = proc.logs.len().saturating_sub(60);
                 let log_text = if proc.logs.is_empty() {
                     format!(
-                        "$ {}\n(sin logs todavía — pulsa Start para ejecutar)",
-                        proc.command
+                        "$ {}\n{}",
+                        proc.command,
+                        t(self.state.locale, TextKey::ProcessEmptyHint)
                     )
                 } else {
                     proc.logs[tail_start..].join("\n")
@@ -766,7 +1519,10 @@ impl TilingGridView {
                             .child(log_text),
                     )
             }
-            None => div().flex_1().p_4().child("No hay procesos configurados"),
+            None => div()
+                .flex_1()
+                .p_4()
+                .child(t(self.state.locale, TextKey::ProcessNoneConfigured)),
         };
 
         div()
@@ -806,13 +1562,13 @@ impl TilingGridView {
         );
         let snap = self.state.chat_hub.snapshot(session_id);
 
+        let locale = self.state.locale;
         let input_entity = self
             .chat_inputs
             .entry(session_id)
             .or_insert_with(|| {
                 cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder("Escribe una instrucción o pregunta para el agente...")
+                    InputState::new(window, cx).placeholder(t(locale, TextKey::PlaceholderChat))
                 })
             })
             .clone();
@@ -892,7 +1648,7 @@ impl TilingGridView {
                         Button::new(ElementId::Name(format!("chat-branch-{session_id}").into()))
                             .xsmall()
                             .ghost()
-                            .label("⑂ Ramificar")
+                            .label(t(locale, TextKey::BtnBranch))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let child_id = this.state.chat_hub.branch_session(
                                     session_id,
@@ -916,7 +1672,7 @@ impl TilingGridView {
                     .bg(theme.secondary)
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Inicia una conversación con el agente. Prueba escribir un plan o incluir `git push` para validar la tarjeta de permisos.")
+                    .child(t(locale, TextKey::ChatEmptyHint))
                     .into_any_element(),
             );
         } else {
@@ -928,7 +1684,7 @@ impl TilingGridView {
                     theme.background
                 };
                 let role_label = if is_user {
-                    "Tú".to_string()
+                    t(locale, TextKey::ChatYou).to_string()
                 } else {
                     msg.sender.clone()
                 };
@@ -967,7 +1723,7 @@ impl TilingGridView {
                         .bg(theme.secondary)
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(format!("Razonamiento: {}", snap.streaming_thinking))
+                        .child(format!("{} {}", t(locale, TextKey::ChatThinking), snap.streaming_thinking))
                         .into_any_element(),
                 );
             }
@@ -1007,11 +1763,16 @@ impl TilingGridView {
                             .text_color(theme.foreground)
                             .child(match &perm.target_path {
                                 Some(p) => format!(
-                                    "Permiso requerido: {} ({})",
+                                    "{} {} ({})",
+                                    t(locale, TextKey::ChatPermissionRequired),
                                     perm.action_description,
                                     p.display()
                                 ),
-                                None => format!("Permiso requerido: {}", perm.action_description),
+                                None => format!(
+                                    "{} {}",
+                                    t(locale, TextKey::ChatPermissionRequired),
+                                    perm.action_description
+                                ),
                             }),
                     )
                     .child(
@@ -1022,7 +1783,7 @@ impl TilingGridView {
                                 Button::new(ElementId::Name(format!("perm-allow-{req_id}").into()))
                                     .xsmall()
                                     .primary()
-                                    .label("Aprobar")
+                                    .label(t(locale, TextKey::BtnApprove))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.state.chat_hub.resolve_permission(
                                             session_id,
@@ -1036,7 +1797,7 @@ impl TilingGridView {
                                 Button::new(ElementId::Name(format!("perm-deny-{req_id}").into()))
                                     .xsmall()
                                     .outline()
-                                    .label("Rechazar")
+                                    .label(t(locale, TextKey::BtnReject))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.state.chat_hub.resolve_permission(
                                             session_id,
@@ -1067,7 +1828,11 @@ impl TilingGridView {
                 Button::new(ElementId::Name(format!("chat-send-{session_id}").into()))
                     .small()
                     .primary()
-                    .label(if is_streaming { "..." } else { "Enviar" })
+                    .label(if is_streaming {
+                        "..."
+                    } else {
+                        t(locale, TextKey::BtnSend)
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let prompt = input_for_send.read(cx).value().to_string();
                         if prompt.trim().is_empty() {
@@ -1141,8 +1906,10 @@ impl TilingGridView {
         let key = (cell_id, path.clone());
         let workspace_root = self.state.workspace_root.clone();
 
+        let locale = self.state.locale;
         if !self.code_editors.contains_key(&key) {
-            let buf = CodeEditorBuffer::open(&workspace_root, &path, cursor_line, window, cx);
+            let buf =
+                CodeEditorBuffer::open(&workspace_root, &path, cursor_line, locale, window, cx);
             self.code_editors.insert(key.clone(), buf);
         }
 
@@ -1233,7 +2000,10 @@ impl TilingGridView {
                             .rounded(px(3.0))
                             .bg(theme.background)
                             .text_color(theme.muted_foreground)
-                            .child(format!("{language} · {line_count} líneas")),
+                            .child(format!(
+                                "{language} · {line_count} {}",
+                                t(locale, TextKey::LinesLabel)
+                            )),
                     ),
             )
             .child(
@@ -1245,7 +2015,7 @@ impl TilingGridView {
                         Button::new(ElementId::Name(format!("ed-save-{cell_id}").into()))
                             .xsmall()
                             .primary()
-                            .label("Guardar (⌘S)")
+                            .label(t(self.state.locale, TextKey::BtnSave))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(buf) = this.code_editors.get_mut(&key_save) {
                                     match buf.save(cx) {
@@ -1266,7 +2036,7 @@ impl TilingGridView {
                         Button::new(ElementId::Name(format!("ed-goto-{cell_id}").into()))
                             .xsmall()
                             .ghost()
-                            .label("Ir a línea")
+                            .label(t(self.state.locale, TextKey::BtnGoToLine))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(buf) = this.code_editors.get_mut(&key_goto_toggle) {
                                     buf.show_goto_bar = !buf.show_goto_bar;
@@ -1278,7 +2048,7 @@ impl TilingGridView {
                         Button::new(ElementId::Name(format!("ed-find-{cell_id}").into()))
                             .xsmall()
                             .ghost()
-                            .label("Buscar/Reemplazar")
+                            .label(t(self.state.locale, TextKey::BtnFindReplace))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(buf) = this.code_editors.get_mut(&key_find_toggle) {
                                     buf.show_find_bar = !buf.show_find_bar;
@@ -1291,9 +2061,12 @@ impl TilingGridView {
                             .xsmall()
                             .ghost()
                             .label(if diff_mode == DiffViewMode::Off {
-                                diff_mode.label().to_string()
+                                diff_mode.label(locale).to_string()
                             } else {
-                                format!("{} (+{added_count}/-{removed_count})", diff_mode.label())
+                                format!(
+                                    "{} (+{added_count}/-{removed_count})",
+                                    diff_mode.label(locale)
+                                )
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let next = this
@@ -1303,7 +2076,7 @@ impl TilingGridView {
                                     .unwrap_or(DiffViewMode::Off)
                                     .next();
                                 this.diff_modes.insert(key_diff_toggle.clone(), next);
-                                this.status_message = format!("Comparador: {}", next.label());
+                                this.status_message = next.label(this.state.locale).into();
                                 cx.notify();
                             })),
                     )
@@ -1311,7 +2084,7 @@ impl TilingGridView {
                         Button::new(ElementId::Name(format!("ed-reload-{cell_id}").into()))
                             .xsmall()
                             .ghost()
-                            .label("Recargar")
+                            .label(t(locale, TextKey::BtnReload))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(buf) = this.code_editors.get_mut(&key_reload) {
                                     match buf.reload(window, cx) {
@@ -1387,7 +2160,7 @@ impl TilingGridView {
                         Button::new(ElementId::Name(format!("ed-goto-btn-{cell_id}").into()))
                             .xsmall()
                             .primary()
-                            .label("Ir")
+                            .label(t(locale, TextKey::BtnGo))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let raw = goto_input_read.read(cx).value().to_string();
                                 if let Ok(line) = raw.trim().parse::<usize>()
@@ -1419,7 +2192,7 @@ impl TilingGridView {
                         Button::new(ElementId::Name(format!("ed-rep-btn-{cell_id}").into()))
                             .xsmall()
                             .primary()
-                            .label("Reemplazar todo")
+                            .label(t(locale, TextKey::BtnReplaceAll))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(buf) = this.code_editors.get_mut(&key_replace_exec) {
                                     let count = buf.replace_all(window, cx);
@@ -1598,7 +2371,7 @@ impl TilingGridView {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Minimapa"),
+                    .child(t(locale, TextKey::MinimapTitle)),
             )
             .children(minimap_items);
 
@@ -1811,7 +2584,7 @@ impl TilingGridView {
                         Button::new(ElementId::Name(format!("md-save-{cell_id}").into()))
                             .xsmall()
                             .primary()
-                            .label("Guardar (⌘S)")
+                            .label(t(self.state.locale, TextKey::BtnSave))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(buf) = this.markdown_editors.get_mut(&key_save) {
                                     match buf.save(cx) {
@@ -1902,12 +2675,12 @@ impl TilingGridView {
     fn render_cell(
         &mut self,
         cell: &GridCellNode,
+        normalized_height_grow: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let cell_id = cell.id;
-        let target_window_id = self.target_window_id;
         let active_idx = cell
             .active_tab_index
             .min(cell.tabs.len().saturating_sub(1));
@@ -1922,8 +2695,11 @@ impl TilingGridView {
             .rounded(px(6.0))
             .border_1()
             .border_color(theme.border)
-            .bg(theme.background);
-        cell_box.style().flex_grow = Some(cell.height_weight);
+            .bg(theme.background)
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, _| {
+                this.active_cell_id = Some(cell_id);
+            }));
+        cell_box.style().flex_grow = Some(normalized_height_grow);
 
         let mut tab_elements: Vec<AnyElement> = Vec::with_capacity(cell.tabs.len());
         for (idx, tab) in cell.tabs.iter().enumerate() {
@@ -1938,7 +2714,15 @@ impl TilingGridView {
             } else {
                 theme.muted_foreground
             };
-            let tab_to_close = tab.clone();
+            let tab_title = tab.display_title();
+            let drag_tab = DraggedTab {
+                source_cell_id: cell_id,
+                tab_index: idx,
+                title: tab_title.clone(),
+                tab: tab.clone(),
+            };
+            let cross_drag_slot = Arc::clone(&self.state.cross_window_drag_tab);
+            let drop_indicator_color = theme.primary;
 
             let tab_el = div()
                 .id(ElementId::Name(format!("tab-{cell_id}-{idx}").into()))
@@ -1953,11 +2737,27 @@ impl TilingGridView {
                 .text_xs()
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.active_cell_id = Some(cell_id);
                     this.mutate_layout("Pestaña seleccionada", cx, |layout| {
                         layout.select_tab(cell_id, idx)
                     });
                 }))
-                .child(tab.display_title())
+                .on_drag(drag_tab, |dragged, _, _, cx| {
+                    cx.new(|_| DraggedTabPreview {
+                        title: dragged.title.clone(),
+                    })
+                })
+                .external_drag_payload::<DraggedTab>(move |dragged, _, _| {
+                    create_tab_drag_marker(dragged, &cross_drag_slot)
+                })
+                .drag_over::<DraggedTab>(move |style, _, _, _| {
+                    style.border_l_2().border_color(drop_indicator_color)
+                })
+                .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
+                    cx.stop_propagation();
+                    this.handle_tab_reorder_drop(dragged, cell_id, idx, cx);
+                }))
+                .child(tab_title)
                 .child(
                     div()
                         .id(ElementId::Name(format!("close-tab-{cell_id}-{idx}").into()))
@@ -1966,20 +2766,10 @@ impl TilingGridView {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            if let ToolTab::Terminal { pty_id, .. } = tab_to_close {
-                                this.state.pty_manager.remove(pty_id);
-                                this.terminal_focus_handles.remove(&pty_id);
-                            } else if let ToolTab::CodeEditor { path, .. } = &tab_to_close {
-                                this.code_editors.remove(&(cell_id, path.clone()));
-                                this.diff_modes.remove(&(cell_id, path.clone()));
-                            } else if let ToolTab::MarkdownEditor { path, .. } = &tab_to_close {
-                                this.markdown_editors.remove(&(cell_id, path.clone()));
-                            }
-                            this.mutate_layout("Pestaña cerrada", cx, |layout| {
-                                layout.close_tab(cell_id, idx)
-                            });
+                            this.active_cell_id = Some(cell_id);
+                            this.close_tab_in_window(cell_id, idx, "Pestaña cerrada", window, cx);
                         }))
                         .child("×"),
                 )
@@ -1996,6 +2786,13 @@ impl TilingGridView {
             .overflow_hidden()
             .children(tab_elements);
 
+        let drop_accent = theme.accent;
+        let is_active_cell = self.active_cell_id == Some(cell_id);
+        let header_bg = if is_active_cell {
+            theme.secondary
+        } else {
+            theme.background
+        };
         let header = div()
             .h_flex()
             .items_center()
@@ -2005,58 +2802,28 @@ impl TilingGridView {
             .py_1()
             .border_b_1()
             .border_color(theme.border)
-            .bg(theme.tab_bar)
+            .bg(header_bg)
+            .drag_over::<DraggedFile>(move |style, _, _, _| style.bg(drop_accent))
+            .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(drop_accent))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_accent))
+            .on_drop(cx.listener(move |this, dragged: &DraggedFile, _, cx| {
+                let tab = tool_tab_for_dropped_path(&this.state.workspace_root, dragged);
+                this.mutate_layout(format!("Abierto por Drop: {}", dragged.name), cx, |layout| {
+                    layout.add_tab(cell_id, tab)
+                });
+            }))
+            .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
+                this.handle_tab_drop(dragged, cell_id, cx);
+            }))
+            .on_drop(cx.listener(move |this, external: &ExternalPaths, _, cx| {
+                this.handle_external_drop(external, cell_id, cx);
+            }))
             .child(tabs_row)
             .child(
                 div()
                     .h_flex()
                     .items_center()
                     .gap_1()
-                    .child(
-                        Button::new(ElementId::Name(format!("add-tab-{cell_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label("+ Tab")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let tab = this.next_sample_tab();
-                                this.mutate_layout("Pestaña añadida", cx, |layout| {
-                                    layout.add_tab(cell_id, tab)
-                                });
-                            })),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("split-col-{cell_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label("| Col")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let tab = this.next_sample_tab();
-                                this.mutate_layout("Columna dividida", cx, |layout| {
-                                    let col_id = layout
-                                        .window_by_id(target_window_id)
-                                        .and_then(|w| {
-                                            w.columns.iter().find(|c| {
-                                                c.cells.iter().any(|item| item.id == cell_id)
-                                            })
-                                        })
-                                        .map(|c| c.id)
-                                        .ok_or(forja_core::ForjaError::LayoutNodeNotFound(cell_id))?;
-                                    layout.split_column(col_id, tab)
-                                });
-                            })),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("split-row-{cell_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label("— Row")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let tab = this.next_sample_tab();
-                                this.mutate_layout("Celda dividida", cx, |layout| {
-                                    layout.split_cell(cell_id, tab)
-                                });
-                            })),
-                    )
                     .child(
                         Button::new(ElementId::Name(format!("detach-{cell_id}").into()))
                             .xsmall()
@@ -2096,7 +2863,9 @@ impl TilingGridView {
             Some(ToolTab::FileManager { current_path }) => {
                 self.render_file_manager_body(cell_id, active_idx, current_path, cx)
             }
-            Some(ToolTab::Terminal { pty_id, .. }) => self.render_terminal_body(pty_id, cx),
+            Some(ToolTab::Terminal { pty_id, .. }) => {
+                self.render_terminal_body(cell_id, pty_id, cx)
+            }
             Some(ToolTab::ProcessOrchestrator { .. }) => self.render_process_orchestrator_body(cx),
             Some(tab) => div()
                 .v_flex()
@@ -2124,162 +2893,135 @@ impl TilingGridView {
                         .child(tab.summary()),
                 )
                 .into_any_element(),
-            None => div().flex_1().p_4().child("Celda vacía").into_any_element(),
+            None => div()
+                .flex_1()
+                .p_4()
+                .child(t(self.state.locale, TextKey::EmptyCell))
+                .into_any_element(),
         };
 
-        let mut cell_el = cell_box.child(header).child(body);
+        let mut body_wrapper = div()
+            .v_flex()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(drop_accent))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_accent))
+            .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
+                this.handle_tab_drop(dragged, cell_id, cx);
+            }))
+            .on_drop(cx.listener(move |this, external: &ExternalPaths, _, cx| {
+                this.handle_external_drop(external, cell_id, cx);
+            }))
+            .child(body);
+
         if !is_terminal_or_chat {
-            cell_el = cell_el.on_drop(cx.listener(move |this, dragged: &DraggedFile, _, cx| {
-                let tab = tool_tab_for_dropped_path(&this.state.workspace_root, dragged);
-                this.mutate_layout(format!("Abierto por Drop: {}", dragged.name), cx, |layout| {
-                    layout.add_tab(cell_id, tab)
-                });
-            }));
+            body_wrapper = body_wrapper.on_drop(cx.listener(
+                move |this, dragged: &DraggedFile, _, cx| {
+                    let tab = tool_tab_for_dropped_path(&this.state.workspace_root, dragged);
+                    this.mutate_layout(
+                        format!("Abierto por Drop: {}", dragged.name),
+                        cx,
+                        |layout| layout.add_tab(cell_id, tab),
+                    );
+                },
+            ));
         }
-        cell_el
+
+        let cell_el = cell_box.child(header);
+
+        let bottom_hover_bg = theme.primary;
+        let bottom_split_zone = div()
+            .id(ElementId::Name(format!("cell-bottom-split-{cell_id}").into()))
+            .h(px(10.0))
+            .min_h(px(10.0))
+            .w_full()
+            .flex_shrink_0()
+            .rounded(px(4.0))
+            .bg(theme.transparent)
+            .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(bottom_hover_bg))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(bottom_hover_bg))
+            .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
+                this.handle_tab_split_below_drop(dragged, cell_id, cx);
+            }))
+            .on_drop(cx.listener(move |this, external: &ExternalPaths, _, cx| {
+                this.handle_external_split_below_drop(external, cell_id, cx);
+            }));
+
+        cell_el.child(body_wrapper).child(bottom_split_zone)
     }
 }
 
 impl Render for TilingGridView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let (cols_count, cells_count, tabs_count, last_col_id, columns) = {
+        let (window_exists, columns) = {
             let guard = self.state.layout.lock().expect("mutex layout envenenado");
-            let (cols, cells, tabs) = guard.stats_for_window(self.target_window_id);
+            let exists = guard.window_by_id(self.target_window_id).is_some();
             let cols_vec = guard
                 .window_by_id(self.target_window_id)
                 .map(|w| w.columns.clone())
                 .unwrap_or_default();
-            let last_col = cols_vec.last().map(|c| c.id);
-            (cols, cells, tabs, last_col, cols_vec)
+            (exists, cols_vec)
         };
 
-        let target_window_id = self.target_window_id;
-        let is_main = self.is_main_window;
-
-        let mut action_bar = div()
-            .h_flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(self.status_message.clone()),
-            )
-            .child(
-                Button::new(ElementId::Name(
-                    format!("top-add-col-{target_window_id}").into(),
-                ))
-                .small()
-                .primary()
-                .label("+ Columna")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(cid) = last_col_id {
-                        let tab = this.next_sample_tab();
-                        this.mutate_layout("Columna añadida", cx, |layout| {
-                            layout.split_column(cid, tab)
-                        });
-                    }
-                })),
-            );
-
-        if is_main {
-            action_bar = action_bar.child(
-                Button::new("top-reset-layout")
-                    .small()
-                    .outline()
-                    .label("Reset Layout")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let default_layout = Self::default_demo_layout(
-                            &this.state.workspace_id,
-                            &this.state.workspace_name,
-                        );
-                        let new_main_id = default_layout.main_window.id;
-                        this.target_window_id = new_main_id;
-                        this.mutate_layout("Layout restaurado", cx, |layout| {
-                            *layout = default_layout;
-                            Ok(())
-                        });
-                    })),
-            );
-        } else {
-            action_bar = action_bar
-                .child(
-                    Button::new(ElementId::Name(
-                        format!("reattach-win-{target_window_id}").into(),
-                    ))
-                    .small()
-                    .outline()
-                    .label("Reacoplar")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this
-                            .mutate_layout("Ventana reacoplada", cx, |layout| {
-                                layout.reattach_window(target_window_id)
-                            })
-                            .is_some()
-                        {
-                            window.remove_window();
-                        }
-                    })),
-                )
-                .child(
-                    Button::new(ElementId::Name(
-                        format!("close-win-{target_window_id}").into(),
-                    ))
-                    .small()
-                    .ghost()
-                    .label("Cerrar")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this
-                            .mutate_layout("Ventana desacoplada cerrada", cx, |layout| {
-                                layout.close_detached_window(target_window_id)
-                            })
-                            .is_some()
-                        {
-                            window.remove_window();
-                        }
-                    })),
-                );
+        if !self.is_main_window && !window_exists {
+            window.defer(cx, |window, _| {
+                window.remove_window();
+            });
+            return div().id("win-empty").size_full();
         }
 
-        let top_bar = div()
-            .h_flex()
-            .items_center()
-            .justify_between()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_3()
-                    .child(Label::new(if is_main {
-                        "Forja ADE"
-                    } else {
-                        "Forja ADE · Ventana"
-                    })
-                    .text_sm())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "{} · {} cols · {} celdas · {} tabs",
-                                self.state.workspace_name, cols_count, cells_count, tabs_count
-                            )),
-                    ),
-            )
-            .child(action_bar);
+        let target_window_id = self.target_window_id;
 
-        let mut col_elements: Vec<AnyElement> = Vec::with_capacity(columns.len());
-        for col in &columns {
-            let mut cell_elements: Vec<AnyElement> = Vec::with_capacity(col.cells.len());
-            for cell in &col.cells {
-                cell_elements.push(self.render_cell(cell, window, cx).into_any_element());
+        let total_col_weight: f32 = columns
+            .iter()
+            .map(|c| c.width_weight.max(0.05))
+            .sum::<f32>()
+            .max(0.05);
+        let mut col_elements: Vec<AnyElement> = Vec::with_capacity(columns.len() * 2);
+        for (col_idx, col) in columns.iter().enumerate() {
+            let total_cell_weight: f32 = col
+                .cells
+                .iter()
+                .map(|c| c.height_weight.max(0.05))
+                .sum::<f32>()
+                .max(0.05);
+            let mut cell_elements: Vec<AnyElement> = Vec::with_capacity(col.cells.len() * 2);
+            for (cell_idx, cell) in col.cells.iter().enumerate() {
+                let height_grow = (cell.height_weight.max(0.05) / total_cell_weight) * 100.0;
+                cell_elements.push(
+                    self.render_cell(cell, height_grow, window, cx)
+                        .into_any_element(),
+                );
+                if cell_idx + 1 < col.cells.len() {
+                    let top_id = cell.id;
+                    let bottom_id = col.cells[cell_idx + 1].id;
+                    let hover_bg = theme.primary;
+                    let divider = div()
+                        .id(ElementId::Name(
+                            format!("row-resize-{top_id}-{bottom_id}").into(),
+                        ))
+                        .h(px(6.0))
+                        .min_h(px(6.0))
+                        .w_full()
+                        .flex_shrink_0()
+                        .rounded(px(3.0))
+                        .cursor_row_resize()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.active_resize = Some(ActiveResize {
+                                    axis: ResizeAxis::Cell { top_id, bottom_id },
+                                    last_mouse_pos: event.position,
+                                });
+                            }),
+                        )
+                        .into_any_element();
+                    cell_elements.push(divider);
+                }
             }
 
             let mut col_box = div()
@@ -2288,27 +3030,100 @@ impl Render for TilingGridView {
                 .min_w_0()
                 .min_h_0()
                 .flex_basis(px(0.0))
-                .gap_2()
                 .children(cell_elements);
-            col_box.style().flex_grow = Some(col.width_weight);
+            col_box.style().flex_grow =
+                Some((col.width_weight.max(0.05) / total_col_weight) * 100.0);
             col_elements.push(col_box.into_any_element());
+
+            if col_idx + 1 < columns.len() {
+                let left_id = col.id;
+                let right_id = columns[col_idx + 1].id;
+                let hover_bg = theme.primary;
+                let col_divider = div()
+                    .id(ElementId::Name(
+                        format!("col-resize-{left_id}-{right_id}").into(),
+                    ))
+                    .w(px(6.0))
+                    .min_w(px(6.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .rounded(px(3.0))
+                    .cursor_col_resize()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.active_resize = Some(ActiveResize {
+                                axis: ResizeAxis::Column { left_id, right_id },
+                                last_mouse_pos: event.position,
+                            });
+                        }),
+                    )
+                    .into_any_element();
+                col_elements.push(col_divider);
+            }
         }
 
+        let edge_hover_bg = theme.primary;
+
+        let left_edge = div()
+            .id(ElementId::Name(
+                format!("edge-left-{target_window_id}").into(),
+            ))
+            .absolute()
+            .top_2()
+            .bottom_2()
+            .left_0()
+            .w(px(8.0))
+            .rounded(px(4.0))
+            .bg(theme.transparent)
+            .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(edge_hover_bg))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(edge_hover_bg))
+            .on_drop(cx.listener(|this, dragged: &DraggedTab, _, cx| {
+                this.handle_tab_edge_drop(dragged, ColumnInsertEdge::Left, cx);
+            }))
+            .on_drop(cx.listener(|this, external: &ExternalPaths, _, cx| {
+                this.handle_external_edge_drop(external, ColumnInsertEdge::Left, cx);
+            }));
+
+        let right_edge = div()
+            .id(ElementId::Name(
+                format!("edge-right-{target_window_id}").into(),
+            ))
+            .absolute()
+            .top_2()
+            .bottom_2()
+            .right_0()
+            .w(px(8.0))
+            .rounded(px(4.0))
+            .bg(theme.transparent)
+            .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(edge_hover_bg))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(edge_hover_bg))
+            .on_drop(cx.listener(|this, dragged: &DraggedTab, _, cx| {
+                this.handle_tab_edge_drop(dragged, ColumnInsertEdge::Right, cx);
+            }))
+            .on_drop(cx.listener(|this, external: &ExternalPaths, _, cx| {
+                this.handle_external_edge_drop(external, ColumnInsertEdge::Right, cx);
+            }));
+
         let grid_body = div()
+            .relative()
             .h_flex()
             .flex_1()
             .size_full()
             .min_h_0()
-            .gap_2()
             .p_2()
             .bg(theme.background)
-            .children(col_elements);
+            .child(left_edge)
+            .children(col_elements)
+            .child(right_edge);
 
         let bottom_bar = div()
             .h_flex()
             .items_center()
             .justify_between()
-            .px_3()
+            .px_2()
             .py_1()
             .border_t_1()
             .border_color(theme.border)
@@ -2316,16 +3131,152 @@ impl Render for TilingGridView {
             .text_xs()
             .text_color(theme.muted_foreground)
             .child(format!("Workspace: {}", self.state.workspace_id))
+            .child(self.status_message.clone())
             .child(format!("SQLite: {}", self.state.db_path.display()));
 
         div()
+            .id(ElementId::Name(
+                format!("win-root-{}", self.target_window_id).into(),
+            ))
+            .track_focus(&self.root_focus_handle)
+            .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
+                this.close_active_tab_in_window(window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &OpenToolAction, _, cx| {
+                this.open_tool_kind(action.tool, action.placement, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ResetLayoutAction, _, cx| {
+                this.reset_layout(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReattachWindowAction, window, cx| {
+                if !this.is_main_window {
+                    let win_id = this.target_window_id;
+                    if this
+                        .mutate_layout("Ventana reacoplada", cx, |layout| {
+                            layout.reattach_window(win_id)
+                        })
+                        .is_some()
+                    {
+                        window.remove_window();
+                    }
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                let Some(mut resize) = this.active_resize else {
+                    return;
+                };
+                if !event.dragging() {
+                    this.active_resize = None;
+                    let snap = this
+                        .state
+                        .layout
+                        .lock()
+                        .expect("mutex layout envenenado")
+                        .clone();
+                    this.persist_snapshot(snap, "Grid redimensionado", cx);
+                    return;
+                }
+
+                let viewport = window.viewport_size();
+                let dx = f32::from(event.position.x - resize.last_mouse_pos.x);
+                let dy = f32::from(event.position.y - resize.last_mouse_pos.y);
+                resize.last_mouse_pos = event.position;
+                this.active_resize = Some(resize);
+
+                let mut guard = this.state.layout.lock().expect("mutex layout envenenado");
+                match resize.axis {
+                    ResizeAxis::Column { left_id, right_id } => {
+                        let total_w = f32::from(viewport.width).max(200.0);
+                        let weight_sum: f32 = guard
+                            .window_by_id(this.target_window_id)
+                            .map(|w| w.columns.iter().map(|c| c.width_weight).sum())
+                            .unwrap_or(1.0)
+                            .max(1.0);
+                        let delta = (dx / total_w) * weight_sum;
+                        let _ = guard.resize_adjacent_columns(left_id, right_id, delta);
+                    }
+                    ResizeAxis::Cell { top_id, bottom_id } => {
+                        let total_h = f32::from(viewport.height).max(200.0);
+                        let weight_sum: f32 = guard
+                            .window_by_id(this.target_window_id)
+                            .and_then(|w| {
+                                w.columns.iter().find(|c| {
+                                    c.cells.iter().any(|cell| cell.id == top_id)
+                                })
+                            })
+                            .map(|c| c.cells.iter().map(|cell| cell.height_weight).sum())
+                            .unwrap_or(1.0)
+                            .max(1.0);
+                        let delta = (dy / total_h) * weight_sum;
+                        let _ = guard.resize_adjacent_cells(top_id, bottom_id, delta);
+                    }
+                }
+                drop(guard);
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.active_resize.take().is_some() {
+                        let snap = this
+                            .state
+                            .layout
+                            .lock()
+                            .expect("mutex layout envenenado")
+                            .clone();
+                        this.persist_snapshot(snap, "Grid redimensionado", cx);
+                    }
+                }),
+            )
             .v_flex()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(top_bar)
             .child(grid_body)
             .child(bottom_bar)
+    }
+}
+
+fn this_root(root: &Path) -> PathBuf {
+    root.to_path_buf()
+}
+
+fn create_tab_drag_marker(
+    dragged: &DraggedTab,
+    slot: &Arc<Mutex<Option<(PathBuf, DraggedTab)>>>,
+) -> Option<ExternalDragPayload> {
+    let marker_path =
+        std::env::temp_dir().join(format!("forja-tab-{}.forjatab", Uuid::new_v4()));
+    if std::fs::write(&marker_path, b"").is_err() {
+        return None;
+    }
+    let mut guard = slot.lock().expect("mutex cross_window_drag_tab envenenado");
+    if let Some((old_path, _)) = guard.take() {
+        let _ = std::fs::remove_file(old_path);
+    }
+    *guard = Some((marker_path.clone(), dragged.clone()));
+    Some(ExternalDragPayload::Files(FileDragPaths::new([(
+        marker_path,
+        false,
+    )])))
+}
+
+fn consume_cross_window_tab(
+    external: &ExternalPaths,
+    slot: &Arc<Mutex<Option<(PathBuf, DraggedTab)>>>,
+) -> Option<DraggedTab> {
+    let mut guard = slot.lock().expect("mutex cross_window_drag_tab envenenado");
+    let (marker_path, _) = guard.as_ref()?;
+    let marker_name = marker_path.file_name();
+    let matched = external.paths().iter().any(|p| {
+        p == marker_path || (marker_name.is_some() && p.file_name() == marker_name)
+    });
+    if matched {
+        let (path, dragged) = guard.take()?;
+        let _ = std::fs::remove_file(path);
+        Some(dragged)
+    } else {
+        None
     }
 }
 

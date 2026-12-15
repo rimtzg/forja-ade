@@ -44,6 +44,13 @@ pub struct GridCellNode {
     pub tabs: Vec<ToolTab>,
 }
 
+/// Borde de inserción al crear una nueva columna arrastrando una pestaña.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnInsertEdge {
+    Left,
+    Right,
+}
+
 /// Modo de visualización del editor/lector Markdown.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MarkdownViewMode {
@@ -115,6 +122,30 @@ impl WorkspaceLayout {
                     }],
                 };
                 window.columns.insert(pos + 1, new_col);
+                return Ok(new_col_id);
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(column_id))
+    }
+
+    /// Divide una columna existente insertando una nueva columna a la izquierda con peso equitativo.
+    pub fn split_column_left(&mut self, column_id: Uuid, initial_tab: ToolTab) -> Result<Uuid> {
+        for window in self.windows_mut() {
+            if let Some(pos) = window.columns.iter().position(|c| c.id == column_id) {
+                let half_weight = window.columns[pos].width_weight * 0.5;
+                window.columns[pos].width_weight = half_weight;
+                let new_col_id = Uuid::new_v4();
+                let new_col = ColumnNode {
+                    id: new_col_id,
+                    width_weight: half_weight,
+                    cells: vec![GridCellNode {
+                        id: Uuid::new_v4(),
+                        height_weight: 1.0,
+                        active_tab_index: 0,
+                        tabs: vec![initial_tab],
+                    }],
+                };
+                window.columns.insert(pos, new_col);
                 return Ok(new_col_id);
             }
         }
@@ -205,6 +236,7 @@ impl WorkspaceLayout {
                     } else if cell.active_tab_index >= cell.tabs.len() {
                         cell.active_tab_index = cell.tabs.len() - 1;
                     }
+                    Self::normalize_window(window);
                     return Ok(());
                 }
             }
@@ -235,6 +267,7 @@ impl WorkspaceLayout {
                     if window.columns[col_idx].cells.is_empty() {
                         window.columns.remove(col_idx);
                     }
+                    Self::normalize_window(window);
                     return Ok(());
                 }
             }
@@ -264,6 +297,56 @@ impl WorkspaceLayout {
             }
         }
         Err(ForjaError::LayoutNodeNotFound(cell_id))
+    }
+
+    /// Transfiere peso entre dos columnas adyacentes manteniendo constante su suma.
+    pub fn resize_adjacent_columns(
+        &mut self,
+        left_col_id: Uuid,
+        right_col_id: Uuid,
+        delta_weight: f32,
+    ) -> Result<()> {
+        const MIN_WEIGHT: f32 = 0.15;
+        for window in self.windows_mut() {
+            let left_idx = window.columns.iter().position(|c| c.id == left_col_id);
+            let right_idx = window.columns.iter().position(|c| c.id == right_col_id);
+            if let (Some(l), Some(r)) = (left_idx, right_idx) {
+                let total = (window.columns[l].width_weight + window.columns[r].width_weight)
+                    .max(MIN_WEIGHT * 2.0);
+                let new_left =
+                    (window.columns[l].width_weight + delta_weight).clamp(MIN_WEIGHT, total - MIN_WEIGHT);
+                window.columns[l].width_weight = new_left;
+                window.columns[r].width_weight = (total - new_left).max(MIN_WEIGHT);
+                return Ok(());
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(left_col_id))
+    }
+
+    /// Transfiere peso entre dos celdas adyacentes manteniendo constante su suma.
+    pub fn resize_adjacent_cells(
+        &mut self,
+        top_cell_id: Uuid,
+        bottom_cell_id: Uuid,
+        delta_weight: f32,
+    ) -> Result<()> {
+        const MIN_WEIGHT: f32 = 0.15;
+        for window in self.windows_mut() {
+            for col in &mut window.columns {
+                let top_idx = col.cells.iter().position(|c| c.id == top_cell_id);
+                let bot_idx = col.cells.iter().position(|c| c.id == bottom_cell_id);
+                if let (Some(t), Some(b)) = (top_idx, bot_idx) {
+                    let total =
+                        (col.cells[t].height_weight + col.cells[b].height_weight).max(MIN_WEIGHT * 2.0);
+                    let new_top =
+                        (col.cells[t].height_weight + delta_weight).clamp(MIN_WEIGHT, total - MIN_WEIGHT);
+                    col.cells[t].height_weight = new_top;
+                    col.cells[b].height_weight = (total - new_top).max(MIN_WEIGHT);
+                    return Ok(());
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(top_cell_id))
     }
 
     /// Devuelve `(columnas, celdas, pestañas)` de `main_window`.
@@ -406,6 +489,7 @@ impl WorkspaceLayout {
                 }],
             }],
         });
+        self.normalize_weights();
         Ok(new_window_id)
     }
 
@@ -420,7 +504,341 @@ impl WorkspaceLayout {
         };
         let win = self.detached_windows.remove(pos);
         self.main_window.columns.extend(win.columns);
+        self.normalize_weights();
         Ok(())
+    }
+
+    /// Mueve una pestaña de `from_cell_id` hacia `to_cell_id` (incluso entre ventanas) y colapsa la celda origen si queda vacía.
+    pub fn move_tab(
+        &mut self,
+        from_cell_id: Uuid,
+        from_tab_index: usize,
+        to_cell_id: Uuid,
+    ) -> Result<()> {
+        if from_cell_id == to_cell_id {
+            return Ok(());
+        }
+
+        let target_exists = self
+            .windows_mut()
+            .any(|w| w.columns.iter().any(|c| c.cells.iter().any(|cell| cell.id == to_cell_id)));
+        if !target_exists {
+            return Err(ForjaError::LayoutNodeNotFound(to_cell_id));
+        }
+
+        let from_in_main = self
+            .main_window
+            .columns
+            .iter()
+            .any(|c| c.cells.iter().any(|cell| cell.id == from_cell_id));
+        let to_in_main = self
+            .main_window
+            .columns
+            .iter()
+            .any(|c| c.cells.iter().any(|cell| cell.id == to_cell_id));
+        let total_main_tabs: usize = self
+            .main_window
+            .columns
+            .iter()
+            .flat_map(|c| &c.cells)
+            .map(|cell| cell.tabs.len())
+            .sum();
+
+        if from_in_main && !to_in_main && total_main_tabs <= 1 {
+            return Err(ForjaError::InvalidConfig(
+                "no se puede vaciar la ventana principal".into(),
+            ));
+        }
+
+        let mut extracted: Option<ToolTab> = None;
+        for window in self.windows_mut() {
+            for col_idx in 0..window.columns.len() {
+                if let Some(cell_idx) = window.columns[col_idx]
+                    .cells
+                    .iter()
+                    .position(|c| c.id == from_cell_id)
+                {
+                    let cell = &mut window.columns[col_idx].cells[cell_idx];
+                    if from_tab_index >= cell.tabs.len() {
+                        return Err(ForjaError::LayoutNodeNotFound(from_cell_id));
+                    }
+                    let tab = cell.tabs.remove(from_tab_index);
+                    if cell.tabs.is_empty() {
+                        window.columns[col_idx].cells.remove(cell_idx);
+                        if window.columns[col_idx].cells.is_empty() {
+                            window.columns.remove(col_idx);
+                        }
+                    } else if cell.active_tab_index >= cell.tabs.len() {
+                        cell.active_tab_index = cell.tabs.len() - 1;
+                    }
+                    extracted = Some(tab);
+                    break;
+                }
+            }
+            if extracted.is_some() {
+                break;
+            }
+        }
+
+        let tab = extracted.ok_or(ForjaError::LayoutNodeNotFound(from_cell_id))?;
+        self.detached_windows.retain(|w| !w.columns.is_empty());
+        self.add_tab(to_cell_id, tab)?;
+        self.normalize_weights();
+        Ok(())
+    }
+
+    /// Reordena una pestaña dentro de la misma celda `cell_id` desde `from_index` hacia `to_index`.
+    pub fn reorder_tab(
+        &mut self,
+        cell_id: Uuid,
+        from_index: usize,
+        to_index: usize,
+    ) -> Result<()> {
+        for window in self.windows_mut() {
+            for col in &mut window.columns {
+                if let Some(cell) = col.cells.iter_mut().find(|c| c.id == cell_id) {
+                    if from_index >= cell.tabs.len() {
+                        return Err(ForjaError::LayoutNodeNotFound(cell_id));
+                    }
+                    let target = to_index.min(cell.tabs.len().saturating_sub(1));
+                    if from_index == target {
+                        return Ok(());
+                    }
+                    let tab = cell.tabs.remove(from_index);
+                    cell.tabs.insert(target, tab);
+                    cell.active_tab_index = target;
+                    return Ok(());
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(cell_id))
+    }
+
+    /// Mueve una pestaña a una nueva columna en el borde izquierdo o derecho de `target_window_id`.
+    /// Devuelve `Some(new_cell_id)` si se creó la columna, o `None` si la ventana solo tenía esa pestaña.
+    pub fn move_tab_to_new_column(
+        &mut self,
+        from_cell_id: Uuid,
+        from_tab_index: usize,
+        target_window_id: Uuid,
+        edge: ColumnInsertEdge,
+    ) -> Result<Option<Uuid>> {
+        if self.window_by_id(target_window_id).is_none() {
+            return Err(ForjaError::LayoutNodeNotFound(target_window_id));
+        }
+
+        let from_in_target = self
+            .window_by_id(target_window_id)
+            .is_some_and(|w| {
+                w.columns
+                    .iter()
+                    .any(|c| c.cells.iter().any(|cell| cell.id == from_cell_id))
+            });
+        let (_, _, target_tabs) = self.stats_for_window(target_window_id);
+        if from_in_target && target_tabs <= 1 {
+            return Ok(None);
+        }
+
+        let from_in_main = self
+            .main_window
+            .columns
+            .iter()
+            .any(|c| c.cells.iter().any(|cell| cell.id == from_cell_id));
+        let (_, _, total_main_tabs) = self.window_stats();
+        if from_in_main && target_window_id != self.main_window.id && total_main_tabs <= 1 {
+            return Err(ForjaError::InvalidConfig(
+                "no se puede vaciar la ventana principal".into(),
+            ));
+        }
+
+        let mut extracted: Option<ToolTab> = None;
+        for window in self.windows_mut() {
+            for col_idx in 0..window.columns.len() {
+                if let Some(cell_idx) = window.columns[col_idx]
+                    .cells
+                    .iter()
+                    .position(|c| c.id == from_cell_id)
+                {
+                    let cell = &mut window.columns[col_idx].cells[cell_idx];
+                    if from_tab_index >= cell.tabs.len() {
+                        return Err(ForjaError::LayoutNodeNotFound(from_cell_id));
+                    }
+                    let tab = cell.tabs.remove(from_tab_index);
+                    if cell.tabs.is_empty() {
+                        window.columns[col_idx].cells.remove(cell_idx);
+                        if window.columns[col_idx].cells.is_empty() {
+                            window.columns.remove(col_idx);
+                        }
+                    } else if cell.active_tab_index >= cell.tabs.len() {
+                        cell.active_tab_index = cell.tabs.len() - 1;
+                    }
+                    extracted = Some(tab);
+                    break;
+                }
+            }
+            if extracted.is_some() {
+                break;
+            }
+        }
+
+        let tab = extracted.ok_or(ForjaError::LayoutNodeNotFound(from_cell_id))?;
+        self.detached_windows.retain(|w| !w.columns.is_empty());
+
+        let new_cell_id = Uuid::new_v4();
+        let new_col = ColumnNode {
+            id: Uuid::new_v4(),
+            width_weight: 1.0,
+            cells: vec![GridCellNode {
+                id: new_cell_id,
+                height_weight: 1.0,
+                active_tab_index: 0,
+                tabs: vec![tab],
+            }],
+        };
+
+        let target_win = self
+            .windows_mut()
+            .find(|w| w.id == target_window_id)
+            .ok_or(ForjaError::LayoutNodeNotFound(target_window_id))?;
+
+        match edge {
+            ColumnInsertEdge::Left => target_win.columns.insert(0, new_col),
+            ColumnInsertEdge::Right => target_win.columns.push(new_col),
+        }
+
+        self.normalize_weights();
+        Ok(Some(new_cell_id))
+    }
+
+    /// Mueve una pestaña dividiendo `target_cell_id` verticalmente y colocándola en la nueva celda inferior.
+    pub fn move_tab_to_split_cell_below(
+        &mut self,
+        from_cell_id: Uuid,
+        from_tab_index: usize,
+        target_cell_id: Uuid,
+    ) -> Result<Option<Uuid>> {
+        let target_exists = self.windows_mut().any(|w| {
+            w.columns
+                .iter()
+                .any(|c| c.cells.iter().any(|cell| cell.id == target_cell_id))
+        });
+        if !target_exists {
+            return Err(ForjaError::LayoutNodeNotFound(target_cell_id));
+        }
+
+        if from_cell_id == target_cell_id {
+            let single_tab = self
+                .windows_mut()
+                .flat_map(|w| &w.columns)
+                .flat_map(|c| &c.cells)
+                .find(|cell| cell.id == from_cell_id)
+                .is_some_and(|cell| cell.tabs.len() <= 1);
+            if single_tab {
+                return Ok(None);
+            }
+        }
+
+        let from_in_main = self
+            .main_window
+            .columns
+            .iter()
+            .any(|c| c.cells.iter().any(|cell| cell.id == from_cell_id));
+        let to_in_main = self
+            .main_window
+            .columns
+            .iter()
+            .any(|c| c.cells.iter().any(|cell| cell.id == target_cell_id));
+        let (_, _, total_main_tabs) = self.window_stats();
+        if from_in_main && !to_in_main && total_main_tabs <= 1 {
+            return Err(ForjaError::InvalidConfig(
+                "no se puede vaciar la ventana principal".into(),
+            ));
+        }
+
+        let mut extracted: Option<ToolTab> = None;
+        for window in self.windows_mut() {
+            for col_idx in 0..window.columns.len() {
+                if let Some(cell_idx) = window.columns[col_idx]
+                    .cells
+                    .iter()
+                    .position(|c| c.id == from_cell_id)
+                {
+                    let cell = &mut window.columns[col_idx].cells[cell_idx];
+                    if from_tab_index >= cell.tabs.len() {
+                        return Err(ForjaError::LayoutNodeNotFound(from_cell_id));
+                    }
+                    let tab = cell.tabs.remove(from_tab_index);
+                    if cell.tabs.is_empty() {
+                        window.columns[col_idx].cells.remove(cell_idx);
+                        if window.columns[col_idx].cells.is_empty() {
+                            window.columns.remove(col_idx);
+                        }
+                    } else if cell.active_tab_index >= cell.tabs.len() {
+                        cell.active_tab_index = cell.tabs.len() - 1;
+                    }
+                    extracted = Some(tab);
+                    break;
+                }
+            }
+            if extracted.is_some() {
+                break;
+            }
+        }
+
+        let tab = extracted.ok_or(ForjaError::LayoutNodeNotFound(from_cell_id))?;
+        self.detached_windows.retain(|w| !w.columns.is_empty());
+
+        let new_cell_id = Uuid::new_v4();
+        for window in self.windows_mut() {
+            for col in &mut window.columns {
+                if let Some(pos) = col.cells.iter().position(|c| c.id == target_cell_id) {
+                    let half_weight = col.cells[pos].height_weight * 0.5;
+                    col.cells[pos].height_weight = half_weight;
+                    col.cells.insert(
+                        pos + 1,
+                        GridCellNode {
+                            id: new_cell_id,
+                            height_weight: half_weight,
+                            active_tab_index: 0,
+                            tabs: vec![tab],
+                        },
+                    );
+                    Self::normalize_window(window);
+                    return Ok(Some(new_cell_id));
+                }
+            }
+        }
+
+        Err(ForjaError::LayoutNodeNotFound(target_cell_id))
+    }
+
+    /// Re-escala pesos de columnas y celdas para garantizar suma >= 1.0 y evitar espacios vacíos en Flexbox.
+    fn normalize_weights(&mut self) {
+        for window in self.windows_mut() {
+            Self::normalize_window(window);
+        }
+    }
+
+    fn normalize_window(window: &mut WindowNode) {
+        if !window.columns.is_empty() {
+            let target_sum = window.columns.len() as f32;
+            let current_sum: f32 = window.columns.iter().map(|c| c.width_weight.max(0.05)).sum();
+            let factor = target_sum / current_sum.max(0.05);
+            for col in &mut window.columns {
+                col.width_weight = (col.width_weight.max(0.05) * factor).max(0.1);
+            }
+        }
+        for col in &mut window.columns {
+            if !col.cells.is_empty() {
+                let target_sum = col.cells.len() as f32;
+                let current_sum: f32 =
+                    col.cells.iter().map(|c| c.height_weight.max(0.05)).sum();
+                let factor = target_sum / current_sum.max(0.05);
+                for cell in &mut col.cells {
+                    cell.height_weight = (cell.height_weight.max(0.05) * factor).max(0.1);
+                }
+            }
+        }
     }
 
     /// Cierra y elimina una ventana desacoplada del layout.
@@ -616,5 +1034,166 @@ mod tests {
         let detached_id_2 = layout.detach_tab(second_cell_again, 0).unwrap();
         layout.close_detached_window(detached_id_2).unwrap();
         assert!(layout.detached_windows.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn moves_tab_between_cells_and_collapses_empty_source() {
+        let mut layout = WorkspaceLayout::default_for_workspace("Forja Test", "/tmp/repo");
+        let first_col = layout.main_window.columns[0].id;
+        let first_cell = layout.main_window.columns[0].cells[0].id;
+
+        layout.split_column(first_col, ToolTab::DockerManager).unwrap();
+        let second_cell = layout.main_window.columns[1].cells[0].id;
+        layout
+            .add_tab(second_cell, ToolTab::RestClient { active_collection_id: None })
+            .unwrap();
+
+        // Mover DockerManager desde second_cell hacia first_cell
+        layout.move_tab(second_cell, 0, first_cell).unwrap();
+        assert_eq!(layout.main_window.columns[0].cells[0].tabs.len(), 2);
+        assert_eq!(layout.main_window.columns[1].cells[0].tabs.len(), 1);
+
+        // Mover la última pestaña de second_cell hacia first_cell colapsa la segunda columna
+        layout.move_tab(second_cell, 0, first_cell).unwrap();
+        assert_eq!(layout.window_stats(), (1, 1, 3));
+    }
+
+    #[test]
+    fn moves_tab_to_new_left_and_right_columns() {
+        let mut layout = WorkspaceLayout::default_for_workspace("Forja Test", "/tmp/repo");
+        let win_id = layout.main_window.id;
+        let first_cell = layout.main_window.columns[0].cells[0].id;
+        layout.add_tab(first_cell, ToolTab::DockerManager).unwrap();
+        layout
+            .add_tab(first_cell, ToolTab::RestClient { active_collection_id: None })
+            .unwrap();
+
+        let left_cell = layout
+            .move_tab_to_new_column(first_cell, 1, win_id, ColumnInsertEdge::Left)
+            .unwrap()
+            .unwrap();
+        assert_eq!(layout.window_stats(), (2, 2, 3));
+        assert_eq!(layout.main_window.columns[0].cells[0].id, left_cell);
+
+        let right_cell = layout
+            .move_tab_to_new_column(first_cell, 1, win_id, ColumnInsertEdge::Right)
+            .unwrap()
+            .unwrap();
+        assert_eq!(layout.window_stats(), (3, 3, 3));
+        assert_eq!(layout.main_window.columns[2].cells[0].id, right_cell);
+    }
+
+    #[test]
+    fn moves_tab_to_split_cell_below() {
+        let mut layout = WorkspaceLayout::default_for_workspace("Forja Test", "/tmp/repo");
+        let first_cell = layout.main_window.columns[0].cells[0].id;
+        layout.add_tab(first_cell, ToolTab::DockerManager).unwrap();
+
+        let lower_cell = layout
+            .move_tab_to_split_cell_below(first_cell, 1, first_cell)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(layout.window_stats(), (1, 2, 2));
+        assert_eq!(layout.main_window.columns[0].cells[1].id, lower_cell);
+    }
+
+    #[test]
+    fn splits_column_to_the_left() {
+        let mut layout = WorkspaceLayout::default_for_workspace("Forja Test", "/tmp/repo");
+        let first_col = layout.main_window.columns[0].id;
+        let left_col = layout
+            .split_column_left(first_col, ToolTab::DockerManager)
+            .unwrap();
+        assert_eq!(layout.window_stats(), (2, 2, 2));
+        assert_eq!(layout.main_window.columns[0].id, left_col);
+        assert_eq!(layout.main_window.columns[1].id, first_col);
+    }
+
+    #[test]
+    fn normalizes_weights_after_split_and_close() {
+        let mut layout = WorkspaceLayout::default_for_workspace("Forja Test", "/tmp/repo");
+        let col0 = layout.main_window.columns[0].id;
+        let col1 = layout.split_column(col0, ToolTab::DockerManager).unwrap();
+        let col2 = layout.split_column(col1, ToolTab::DockerManager).unwrap();
+        let cell2 = layout
+            .main_window
+            .columns
+            .iter()
+            .find(|c| c.id == col2)
+            .unwrap()
+            .cells[0]
+            .id;
+
+        layout.close_tab(cell2, 0).unwrap();
+        let sum: f32 = layout
+            .main_window
+            .columns
+            .iter()
+            .map(|c| c.width_weight)
+            .sum();
+        assert!(sum >= 1.9, "la suma de pesos debe normalizarse, fue {sum}");
+    }
+
+    #[test]
+    fn resizes_adjacent_columns_and_cells_preserving_sum() {
+        let mut layout = WorkspaceLayout::default_for_workspace("Forja Test", "/tmp/repo");
+        let col0 = layout.main_window.columns[0].id;
+        let col1 = layout.split_column(col0, ToolTab::DockerManager).unwrap();
+        let initial_col_sum =
+            layout.main_window.columns[0].width_weight + layout.main_window.columns[1].width_weight;
+
+        layout.resize_adjacent_columns(col0, col1, 0.3).unwrap();
+        let after_col_sum =
+            layout.main_window.columns[0].width_weight + layout.main_window.columns[1].width_weight;
+        assert!((initial_col_sum - after_col_sum).abs() < 0.001);
+        assert!(layout.main_window.columns[0].width_weight > layout.main_window.columns[1].width_weight);
+
+        let top_cell = layout.main_window.columns[0].cells[0].id;
+        let bot_cell = layout.split_cell(top_cell, ToolTab::DockerManager).unwrap();
+        let initial_cell_sum = layout.main_window.columns[0].cells[0].height_weight
+            + layout.main_window.columns[0].cells[1].height_weight;
+
+        layout.resize_adjacent_cells(top_cell, bot_cell, -0.2).unwrap();
+        let after_cell_sum = layout.main_window.columns[0].cells[0].height_weight
+            + layout.main_window.columns[0].cells[1].height_weight;
+        assert!((initial_cell_sum - after_cell_sum).abs() < 0.001);
+        assert!(
+            layout.main_window.columns[0].cells[0].height_weight
+                < layout.main_window.columns[0].cells[1].height_weight
+        );
+    }
+
+    #[test]
+    fn reorder_tab_moves_tabs_within_cell() {
+        let mut layout = WorkspaceLayout::default_for_workspace("Forja Test", "/tmp/repo");
+        let cell_id = layout.main_window.columns[0].cells[0].id;
+        layout.add_tab(cell_id, ToolTab::DockerManager).unwrap();
+        layout
+            .add_tab(
+                cell_id,
+                ToolTab::RestClient {
+                    active_collection_id: None,
+                },
+            )
+            .unwrap();
+        // Tabs: [0: FileManager, 1: DockerManager, 2: RestClient]
+        layout.reorder_tab(cell_id, 0, 2).unwrap();
+        let cell = &layout.main_window.columns[0].cells[0];
+        assert!(matches!(cell.tabs[0], ToolTab::DockerManager));
+        assert!(matches!(cell.tabs[1], ToolTab::RestClient { .. }));
+        assert!(matches!(cell.tabs[2], ToolTab::FileManager { .. }));
+        assert_eq!(cell.active_tab_index, 2);
+
+        // Move backward + clamp to_index
+        layout.reorder_tab(cell_id, 2, 0).unwrap();
+        let cell = &layout.main_window.columns[0].cells[0];
+        assert!(matches!(cell.tabs[0], ToolTab::FileManager { .. }));
+        assert_eq!(cell.active_tab_index, 0);
+
+        layout.reorder_tab(cell_id, 0, usize::MAX).unwrap();
+        let cell = &layout.main_window.columns[0].cells[0];
+        assert!(matches!(cell.tabs[2], ToolTab::FileManager { .. }));
+        assert_eq!(cell.active_tab_index, 2);
     }
 }

@@ -5,15 +5,20 @@ mod grid;
 mod markdown;
 
 use chat::ChatHub;
-use forja_core::{PortAllocator, WorkspaceConfig};
+use forja_core::{Locale, PortAllocator, WorkspaceConfig};
 use forja_storage::{Storage, default_db_path};
 use forja_tools::{ProcessOrchestrator, PtyManager};
-use grid::{SharedAppState, TilingGridView, open_window_for_state};
+use gpui_kit::KeyBinding;
+use grid::{
+    AppearancePreference, CloseActiveTab, QuitApp, SetAppearanceAction, SharedAppState,
+    TilingGridView, apply_appearance, build_app_menus, open_window_for_state,
+};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 fn main() -> anyhow::Result<()> {
     let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+    let locale = Locale::detect_system();
     let db_path = default_db_path()?;
     let workspace_root = std::env::current_dir()?;
     let port_allocator = Arc::new(PortAllocator::default());
@@ -61,6 +66,8 @@ fn main() -> anyhow::Result<()> {
     let main_window_id = layout.main_window.id;
     let detached_ids: Vec<_> = layout.detached_windows.iter().map(|w| w.id).collect();
     let shared_state = SharedAppState {
+        locale,
+        appearance_preference: Arc::new(Mutex::new(AppearancePreference::System)),
         workspace_id,
         workspace_name,
         workspace_root,
@@ -72,12 +79,38 @@ fn main() -> anyhow::Result<()> {
         pty_manager,
         orchestrator,
         chat_hub,
+        cross_window_drag_tab: Arc::new(Mutex::new(None)),
     };
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            apply_appearance(AppearancePreference::System, None, cx);
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", QuitApp, None),
+                KeyBinding::new("ctrl-q", QuitApp, None),
+                KeyBinding::new("cmd-w", CloseActiveTab, None),
+                KeyBinding::new("ctrl-w", CloseActiveTab, None),
+            ]);
+            cx.on_action(|_: &QuitApp, cx| {
+                cx.quit();
+            });
+            let appearance_for_action = Arc::clone(&shared_state.appearance_preference);
+            cx.on_action(move |action: &SetAppearanceAction, cx| {
+                *appearance_for_action
+                    .lock()
+                    .expect("mutex appearance envenenado") = action.preference;
+                apply_appearance(action.preference, None, cx);
+                cx.set_menus(build_app_menus(locale, action.preference));
+            });
+            cx.set_menus(build_app_menus(locale, AppearancePreference::System));
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
             open_window_for_state(shared_state.clone(), main_window_id, true, cx);
             for detached_id in detached_ids {
                 open_window_for_state(shared_state.clone(), detached_id, false, cx);
