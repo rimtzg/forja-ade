@@ -1,5 +1,9 @@
 use crate::chat::ChatHub;
+use crate::diff::{
+    DiffLineKind, DiffViewMode, compute_line_diff, diff_stats, to_split_rows,
+};
 use crate::editor::{CodeEditorBuffer, build_minimap_bars};
+use crate::markdown::MarkdownBuffer;
 use forja_agents::ExecutionMode;
 use forja_core::{GridCellNode, MarkdownViewMode, ToolTab, WorkspaceLayout};
 use forja_storage::Storage;
@@ -9,6 +13,7 @@ use forja_tools::{
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Editor, Input, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -104,6 +109,8 @@ pub struct TilingGridView {
     pending_scroll_to_right: HashSet<Uuid>,
     chat_inputs: HashMap<Uuid, Entity<InputState>>,
     code_editors: HashMap<(Uuid, String), CodeEditorBuffer>,
+    markdown_editors: HashMap<(Uuid, String), MarkdownBuffer>,
+    diff_modes: HashMap<(Uuid, String), DiffViewMode>,
     selected_process_id: Option<String>,
     next_tool_counter: usize,
     status_message: String,
@@ -153,6 +160,8 @@ impl TilingGridView {
             pending_scroll_to_right: HashSet::new(),
             chat_inputs: HashMap::new(),
             code_editors: HashMap::new(),
+            markdown_editors: HashMap::new(),
+            diff_modes: HashMap::new(),
             selected_process_id,
             next_tool_counter: 0,
             status_message: if is_main_window {
@@ -205,7 +214,7 @@ impl TilingGridView {
     fn next_sample_tab(&mut self) -> ToolTab {
         let idx = self.next_tool_counter;
         self.next_tool_counter += 1;
-        match idx % 9 {
+        match idx % 10 {
             0 => ToolTab::Terminal {
                 pty_id: Uuid::new_v4(),
                 title: format!("zsh-{}", idx + 1),
@@ -223,14 +232,18 @@ impl TilingGridView {
                 path: "crates/forja-core/src/layout.rs".into(),
                 cursor_line: Some(1),
             },
-            5 => ToolTab::GitVisual {
+            5 => ToolTab::MarkdownEditor {
+                path: "README.md".into(),
+                mode: MarkdownViewMode::Split,
+            },
+            6 => ToolTab::GitVisual {
                 repository_id: "forja-ade".into(),
             },
-            6 => ToolTab::ChromiumBrowser {
+            7 => ToolTab::ChromiumBrowser {
                 url: "http://localhost:3000".into(),
                 debug_port: 9222,
             },
-            7 => ToolTab::RestClient {
+            8 => ToolTab::RestClient {
                 active_collection_id: None,
             },
             _ => ToolTab::DatabaseClient {
@@ -1140,6 +1153,8 @@ impl TilingGridView {
             line_count,
             show_goto,
             show_find,
+            saved_content,
+            current_content,
             editor_state,
             goto_input,
             find_input,
@@ -1155,6 +1170,8 @@ impl TilingGridView {
                 content.lines().count().max(1),
                 buf.show_goto_bar,
                 buf.show_find_bar,
+                buf.saved_content.clone(),
+                content.clone(),
                 buf.editor_state.clone(),
                 buf.goto_input.clone(),
                 buf.find_input.clone(),
@@ -1163,9 +1180,22 @@ impl TilingGridView {
             )
         };
 
+        let diff_mode = self
+            .diff_modes
+            .get(&key)
+            .copied()
+            .unwrap_or(DiffViewMode::Off);
+        let diff_lines = if diff_mode != DiffViewMode::Off {
+            compute_line_diff(&saved_content, &current_content)
+        } else {
+            Vec::new()
+        };
+        let (added_count, removed_count) = diff_stats(&diff_lines);
+
         let key_save = key.clone();
         let key_goto_toggle = key.clone();
         let key_find_toggle = key.clone();
+        let key_diff_toggle = key.clone();
         let key_reload = key.clone();
         let key_shortcuts = key.clone();
         let key_goto_exec = key.clone();
@@ -1254,6 +1284,27 @@ impl TilingGridView {
                                     buf.show_find_bar = !buf.show_find_bar;
                                     cx.notify();
                                 }
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("ed-diff-{cell_id}").into()))
+                            .xsmall()
+                            .ghost()
+                            .label(if diff_mode == DiffViewMode::Off {
+                                diff_mode.label().to_string()
+                            } else {
+                                format!("{} (+{added_count}/-{removed_count})", diff_mode.label())
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let next = this
+                                    .diff_modes
+                                    .get(&key_diff_toggle)
+                                    .copied()
+                                    .unwrap_or(DiffViewMode::Off)
+                                    .next();
+                                this.diff_modes.insert(key_diff_toggle.clone(), next);
+                                this.status_message = format!("Comparador: {}", next.label());
+                                cx.notify();
                             })),
                     )
                     .child(
@@ -1381,6 +1432,131 @@ impl TilingGridView {
             );
         }
 
+        if diff_mode == DiffViewMode::Inline {
+            let mut rows = Vec::with_capacity(diff_lines.len());
+            for line in &diff_lines {
+                let (prefix, bg, text_color) = match line.kind {
+                    DiffLineKind::Context => (" ", theme.transparent, theme.muted_foreground),
+                    DiffLineKind::Added => ("+", Hsla::from(rgb(0x14532d)), Hsla::from(rgb(0xbbf7d0))),
+                    DiffLineKind::Removed => ("-", Hsla::from(rgb(0x7f1d1d)), Hsla::from(rgb(0xfecaca))),
+                };
+                let old_no = line
+                    .old_line
+                    .map(|n| format!("{n:>4}"))
+                    .unwrap_or_else(|| "    ".into());
+                let new_no = line
+                    .new_line
+                    .map(|n| format!("{n:>4}"))
+                    .unwrap_or_else(|| "    ".into());
+                rows.push(
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .px_2()
+                        .py(px(1.0))
+                        .bg(bg)
+                        .text_color(text_color)
+                        .font_family("Menlo")
+                        .text_xs()
+                        .child(format!("{old_no} {new_no} {prefix} {}", line.text))
+                        .into_any_element(),
+                );
+            }
+            return container
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("ed-diff-inline-{cell_id}").into()))
+                        .v_flex()
+                        .flex_1()
+                        .size_full()
+                        .min_h_0()
+                        .p_2()
+                        .bg(rgb(0x111318))
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
+                .into_any_element();
+        }
+
+        if diff_mode == DiffViewMode::Split {
+            let split_rows = to_split_rows(&diff_lines);
+            let mut left_els = Vec::with_capacity(split_rows.len());
+            let mut right_els = Vec::with_capacity(split_rows.len());
+            for row in &split_rows {
+                let (l_bg, l_fg, l_txt) = match &row.left {
+                    Some(l) => (
+                        Hsla::from(rgb(0x7f1d1d)),
+                        Hsla::from(rgb(0xfecaca)),
+                        format!("{:>4} - {}", l.old_line.unwrap_or(0), l.text),
+                    ),
+                    None => (theme.transparent, theme.muted_foreground, String::new()),
+                };
+                let (l_bg, l_fg) = match row.left.as_ref().map(|l| l.kind) {
+                    Some(DiffLineKind::Context) => (theme.transparent, theme.muted_foreground),
+                    _ => (l_bg, l_fg),
+                };
+                left_els.push(
+                    div()
+                        .px_2()
+                        .py(px(1.0))
+                        .bg(l_bg)
+                        .text_color(l_fg)
+                        .font_family("Menlo")
+                        .text_xs()
+                        .child(if l_txt.is_empty() { " ".into() } else { l_txt })
+                        .into_any_element(),
+                );
+
+                let (r_bg, r_fg, r_txt) = match &row.right {
+                    Some(r) if r.kind == DiffLineKind::Added => (
+                        Hsla::from(rgb(0x14532d)),
+                        Hsla::from(rgb(0xbbf7d0)),
+                        format!("{:>4} + {}", r.new_line.unwrap_or(0), r.text),
+                    ),
+                    Some(r) => (
+                        theme.transparent,
+                        theme.muted_foreground,
+                        format!("{:>4}   {}", r.new_line.unwrap_or(0), r.text),
+                    ),
+                    None => (theme.transparent, theme.muted_foreground, String::new()),
+                };
+                right_els.push(
+                    div()
+                        .px_2()
+                        .py(px(1.0))
+                        .bg(r_bg)
+                        .text_color(r_fg)
+                        .font_family("Menlo")
+                        .text_xs()
+                        .child(if r_txt.is_empty() { " ".into() } else { r_txt })
+                        .into_any_element(),
+                );
+            }
+
+            return container
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("ed-diff-split-{cell_id}").into()))
+                        .h_flex()
+                        .flex_1()
+                        .size_full()
+                        .min_h_0()
+                        .bg(rgb(0x111318))
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .border_r_1()
+                                .border_color(theme.border)
+                                .children(left_els),
+                        )
+                        .child(div().v_flex().flex_1().min_w_0().children(right_els)),
+                )
+                .into_any_element();
+        }
+
         let mut minimap_items: Vec<AnyElement> = Vec::with_capacity(minimap_bars.len());
         for (bar_idx, (target_line, density)) in minimap_bars.into_iter().enumerate() {
             let key_jump = key_minimap.clone();
@@ -1444,6 +1620,282 @@ impl TilingGridView {
                     )
                     .child(minimap),
             )
+            .into_any_element()
+    }
+
+    fn render_markdown_editor_body(
+        &mut self,
+        cell_id: Uuid,
+        tab_index: usize,
+        path: String,
+        mode: MarkdownViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let key = (cell_id, path.clone());
+        let workspace_root = self.state.workspace_root.clone();
+
+        if !self.markdown_editors.contains_key(&key) {
+            let buf = MarkdownBuffer::open(&workspace_root, &path, window, cx);
+            self.markdown_editors.insert(key.clone(), buf);
+        }
+
+        let (display_path, is_dirty, content, editor_state, preview_scroll) = {
+            let buf = self
+                .markdown_editors
+                .get(&key)
+                .expect("MarkdownBuffer recién insertado");
+            (
+                buf.display_path.clone(),
+                buf.is_dirty(cx),
+                buf.current_content(cx),
+                buf.editor_state.clone(),
+                buf.preview_scroll.clone(),
+            )
+        };
+
+        let key_save = key.clone();
+        let key_shortcut = key.clone();
+        let key_sync_top = key.clone();
+        let key_sync_mid = key.clone();
+        let key_sync_bot = key.clone();
+
+        let format_buttons: [(&str, &str); 6] = [
+            ("H1", "# "),
+            ("H2", "## "),
+            ("B", "**negrita**"),
+            ("I", "*cursiva*"),
+            ("Code", "```rust\n\n```"),
+            ("Lista", "- elemento"),
+        ];
+
+        let mut fmt_row = div().h_flex().items_center().gap_1();
+        for (btn_idx, (label, snippet)) in format_buttons.into_iter().enumerate() {
+            let key_fmt = key.clone();
+            fmt_row = fmt_row.child(
+                Button::new(ElementId::Name(format!("md-fmt-{cell_id}-{btn_idx}").into()))
+                    .xsmall()
+                    .ghost()
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(buf) = this.markdown_editors.get(&key_fmt) {
+                            buf.insert_format_snippet(snippet, window, cx);
+                            this.status_message = format!("Formato aplicado: {label}");
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+
+        let toolbar = div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(if is_dirty {
+                                format!("● {display_path}")
+                            } else {
+                                display_path.clone()
+                            }),
+                    )
+                    .child(fmt_row),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(ElementId::Name(format!("md-raw-{cell_id}").into()))
+                            .xsmall()
+                            .ghost()
+                            .label(if mode == MarkdownViewMode::Raw {
+                                "[Raw]"
+                            } else {
+                                "Raw"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mutate_layout("Vista Markdown: Raw", cx, |layout| {
+                                    layout.set_markdown_mode(cell_id, tab_index, MarkdownViewMode::Raw)
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("md-split-{cell_id}").into()))
+                            .xsmall()
+                            .ghost()
+                            .label(if mode == MarkdownViewMode::Split {
+                                "[Split]"
+                            } else {
+                                "Split"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mutate_layout("Vista Markdown: Split", cx, |layout| {
+                                    layout.set_markdown_mode(cell_id, tab_index, MarkdownViewMode::Split)
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("md-prev-{cell_id}").into()))
+                            .xsmall()
+                            .ghost()
+                            .label(if mode == MarkdownViewMode::Preview {
+                                "[Preview]"
+                            } else {
+                                "Preview"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mutate_layout("Vista Markdown: Preview", cx, |layout| {
+                                    layout.set_markdown_mode(
+                                        cell_id,
+                                        tab_index,
+                                        MarkdownViewMode::Preview,
+                                    )
+                                });
+                            })),
+                    )
+                    .when(mode != MarkdownViewMode::Raw, |el| {
+                        el.child(
+                            Button::new(ElementId::Name(format!("md-sync-top-{cell_id}").into()))
+                                .xsmall()
+                                .ghost()
+                                .label("Sync↑")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(buf) = this.markdown_editors.get(&key_sync_top) {
+                                        buf.sync_preview_scroll(0.0);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(ElementId::Name(format!("md-sync-mid-{cell_id}").into()))
+                                .xsmall()
+                                .ghost()
+                                .label("50%")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(buf) = this.markdown_editors.get(&key_sync_mid) {
+                                        buf.sync_preview_scroll(0.5);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(ElementId::Name(format!("md-sync-bot-{cell_id}").into()))
+                                .xsmall()
+                                .ghost()
+                                .label("Sync↓")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(buf) = this.markdown_editors.get(&key_sync_bot) {
+                                        buf.sync_preview_scroll(1.0);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(ElementId::Name(format!("md-save-{cell_id}").into()))
+                            .xsmall()
+                            .primary()
+                            .label("Guardar (⌘S)")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(buf) = this.markdown_editors.get_mut(&key_save) {
+                                    match buf.save(cx) {
+                                        Ok(()) => {
+                                            this.status_message =
+                                                format!("Guardado: {}", buf.display_path);
+                                        }
+                                        Err(err) => {
+                                            this.status_message =
+                                                format!("Error al guardar: {err}");
+                                        }
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+
+        let preview_pane = div()
+            .id(ElementId::Name(format!("md-preview-{cell_id}").into()))
+            .track_scroll(&preview_scroll)
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .p_4()
+            .overflow_y_scroll()
+            .child(TextView::markdown(
+                ElementId::Name(format!("md-tv-{cell_id}").into()),
+                content,
+            ));
+
+        let editor_pane = div()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .child(Editor::new(&editor_state).h_full().bordered(false));
+
+        let body: AnyElement = match mode {
+            MarkdownViewMode::Raw => editor_pane.into_any_element(),
+            MarkdownViewMode::Preview => preview_pane.into_any_element(),
+            MarkdownViewMode::Split => div()
+                .h_flex()
+                .flex_1()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .border_r_1()
+                        .border_color(theme.border)
+                        .child(editor_pane),
+                )
+                .child(preview_pane)
+                .into_any_element(),
+        };
+
+        div()
+            .id(ElementId::Name(format!("md-wrap-{cell_id}").into()))
+            .v_flex()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let cmd_or_ctrl =
+                    event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
+                if cmd_or_ctrl && event.keystroke.key.as_str() == "s"
+                    && let Some(buf) = this.markdown_editors.get_mut(&key_shortcut)
+                {
+                    if let Err(err) = buf.save(cx) {
+                        this.status_message = format!("Error al guardar: {err}");
+                    } else {
+                        this.status_message = format!("Guardado: {}", buf.display_path);
+                    }
+                    cx.notify();
+                }
+            }))
+            .child(toolbar)
+            .child(body)
             .into_any_element()
     }
 
@@ -1521,6 +1973,9 @@ impl TilingGridView {
                                 this.terminal_focus_handles.remove(&pty_id);
                             } else if let ToolTab::CodeEditor { path, .. } = &tab_to_close {
                                 this.code_editors.remove(&(cell_id, path.clone()));
+                                this.diff_modes.remove(&(cell_id, path.clone()));
+                            } else if let ToolTab::MarkdownEditor { path, .. } = &tab_to_close {
+                                this.markdown_editors.remove(&(cell_id, path.clone()));
                             }
                             this.mutate_layout("Pestaña cerrada", cx, |layout| {
                                 layout.close_tab(cell_id, idx)
@@ -1634,6 +2089,9 @@ impl TilingGridView {
             }
             Some(ToolTab::CodeEditor { path, cursor_line }) => {
                 self.render_code_editor_body(cell_id, path, cursor_line, window, cx)
+            }
+            Some(ToolTab::MarkdownEditor { path, mode }) => {
+                self.render_markdown_editor_body(cell_id, active_idx, path, mode, window, cx)
             }
             Some(ToolTab::FileManager { current_path }) => {
                 self.render_file_manager_body(cell_id, active_idx, current_path, cx)

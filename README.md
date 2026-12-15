@@ -24,11 +24,12 @@ forja-ade/
   - Interfaz *Tiling Grid* persistente con pestañas por celda y ventanas desacoplables (`forja-ui`).
   - Terminal PTY nativa (`portable-pty`) y orquestador de procesos estilo `mprocs` (`forja-tools`).
   - Navegador de archivos estilo Miller Columns con scroll horizontal, auto-scroll y Drag & Drop hacia Terminal/celdas/Chat.
-- **Fase 2 — En progreso:**
+- **Fase 2 — Completada:**
   - **Parte 2.1:** Motor de permisos/sandboxing (`PermissionEvaluator`), `AgentProvider`, `CliAgentAdapter`, `OrchestratorDispatcher` y persistencia de sesiones/mensajes de chat.
   - **Parte 2.2:** Interfaz interactiva de **Chat Agéntico y Planificador** (`PlanFirst`/`Direct`, selector de proveedor, streaming en vivo, tarjetas de aprobación de permisos y ramificación de sesiones).
   - **Parte 2.3:** **Editor de código estilo Sublime Text** (`tree-sitter`, números de línea, minimapa interactivo, *Go to Line* `Cmd/Ctrl+G`, *Find & Replace* `Cmd/Ctrl+F` y guardado explícito `Cmd/Ctrl+S`).
-  - **Pendiente en Fase 2:** Editor/lector Markdown estilo StackEdit (*scroll sync*) y comparador visual de diffs.
+  - **Parte 2.4:** **Editor/lector Markdown estilo StackEdit** (barra de formato, modos `Raw` / `Split` / `Preview`, *scroll sync*) y **comparador visual de diffs** (*Inline* y *Side-by-Side*).
+- **Siguiente — Fase 3:** Servidor MCP interno (`forja-mcp-bridge`), Cliente REST/HTTP, controlador Chromium CDP (`chromiumoxide`) y cliente Git visual de 3 paneles con *Squash & Merge*.
 
 ## Requisitos y Comandos
 

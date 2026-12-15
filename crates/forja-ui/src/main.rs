@@ -1,6 +1,8 @@
 mod chat;
+mod diff;
 mod editor;
 mod grid;
+mod markdown;
 
 use chat::ChatHub;
 use forja_core::{PortAllocator, WorkspaceConfig};

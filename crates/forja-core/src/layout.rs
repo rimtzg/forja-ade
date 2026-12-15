@@ -316,6 +316,27 @@ impl WorkspaceLayout {
         Err(ForjaError::LayoutNodeNotFound(cell_id))
     }
 
+    /// Actualiza el modo de vista (`Raw`, `Split`, `Preview`) de una pestaña `ToolTab::MarkdownEditor`.
+    pub fn set_markdown_mode(
+        &mut self,
+        cell_id: Uuid,
+        tab_index: usize,
+        new_mode: MarkdownViewMode,
+    ) -> Result<()> {
+        for window in self.windows_mut() {
+            for col in &mut window.columns {
+                if let Some(cell) = col.cells.iter_mut().find(|c| c.id == cell_id) {
+                    if let Some(ToolTab::MarkdownEditor { mode, .. }) = cell.tabs.get_mut(tab_index)
+                    {
+                        *mode = new_mode;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(cell_id))
+    }
+
     /// Desacopla una pestaña en una nueva ventana independiente y devuelve su `WindowNode.id`.
     pub fn detach_tab(&mut self, cell_id: Uuid, tab_index: usize) -> Result<Uuid> {
         let total_main_tabs: usize = self
