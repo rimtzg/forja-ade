@@ -25,9 +25,11 @@ uuid = { version = "1.29", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "migrate"] }
 git2 = { version = "0.20", default-features = false }
+portable-pty = "0.9"
 directories = "6.0"
 gpui-kit = "1.0"
 tempfile = "3"
 
 forja-core = { path = "crates/forja-core" }
 forja-storage = { path = "crates/forja-storage" }
+forja-tools = { path = "crates/forja-tools" }
