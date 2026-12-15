@@ -1,7 +1,9 @@
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, McpToolCallResult, McpToolDefinition};
 use anyhow::Context;
 use forja_core::{MarkdownViewMode, ToolTab, WorkspaceLayout};
-use forja_tools::{HttpMethod, ProcessOrchestrator, RestRequestSpec, execute_rest_request};
+use forja_tools::{
+    CdpController, HttpMethod, ProcessOrchestrator, RestRequestSpec, execute_rest_request,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,6 +21,7 @@ pub struct ForjaWorkspaceBackend {
     pub layout: Arc<Mutex<WorkspaceLayout>>,
     pub layout_revision: Arc<AtomicU64>,
     pub orchestrator: Arc<ProcessOrchestrator>,
+    pub cdp: Arc<CdpController>,
 }
 
 impl ForjaWorkspaceBackend {
@@ -154,6 +157,37 @@ impl McpServer {
                     "additionalProperties": false
                 }),
             },
+            McpToolDefinition {
+                name: "cdp_status".into(),
+                description: "Devuelve el estado de la sesión Chromium CDP (conectado, URL activa, conteo de consola y red).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            McpToolDefinition {
+                name: "cdp_console_logs".into(),
+                description: "Devuelve los últimos mensajes capturados de la consola de Chromium CDP.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "tail": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    },
+                    "additionalProperties": false
+                }),
+            },
+            McpToolDefinition {
+                name: "cdp_network_requests".into(),
+                description: "Devuelve las últimas peticiones de red observadas en Chromium CDP.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "tail": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    },
+                    "additionalProperties": false
+                }),
+            },
         ]
     }
 
@@ -228,6 +262,9 @@ impl McpServer {
             "get_process_logs" => self.tool_get_process_logs(&args),
             "open_file_tab" => self.tool_open_file_tab(&args),
             "http_request" => self.tool_http_request(&args).await,
+            "cdp_status" => self.tool_cdp_status(),
+            "cdp_console_logs" => self.tool_cdp_console_logs(&args),
+            "cdp_network_requests" => self.tool_cdp_network_requests(&args),
             _ => Err(anyhow::anyhow!("Herramienta desconocida: {name}")),
         };
         match outcome {
@@ -489,6 +526,48 @@ impl McpServer {
             "body": resp.body,
         }))
     }
+
+    fn tool_cdp_status(&self) -> anyhow::Result<Value> {
+        let snap = self.backend.cdp.snapshot();
+        Ok(json!({
+            "connected": snap.connected,
+            "debug_port": snap.debug_port,
+            "target_url": snap.target_url,
+            "target_title": snap.target_title,
+            "console_count": snap.console_logs.len(),
+            "network_count": snap.network_entries.len(),
+            "last_eval_output": snap.last_eval_output,
+            "last_error": snap.last_error,
+        }))
+    }
+
+    fn tool_cdp_console_logs(&self, args: &Value) -> anyhow::Result<Value> {
+        let tail = args
+            .get("tail")
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(1, 500) as usize)
+            .unwrap_or(DEFAULT_LOG_TAIL);
+        let snap = self.backend.cdp.snapshot();
+        let start = snap.console_logs.len().saturating_sub(tail);
+        Ok(json!({
+            "connected": snap.connected,
+            "entries": &snap.console_logs[start..],
+        }))
+    }
+
+    fn tool_cdp_network_requests(&self, args: &Value) -> anyhow::Result<Value> {
+        let tail = args
+            .get("tail")
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(1, 500) as usize)
+            .unwrap_or(DEFAULT_LOG_TAIL);
+        let snap = self.backend.cdp.snapshot();
+        let start = snap.network_entries.len().saturating_sub(tail);
+        Ok(json!({
+            "connected": snap.connected,
+            "entries": &snap.network_entries[start..],
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -513,6 +592,7 @@ mod tests {
             layout: Arc::new(Mutex::new(layout)),
             layout_revision: Arc::new(AtomicU64::new(1)),
             orchestrator,
+            cdp: Arc::new(CdpController::new(9222)),
         });
         McpServer::new(backend)
     }
@@ -554,7 +634,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 10);
     }
 
     #[tokio::test]

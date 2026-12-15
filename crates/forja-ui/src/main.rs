@@ -1,3 +1,4 @@
+mod cdp;
 mod chat;
 mod diff;
 mod editor;
@@ -9,7 +10,7 @@ use chat::ChatHub;
 use forja_core::{Locale, PortAllocator, WorkspaceConfig};
 use forja_mcp::{ForjaWorkspaceBackend, McpServer, bind_and_serve};
 use forja_storage::{Storage, default_db_path};
-use forja_tools::{ProcessOrchestrator, PtyManager};
+use forja_tools::{CdpController, ProcessOrchestrator, PtyManager};
 use gpui_kit::KeyBinding;
 use grid::{
     AppearancePreference, CloseActiveTab, QuitApp, SetAppearanceAction, SharedAppState,
@@ -26,6 +27,7 @@ fn main() -> anyhow::Result<()> {
     let port_allocator = Arc::new(PortAllocator::default());
     let pty_manager = Arc::new(PtyManager::new());
     let chat_hub = Arc::new(ChatHub::new());
+    let cdp = Arc::new(CdpController::new(9222));
 
     let orchestrator = match WorkspaceConfig::load_from_dir(&workspace_root) {
         Ok(cfg) => Arc::new(ProcessOrchestrator::from_config(
@@ -84,6 +86,7 @@ fn main() -> anyhow::Result<()> {
         layout: Arc::clone(&shared_layout),
         layout_revision: Arc::clone(&layout_revision),
         orchestrator: Arc::clone(&orchestrator),
+        cdp: Arc::clone(&cdp),
     });
     let _mcp_handle = runtime.block_on(async {
         bind_and_serve(Arc::new(McpServer::new(mcp_backend))).await
@@ -104,6 +107,7 @@ fn main() -> anyhow::Result<()> {
         pty_manager,
         orchestrator,
         chat_hub,
+        cdp,
         mcp_addr,
         cross_window_drag_tab: Arc::new(Mutex::new(None)),
     };

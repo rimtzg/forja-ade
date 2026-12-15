@@ -196,7 +196,7 @@ mod tests {
     use super::*;
     use crate::server::ForjaWorkspaceBackend;
     use forja_core::{PortAllocator, WorkspaceLayout};
-    use forja_tools::ProcessOrchestrator;
+    use forja_tools::{CdpController, ProcessOrchestrator};
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU64;
     use tempfile::tempdir;
@@ -219,6 +219,7 @@ mod tests {
             layout: Arc::new(Mutex::new(layout)),
             layout_revision: Arc::new(AtomicU64::new(1)),
             orchestrator,
+            cdp: Arc::new(CdpController::new(9222)),
         });
         let handle = bind_and_serve(Arc::new(McpServer::new(backend)))
             .await

@@ -1,3 +1,4 @@
+use crate::cdp::{CdpPanelState, CdpPanelTab};
 use crate::chat::ChatHub;
 use crate::diff::{
     DiffLineKind, DiffViewMode, compute_line_diff, diff_stats, to_split_rows,
@@ -11,7 +12,7 @@ use forja_core::{
 };
 use forja_storage::{SavedRestRequestRecord, Storage};
 use forja_tools::{
-    HttpMethod, ProcessOrchestrator, ProcessStatus, PtyManager, RestRequestSpec,
+    CdpController, HttpMethod, ProcessOrchestrator, ProcessStatus, PtyManager, RestRequestSpec,
     build_miller_columns, execute_rest_request, quote_shell_path,
 };
 use gpui_kit::component::button::*;
@@ -371,6 +372,7 @@ pub struct SharedAppState {
     pub pty_manager: Arc<PtyManager>,
     pub orchestrator: Arc<ProcessOrchestrator>,
     pub chat_hub: Arc<ChatHub>,
+    pub cdp: Arc<CdpController>,
     pub mcp_addr: Option<String>,
     pub cross_window_drag_tab: Arc<Mutex<Option<(PathBuf, DraggedTab)>>>,
 }
@@ -453,6 +455,7 @@ pub struct TilingGridView {
     markdown_editors: HashMap<(Uuid, String), MarkdownBuffer>,
     diff_modes: HashMap<(Uuid, String), DiffViewMode>,
     rest_clients: HashMap<Uuid, RestClientState>,
+    cdp_panels: HashMap<Uuid, CdpPanelState>,
     selected_process_id: Option<String>,
     active_resize: Option<ActiveResize>,
     status_message: String,
@@ -478,17 +481,20 @@ impl TilingGridView {
         let pty_bg = Arc::clone(&state.pty_manager);
         let orch_bg = Arc::clone(&state.orchestrator);
         let chat_bg = Arc::clone(&state.chat_hub);
+        let cdp_bg = Arc::clone(&state.cdp);
         let layout_rev_bg = Arc::clone(&state.layout_revision);
         cx.spawn(async move |this, cx| {
             let mut last_rev = pty_bg.total_revision()
                 + orch_bg.revision()
                 + chat_bg.revision()
+                + cdp_bg.revision()
                 + layout_rev_bg.load(Ordering::Relaxed);
             loop {
                 cx.background_executor().timer(Duration::from_millis(80)).await;
                 let current_rev = pty_bg.total_revision()
                     + orch_bg.revision()
                     + chat_bg.revision()
+                    + cdp_bg.revision()
                     + layout_rev_bg.load(Ordering::Relaxed);
                 if current_rev != last_rev {
                     last_rev = current_rev;
@@ -520,6 +526,7 @@ impl TilingGridView {
             markdown_editors: HashMap::new(),
             diff_modes: HashMap::new(),
             rest_clients: HashMap::new(),
+            cdp_panels: HashMap::new(),
             selected_process_id,
             active_resize: None,
             status_message: initial_status.into(),
@@ -712,6 +719,9 @@ impl TilingGridView {
             }
             ToolTab::RestClient { .. } => {
                 self.rest_clients.remove(&cell_id);
+            }
+            ToolTab::ChromiumBrowser { .. } => {
+                self.cdp_panels.remove(&cell_id);
             }
             _ => {}
         }
@@ -2025,6 +2035,384 @@ impl TilingGridView {
                     .child(req_editor_panel)
                     .child(response_panel),
             )
+            .into_any_element()
+    }
+
+    fn render_cdp_panel_body(
+        &mut self,
+        cell_id: Uuid,
+        initial_url: String,
+        debug_port: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        if !self.cdp_panels.contains_key(&cell_id) {
+            self.cdp_panels
+                .insert(cell_id, CdpPanelState::new(&initial_url, window, cx));
+        }
+
+        let Some(panel) = self.cdp_panels.get(&cell_id) else {
+            return div().into_any_element();
+        };
+        let active_tab = panel.active_tab;
+        let url_input = panel.url_input.clone();
+        let eval_input = panel.eval_input.clone();
+        let url_for_launch = url_input.clone();
+        let url_for_go = url_input.clone();
+        let eval_for_run = eval_input.clone();
+
+        let snap = self.state.cdp.snapshot();
+        let conn_color = if snap.connected {
+            Hsla::from(rgb(0x22c55e))
+        } else {
+            theme.muted_foreground
+        };
+
+        let top_bar = div()
+            .h_flex()
+            .items_center()
+            .gap_1()
+            .p_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(conn_color)
+                    .child(format!("● CDP :{debug_port}")),
+            )
+            .child(
+                Button::new(ElementId::Name(format!("cdp-launch-{cell_id}").into()))
+                    .xsmall()
+                    .outline()
+                    .label("Launch")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let target_url = url_for_launch.read(cx).value().to_string();
+                        match this.state.cdp.launch_browser(&target_url) {
+                            Ok(pid) => {
+                                this.status_message = format!("Chromium lanzado (PID {pid})");
+                            }
+                            Err(err) => {
+                                this.state.cdp.set_error(err.to_string());
+                                this.status_message = format!("Error CDP: {err}");
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(ElementId::Name(format!("cdp-conn-{cell_id}").into()))
+                    .xsmall()
+                    .primary()
+                    .label(if snap.connected { "Disconnect" } else { "Connect" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let cdp = Arc::clone(&this.state.cdp);
+                        if snap.connected {
+                            cdp.disconnect();
+                            this.status_message = "CDP desconectado".into();
+                        } else {
+                            this.status_message = format!("Conectando CDP :{debug_port}...");
+                            this.state.runtime.spawn(async move {
+                                if let Err(err) = cdp.connect().await {
+                                    cdp.set_error(err.to_string());
+                                }
+                            });
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1().min_w_0().child(Input::new(&url_input)))
+            .child(
+                Button::new(ElementId::Name(format!("cdp-go-{cell_id}").into()))
+                    .xsmall()
+                    .outline()
+                    .label("Go")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let url = url_for_go.read(cx).value().to_string();
+                        let cdp = Arc::clone(&this.state.cdp);
+                        this.state.runtime.spawn(async move {
+                            if let Err(err) = cdp.navigate(&url).await {
+                                cdp.set_error(err.to_string());
+                            }
+                        });
+                    })),
+            )
+            .child(
+                Button::new(ElementId::Name(format!("cdp-reload-{cell_id}").into()))
+                    .xsmall()
+                    .outline()
+                    .label("↻")
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        let cdp = Arc::clone(&this.state.cdp);
+                        this.state.runtime.spawn(async move {
+                            if let Err(err) = cdp.reload().await {
+                                cdp.set_error(err.to_string());
+                            }
+                        });
+                    })),
+            );
+
+        let subtabs_bar = div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(ElementId::Name(format!("cdp-tab-ctrl-{cell_id}").into()))
+                            .xsmall()
+                            .label("Control / JS")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(p) = this.cdp_panels.get_mut(&cell_id) {
+                                    p.active_tab = CdpPanelTab::Control;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("cdp-tab-net-{cell_id}").into()))
+                            .xsmall()
+                            .label(format!("Red ({})", snap.network_entries.len()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(p) = this.cdp_panels.get_mut(&cell_id) {
+                                    p.active_tab = CdpPanelTab::Network;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("cdp-tab-con-{cell_id}").into()))
+                            .xsmall()
+                            .label(format!("Consola ({})", snap.console_logs.len()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(p) = this.cdp_panels.get_mut(&cell_id) {
+                                    p.active_tab = CdpPanelTab::Console;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                Button::new(ElementId::Name(format!("cdp-clear-{cell_id}").into()))
+                    .xsmall()
+                    .ghost()
+                    .label("Clear")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match active_tab {
+                            CdpPanelTab::Network => this.state.cdp.clear_network(),
+                            CdpPanelTab::Console => this.state.cdp.clear_console(),
+                            CdpPanelTab::Control => {
+                                this.state.cdp.clear_console();
+                                this.state.cdp.clear_network();
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
+
+        let content: AnyElement = match active_tab {
+            CdpPanelTab::Control => {
+                let eval_output = snap
+                    .last_error
+                    .clone()
+                    .or(snap.last_eval_output.clone())
+                    .unwrap_or_else(|| {
+                        "Ejecuta una expresión JS (ej. `document.title`) tras conectar con Chromium."
+                            .to_string()
+                    });
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .p_2()
+                    .gap_2()
+                    .bg(theme.background)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "Target: {} ({})",
+                                if snap.target_title.is_empty() {
+                                    "sin sesión"
+                                } else {
+                                    &snap.target_title
+                                },
+                                snap.target_url
+                            )),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(Input::new(&eval_input)))
+                            .child(
+                                Button::new(ElementId::Name(format!("cdp-eval-{cell_id}").into()))
+                                    .small()
+                                    .primary()
+                                    .label("Eval")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let expr = eval_for_run.read(cx).value().to_string();
+                                        let cdp = Arc::clone(&this.state.cdp);
+                                        this.state.runtime.spawn(async move {
+                                            if let Err(err) = cdp.eval_js(&expr).await {
+                                                cdp.set_error(err.to_string());
+                                            }
+                                        });
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .p_2()
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(rgb(0x111318))
+                            .text_xs()
+                            .text_color(rgb(0xe5e7eb))
+                            .child(eval_output),
+                    )
+                    .into_any_element()
+            }
+            CdpPanelTab::Network => {
+                let rows: Vec<AnyElement> = snap
+                    .network_entries
+                    .iter()
+                    .rev()
+                    .map(|entry| {
+                        let status_label = entry
+                            .failed_reason
+                            .clone()
+                            .or_else(|| entry.status.map(|s| s.to_string()))
+                            .unwrap_or_else(|| "...".into());
+                        let status_color = match entry.status {
+                            Some(s) if s < 300 => Hsla::from(rgb(0x22c55e)),
+                            Some(s) if s < 500 => theme.warning,
+                            Some(_) => theme.danger,
+                            None if entry.failed_reason.is_some() => theme.danger,
+                            None => theme.muted_foreground,
+                        };
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .child(
+                                div()
+                                    .w(px(52.0))
+                                    .font_semibold()
+                                    .text_color(theme.primary)
+                                    .child(entry.method.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(64.0))
+                                    .font_semibold()
+                                    .text_color(status_color)
+                                    .child(status_label),
+                            )
+                            .child(
+                                div()
+                                    .w(px(72.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(entry.resource_type.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme.foreground)
+                                    .child(entry.url.clone()),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                div()
+                    .id(ElementId::Name(format!("cdp-net-scroll-{cell_id}").into()))
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .bg(theme.background)
+                    .children(rows)
+                    .into_any_element()
+            }
+            CdpPanelTab::Console => {
+                let rows: Vec<AnyElement> = snap
+                    .console_logs
+                    .iter()
+                    .rev()
+                    .map(|entry| {
+                        let lvl_color = match entry.level.as_str() {
+                            "error" => theme.danger,
+                            "warning" | "warn" => theme.warning,
+                            _ => Hsla::from(rgb(0x60a5fa)),
+                        };
+                        div()
+                            .h_flex()
+                            .items_start()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .child(
+                                div()
+                                    .w(px(58.0))
+                                    .font_semibold()
+                                    .text_color(lvl_color)
+                                    .child(entry.level.to_ascii_uppercase()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(rgb(0xe5e7eb))
+                                    .child(entry.text.clone()),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                div()
+                    .id(ElementId::Name(format!("cdp-con-scroll-{cell_id}").into()))
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .bg(rgb(0x111318))
+                    .children(rows)
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .v_flex()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .child(top_bar)
+            .child(subtabs_bar)
+            .child(content)
             .into_any_element()
     }
 
@@ -3350,6 +3738,9 @@ impl TilingGridView {
             }
             Some(ToolTab::ProcessOrchestrator { .. }) => self.render_process_orchestrator_body(cx),
             Some(ToolTab::RestClient { .. }) => self.render_rest_client_body(cell_id, window, cx),
+            Some(ToolTab::ChromiumBrowser { url, debug_port }) => {
+                self.render_cdp_panel_body(cell_id, url, debug_port, window, cx)
+            }
             Some(tab) => div()
                 .v_flex()
                 .flex_1()

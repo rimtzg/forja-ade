@@ -1,6 +1,6 @@
 use forja_core::{PortAllocator, WorkspaceConfig, WorkspaceLayout};
 use forja_mcp::{ForjaWorkspaceBackend, McpServer, run_standalone_stdio, run_stdio_bridge};
-use forja_tools::ProcessOrchestrator;
+use forja_tools::{CdpController, ProcessOrchestrator};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
@@ -46,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
         layout: Arc::new(Mutex::new(layout)),
         layout_revision: Arc::new(AtomicU64::new(1)),
         orchestrator,
+        cdp: Arc::new(CdpController::new(9222)),
     });
     run_standalone_stdio(Arc::new(McpServer::new(backend))).await
 }

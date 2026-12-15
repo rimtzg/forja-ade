@@ -11,7 +11,7 @@ forja-ade/
     ├── forja-core/      # Layout Tiling Grid, i18n, configuración JSON, puertos, git worktrees y permisos
     ├── forja-storage/   # Persistencia SQLite (migraciones, workspaces, chat, worktrees)
     ├── forja-agents/    # Trait AgentProvider, CliAgentAdapter y OrchestratorDispatcher paralelo
-    ├── forja-tools/     # Terminal PTY (portable-pty), orquestador mprocs, Miller Columns y cliente REST/HTTP
+    ├── forja-tools/     # Terminal PTY (portable-pty), orquestador mprocs, Miller Columns, cliente REST y Chromium CDP
     ├── forja-mcp/       # Servidor MCP interno (JSON-RPC 2.0), IPC autenticado y binario forja-mcp-bridge
     └── forja-ui/        # Aplicación de escritorio GPUI + gpui-kit
 ```
@@ -33,7 +33,8 @@ forja-ade/
 - **Fase 3 — En progreso:**
   - **Parte 3.1 (Completada):** Servidor MCP interno (`forja-mcp`) con protocolo JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call` para `get_workspace_info`, `list_files`, `read_file`, `list_processes`, `get_process_logs`, `open_file_tab`), servidor IPC TCP loopback autenticado por token de sesión integrado en `forja-ui` y binario `forja-mcp-bridge` (`stdio` <-> IPC o modo autónomo).
   - **Parte 3.2 (Completada):** **Cliente REST/HTTP nativo** (`forja-tools/rest` + `forja-ui/rest`), persistencia SQLite de peticiones guardadas (`rest_requests`) y preferencia de apariencia (`app_settings`), más herramienta MCP `http_request`.
-  - **Siguiente — Partes 3.3–3.4:** Controlador Chromium CDP (`chromiumoxide`) y cliente Git visual de 3 paneles con *Squash & Merge*.
+  - **Parte 3.3 (Completada):** **Panel de control / red / consola Chromium CDP** (`forja-tools/cdp` + `forja-ui/cdp`) con detección/lanzamiento de navegador, WebSocket CDP en vivo (`Page`, `Runtime`, `Network`, `Log`), evaluador JS y herramientas MCP (`cdp_status`, `cdp_console_logs`, `cdp_network_requests`).
+  - **Siguiente — Parte 3.4:** Cliente Git visual de 3 paneles con *Squash & Merge*.
 
 ## Requisitos y Comandos
 
