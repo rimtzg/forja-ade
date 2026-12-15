@@ -347,14 +347,17 @@ impl TilingGridView {
             }
 
             let col_view = div()
+                .id(ElementId::Name(format!("fm-col-{cell_id}-{col_idx}").into()))
                 .v_flex()
-                .w(px(190.0))
+                .w(px(200.0))
+                .min_w(px(200.0))
+                .flex_shrink_0()
                 .h_full()
                 .p_1()
                 .gap_1()
                 .border_r_1()
                 .border_color(theme.border)
-                .overflow_hidden()
+                .overflow_y_scroll()
                 .children(rows)
                 .into_any_element();
             col_elements.push(col_view);
@@ -364,15 +367,18 @@ impl TilingGridView {
             .v_flex()
             .flex_1()
             .size_full()
+            .min_w_0()
             .min_h_0()
             .child(header)
             .child(
                 div()
+                    .id(ElementId::Name(format!("fm-scroll-{cell_id}").into()))
                     .h_flex()
                     .flex_1()
                     .size_full()
+                    .min_w_0()
                     .min_h_0()
-                    .overflow_hidden()
+                    .overflow_x_scroll()
                     .children(col_elements),
             )
             .into_any_element()
