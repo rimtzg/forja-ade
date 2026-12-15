@@ -2,6 +2,7 @@ mod cdp;
 mod chat;
 mod diff;
 mod editor;
+mod git;
 mod grid;
 mod markdown;
 mod rest;
@@ -16,7 +17,7 @@ use grid::{
     AppearancePreference, CloseActiveTab, QuitApp, SetAppearanceAction, SharedAppState,
     TilingGridView, apply_appearance, build_app_menus, open_window_for_state,
 };
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn main() -> anyhow::Result<()> {
@@ -46,7 +47,7 @@ fn main() -> anyhow::Result<()> {
         let workspace_id = "default".to_string();
         let workspace_name = "Forja ADE Workspace".to_string();
 
-        let layout = match storage.get_workspace(&workspace_id).await? {
+        let mut layout = match storage.get_workspace(&workspace_id).await? {
             Some(record) => record.layout,
             None => {
                 let default_layout =
@@ -62,6 +63,9 @@ fn main() -> anyhow::Result<()> {
                 default_layout
             }
         };
+        if layout.prune_empty_detached_windows() {
+            storage.save_workspace_layout(&workspace_id, &layout).await?;
+        }
 
         let initial_appearance = storage
             .get_setting("appearance")
@@ -109,6 +113,7 @@ fn main() -> anyhow::Result<()> {
         chat_hub,
         cdp,
         mcp_addr,
+        is_quitting: Arc::new(AtomicBool::new(false)),
         cross_window_drag_tab: Arc::new(Mutex::new(None)),
     };
 
@@ -123,7 +128,9 @@ fn main() -> anyhow::Result<()> {
                 KeyBinding::new("cmd-w", CloseActiveTab, None),
                 KeyBinding::new("ctrl-w", CloseActiveTab, None),
             ]);
-            cx.on_action(|_: &QuitApp, cx| {
+            let is_quitting_for_action = Arc::clone(&shared_state.is_quitting);
+            cx.on_action(move |_: &QuitApp, cx| {
+                is_quitting_for_action.store(true, Ordering::SeqCst);
                 cx.quit();
             });
             let appearance_for_action = Arc::clone(&shared_state.appearance_preference);

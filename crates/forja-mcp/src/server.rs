@@ -3,6 +3,7 @@ use anyhow::Context;
 use forja_core::{MarkdownViewMode, ToolTab, WorkspaceLayout};
 use forja_tools::{
     CdpController, HttpMethod, ProcessOrchestrator, RestRequestSpec, execute_rest_request,
+    file_diff, inspect_repo,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -188,6 +189,28 @@ impl McpServer {
                     "additionalProperties": false
                 }),
             },
+            McpToolDefinition {
+                name: "git_status".into(),
+                description: "Inspecciona el repositorio Git del workspace (rama actual, cambios staged/unstaged, ramas y commits).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            McpToolDefinition {
+                name: "git_diff".into(),
+                description: "Obtiene el diff unificado de un archivo del repositorio Git.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Ruta relativa del archivo dentro del repositorio." },
+                        "staged": { "type": "boolean", "description": "Si es true, muestra el diff en staging; por defecto false." }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            },
         ]
     }
 
@@ -265,6 +288,8 @@ impl McpServer {
             "cdp_status" => self.tool_cdp_status(),
             "cdp_console_logs" => self.tool_cdp_console_logs(&args),
             "cdp_network_requests" => self.tool_cdp_network_requests(&args),
+            "git_status" => self.tool_git_status(),
+            "git_diff" => self.tool_git_diff(&args),
             _ => Err(anyhow::anyhow!("Herramienta desconocida: {name}")),
         };
         match outcome {
@@ -568,6 +593,28 @@ impl McpServer {
             "entries": &snap.network_entries[start..],
         }))
     }
+
+    fn tool_git_status(&self) -> anyhow::Result<Value> {
+        let snap = inspect_repo(&self.backend.workspace_root, 15)?;
+        Ok(serde_json::to_value(snap)?)
+    }
+
+    fn tool_git_diff(&self, args: &Value) -> anyhow::Result<Value> {
+        let path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("falta parámetro requerido 'path'"))?;
+        let staged = args
+            .get("staged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let diff = file_diff(&self.backend.workspace_root, path, staged)?;
+        Ok(json!({
+            "path": path,
+            "staged": staged,
+            "diff": diff,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -634,7 +681,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 12);
     }
 
     #[tokio::test]

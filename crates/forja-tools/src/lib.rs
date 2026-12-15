@@ -2,6 +2,7 @@
 
 pub mod cdp;
 pub mod files;
+pub mod git;
 pub mod process;
 pub mod pty;
 pub mod rest;
@@ -10,6 +11,10 @@ pub use cdp::{
     CdpConsoleEntry, CdpController, CdpNetworkEntry, CdpSessionSnapshot, CdpTarget,
 };
 pub use files::{FileEntry, MillerColumn, build_miller_columns, quote_shell_path};
+pub use git::{
+    GitBranchEntry, GitCommitEntry, GitFileChange, GitRepoSnapshot, checkout_branch, commit_staged,
+    file_diff, inspect_repo, squash_and_merge, stage_all, stage_file, unstage_file,
+};
 pub use process::{ProcessOrchestrator, ProcessSnapshot, ProcessStatus};
 pub use pty::{PtyManager, PtySession};
 pub use rest::{

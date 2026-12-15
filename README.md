@@ -11,7 +11,7 @@ forja-ade/
     ├── forja-core/      # Layout Tiling Grid, i18n, configuración JSON, puertos, git worktrees y permisos
     ├── forja-storage/   # Persistencia SQLite (migraciones, workspaces, chat, worktrees)
     ├── forja-agents/    # Trait AgentProvider, CliAgentAdapter y OrchestratorDispatcher paralelo
-    ├── forja-tools/     # Terminal PTY (portable-pty), orquestador mprocs, Miller Columns, cliente REST y Chromium CDP
+    ├── forja-tools/     # Terminal PTY, orquestador mprocs, Miller Columns, REST, Chromium CDP y Git
     ├── forja-mcp/       # Servidor MCP interno (JSON-RPC 2.0), IPC autenticado y binario forja-mcp-bridge
     └── forja-ui/        # Aplicación de escritorio GPUI + gpui-kit
 ```
@@ -30,11 +30,12 @@ forja-ade/
   - **Parte 2.3:** **Editor de código estilo Sublime Text** (`tree-sitter`, números de línea, minimapa interactivo, *Go to Line* `Cmd/Ctrl+G`, *Find & Replace* `Cmd/Ctrl+F` y guardado explícito `Cmd/Ctrl+S`).
   - **Parte 2.4:** **Editor/lector Markdown estilo StackEdit** (barra de formato, modos `Raw` / `Split` / `Preview`, *scroll sync*) y **comparador visual de diffs** (*Inline* y *Side-by-Side*).
   - **Pulido de UX e Internacionalización:** menús nativos del sistema (`Forja ADE` / `Ventana` con selector de apariencia `Sistema`/`Claro`/`Oscuro` y detección automática del tema del SO / `Tools`), localización automática en inglés/español (`i18n` con `sys-locale`), reordenamiento y arrastre de pestañas intra-grid y entre ventanas, divisores redimensionables y atajos `Cmd/Ctrl+W` y `Cmd/Ctrl+Q`.
-- **Fase 3 — En progreso:**
-  - **Parte 3.1 (Completada):** Servidor MCP interno (`forja-mcp`) con protocolo JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call` para `get_workspace_info`, `list_files`, `read_file`, `list_processes`, `get_process_logs`, `open_file_tab`), servidor IPC TCP loopback autenticado por token de sesión integrado en `forja-ui` y binario `forja-mcp-bridge` (`stdio` <-> IPC o modo autónomo).
-  - **Parte 3.2 (Completada):** **Cliente REST/HTTP nativo** (`forja-tools/rest` + `forja-ui/rest`), persistencia SQLite de peticiones guardadas (`rest_requests`) y preferencia de apariencia (`app_settings`), más herramienta MCP `http_request`.
-  - **Parte 3.3 (Completada):** **Panel de control / red / consola Chromium CDP** (`forja-tools/cdp` + `forja-ui/cdp`) con detección/lanzamiento de navegador, WebSocket CDP en vivo (`Page`, `Runtime`, `Network`, `Log`), evaluador JS y herramientas MCP (`cdp_status`, `cdp_console_logs`, `cdp_network_requests`).
-  - **Siguiente — Parte 3.4:** Cliente Git visual de 3 paneles con *Squash & Merge*.
+- **Fase 3 — Completada:**
+  - **Parte 3.1:** Servidor MCP interno (`forja-mcp`) con protocolo JSON-RPC 2.0, servidor IPC TCP loopback autenticado por token de sesión integrado en `forja-ui` y binario `forja-mcp-bridge` (`stdio` <-> IPC o modo autónomo).
+  - **Parte 3.2:** **Cliente REST/HTTP nativo** (`forja-tools/rest` + `forja-ui/rest`), persistencia SQLite de peticiones guardadas (`rest_requests`) y preferencia de apariencia (`app_settings`), más herramienta MCP `http_request`.
+  - **Parte 3.3:** **Panel de control / red / consola Chromium CDP** (`forja-tools/cdp` + `forja-ui/cdp`) con detección/lanzamiento de navegador, WebSocket CDP en vivo (`Page`, `Runtime`, `Network`, `Log`), evaluador JS y herramientas MCP (`cdp_status`, `cdp_console_logs`, `cdp_network_requests`).
+  - **Parte 3.4:** **Cliente Git visual de 3 paneles con Squash & Merge** (`forja-tools/git` + `forja-ui/git`), staging/unstaging, diff unificado, checkout de ramas, commit y herramientas MCP (`git_status`, `git_diff`), además de persistencia de posición/tamaño/monitor de ventanas y poda automática de ventanas desacopladas vacías.
+- **Siguiente — Fase 4:** Contenedores Docker, clientes de bases de datos, simuladores móviles y visor Media/PDF.
 
 ## Requisitos y Comandos
 

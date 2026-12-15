@@ -1896,6 +1896,7 @@ dependencies = [
  "anyhow",
  "forja-core",
  "futures-util",
+ "git2",
  "portable-pty",
  "reqwest",
  "serde",

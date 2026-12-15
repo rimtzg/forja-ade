@@ -1,0 +1,383 @@
+use anyhow::Context;
+use git2::build::CheckoutBuilder;
+use git2::{
+    BranchType, DiffFormat, DiffOptions, IndexAddOption, Repository, Signature, Status, StatusOptions,
+};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Cambio de archivo detectado en el árbol de trabajo o en el índice (*staging*).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitFileChange {
+    pub path: String,
+    pub status: String,
+    pub staged: bool,
+    pub unstaged: bool,
+}
+
+/// Entrada resumida del historial de commits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitCommitEntry {
+    pub id: String,
+    pub short_id: String,
+    pub summary: String,
+    pub author: String,
+    pub timestamp: i64,
+}
+
+/// Rama local del repositorio.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitBranchEntry {
+    pub name: String,
+    pub is_head: bool,
+}
+
+/// Instantánea completa del estado Git para la UI de 3 paneles y el servidor MCP.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitRepoSnapshot {
+    pub repo_root: String,
+    pub current_branch: String,
+    pub staged: Vec<GitFileChange>,
+    pub unstaged: Vec<GitFileChange>,
+    pub commits: Vec<GitCommitEntry>,
+    pub branches: Vec<GitBranchEntry>,
+}
+
+fn format_status_badge(status: Status, staged_side: bool) -> String {
+    if staged_side {
+        if status.intersects(Status::INDEX_NEW) {
+            "A".into()
+        } else if status.intersects(Status::INDEX_DELETED) {
+            "D".into()
+        } else if status.intersects(Status::INDEX_RENAMED) {
+            "R".into()
+        } else {
+            "M".into()
+        }
+    } else if status.intersects(Status::WT_NEW) {
+        "?".into()
+    } else if status.intersects(Status::WT_DELETED) {
+        "D".into()
+    } else if status.intersects(Status::WT_RENAMED) {
+        "R".into()
+    } else {
+        "M".into()
+    }
+}
+
+/// Inspecciona el repositorio Git que contiene `repo_path` (cambios, ramas y commits recientes).
+pub fn inspect_repo(repo_path: &Path, max_commits: usize) -> anyhow::Result<GitRepoSnapshot> {
+    let repo = Repository::discover(repo_path)
+        .with_context(|| format!("No se encontró un repositorio Git en {:?}", repo_path))?;
+    let repo_root = repo
+        .workdir()
+        .unwrap_or_else(|| repo.path())
+        .to_string_lossy()
+        .into_owned();
+
+    let current_branch = repo
+        .head()
+        .ok()
+        .and_then(|h| h.shorthand().map(ToString::to_string))
+        .unwrap_or_else(|| "HEAD".into());
+
+    let mut status_opts = StatusOptions::new();
+    status_opts
+        .include_untracked(true)
+        .recurse_untracked_dirs(true);
+    let statuses = repo.statuses(Some(&mut status_opts))?;
+
+    let mut staged = Vec::new();
+    let mut unstaged = Vec::new();
+    for entry in statuses.iter() {
+        let Some(path) = entry.path() else {
+            continue;
+        };
+        let st = entry.status();
+        let is_staged = st.intersects(
+            Status::INDEX_NEW
+                | Status::INDEX_MODIFIED
+                | Status::INDEX_DELETED
+                | Status::INDEX_RENAMED
+                | Status::INDEX_TYPECHANGE,
+        );
+        let is_unstaged = st.intersects(
+            Status::WT_NEW
+                | Status::WT_MODIFIED
+                | Status::WT_DELETED
+                | Status::WT_RENAMED
+                | Status::WT_TYPECHANGE,
+        );
+        if is_staged {
+            staged.push(GitFileChange {
+                path: path.to_string(),
+                status: format_status_badge(st, true),
+                staged: true,
+                unstaged: is_unstaged,
+            });
+        }
+        if is_unstaged {
+            unstaged.push(GitFileChange {
+                path: path.to_string(),
+                status: format_status_badge(st, false),
+                staged: is_staged,
+                unstaged: true,
+            });
+        }
+    }
+
+    let mut branches = Vec::new();
+    if let Ok(branch_iter) = repo.branches(Some(BranchType::Local)) {
+        for item in branch_iter.flatten() {
+            let (branch, _) = item;
+            if let Ok(Some(name)) = branch.name() {
+                branches.push(GitBranchEntry {
+                    name: name.to_string(),
+                    is_head: branch.is_head(),
+                });
+            }
+        }
+    }
+    branches.sort_by(|a, b| b.is_head.cmp(&a.is_head).then_with(|| a.name.cmp(&b.name)));
+
+    let mut commits = Vec::new();
+    if let Ok(mut revwalk) = repo.revwalk()
+        && revwalk.push_head().is_ok()
+    {
+        for oid in revwalk.take(max_commits).flatten() {
+            if let Ok(commit) = repo.find_commit(oid) {
+                let id_str = oid.to_string();
+                let short_id = id_str.chars().take(7).collect();
+                commits.push(GitCommitEntry {
+                    id: id_str,
+                    short_id,
+                    summary: commit.summary().unwrap_or("(sin mensaje)").to_string(),
+                    author: commit.author().name().unwrap_or("unknown").to_string(),
+                    timestamp: commit.time().seconds(),
+                });
+            }
+        }
+    }
+
+    Ok(GitRepoSnapshot {
+        repo_root,
+        current_branch,
+        staged,
+        unstaged,
+        commits,
+        branches,
+    })
+}
+
+/// Genera el diff unificado de `rel_path` (en *staging* si `staged == true`, o árbol de trabajo si `false`).
+pub fn file_diff(repo_path: &Path, rel_path: &str, staged: bool) -> anyhow::Result<String> {
+    let repo = Repository::discover(repo_path)?;
+    let mut opts = DiffOptions::new();
+    opts.pathspec(rel_path);
+
+    let diff = if staged {
+        let head_tree = repo
+            .head()
+            .ok()
+            .and_then(|h| h.peel_to_tree().ok());
+        repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts))?
+    } else {
+        repo.diff_index_to_workdir(None, Some(&mut opts))?
+    };
+
+    let mut out = String::new();
+    diff.print(DiffFormat::Patch, |_delta, _hunk, line| {
+        let origin = line.origin();
+        if matches!(origin, '+' | '-' | ' ') {
+            out.push(origin);
+        }
+        out.push_str(&String::from_utf8_lossy(line.content()));
+        true
+    })?;
+
+    if out.is_empty() && !staged {
+        if let Some(workdir) = repo.workdir() {
+            let full = workdir.join(rel_path);
+            if full.is_file() {
+                if let Ok(text) = std::fs::read_to_string(&full) {
+                    out.push_str(&format!("--- /dev/null\n+++ b/{rel_path}\n"));
+                    for l in text.lines() {
+                        out.push('+');
+                        out.push_str(l);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Agrega `rel_path` al índice (*staging*), manejando archivos nuevos, modificados o eliminados.
+pub fn stage_file(repo_path: &Path, rel_path: &str) -> anyhow::Result<()> {
+    let repo = Repository::discover(repo_path)?;
+    let mut index = repo.index()?;
+    let exists = repo
+        .workdir()
+        .is_some_and(|wd| wd.join(rel_path).exists());
+    if exists {
+        index.add_path(Path::new(rel_path))?;
+    } else {
+        index.remove_path(Path::new(rel_path))?;
+    }
+    index.write()?;
+    Ok(())
+}
+
+/// Quita `rel_path` del índice (*unstage*) restaurando su estado en `HEAD` (o eliminándolo si no hay `HEAD`).
+pub fn unstage_file(repo_path: &Path, rel_path: &str) -> anyhow::Result<()> {
+    let repo = Repository::discover(repo_path)?;
+    if let Ok(head) = repo.head()
+        && let Ok(obj) = head.peel(git2::ObjectType::Commit)
+    {
+        repo.reset_default(Some(&obj), [rel_path])?;
+    } else {
+        let mut index = repo.index()?;
+        let _ = index.remove_path(Path::new(rel_path));
+        index.write()?;
+    }
+    Ok(())
+}
+
+/// Agrega todos los cambios al índice (*stage all*).
+pub fn stage_all(repo_path: &Path) -> anyhow::Result<()> {
+    let repo = Repository::discover(repo_path)?;
+    let mut index = repo.index()?;
+    index.add_all(["*"], IndexAddOption::DEFAULT, None)?;
+    index.write()?;
+    Ok(())
+}
+
+/// Crea un commit con el contenido actualmente en *staging*.
+pub fn commit_staged(repo_path: &Path, message: &str) -> anyhow::Result<String> {
+    let msg = message.trim();
+    if msg.is_empty() {
+        anyhow::bail!("El mensaje de commit no puede estar vacío");
+    }
+    let repo = Repository::discover(repo_path)?;
+    let mut index = repo.index()?;
+    let tree_id = index.write_tree()?;
+    let tree = repo.find_tree(tree_id)?;
+    let sig = repo
+        .signature()
+        .or_else(|_| Signature::now("Forja ADE", "dev@forja.local"))?;
+
+    let parent_commit = repo
+        .head()
+        .ok()
+        .and_then(|h| h.peel_to_commit().ok());
+    let oid = match parent_commit.as_ref() {
+        Some(parent) => repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &[parent])?,
+        None => repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &[])?,
+    };
+    Ok(oid.to_string())
+}
+
+/// Cambia de rama local de forma segura.
+pub fn checkout_branch(repo_path: &Path, branch_name: &str) -> anyhow::Result<()> {
+    let repo = Repository::discover(repo_path)?;
+    let refname = format!("refs/heads/{branch_name}");
+    repo.set_head(&refname)?;
+    repo.checkout_head(Some(CheckoutBuilder::new().safe()))?;
+    Ok(())
+}
+
+/// Fusiona `source_branch` sobre la rama actual generando un único commit (*Squash & Merge*).
+pub fn squash_and_merge(
+    repo_path: &Path,
+    source_branch: &str,
+    commit_message: &str,
+) -> anyhow::Result<String> {
+    let msg = commit_message.trim();
+    if msg.is_empty() {
+        anyhow::bail!("El mensaje para Squash & Merge no puede estar vacío");
+    }
+    let repo = Repository::discover(repo_path)?;
+    let head = repo.head()?;
+    let current_branch = head.shorthand().unwrap_or("HEAD").to_string();
+    if current_branch == source_branch {
+        anyhow::bail!("No puedes hacer Squash & Merge de la rama actual sobre sí misma");
+    }
+
+    let ours = head.peel_to_commit()?;
+    let theirs_branch = repo.find_branch(source_branch, BranchType::Local)?;
+    let theirs = theirs_branch.get().peel_to_commit()?;
+
+    let mut merged_index = repo.merge_commits(&ours, &theirs, None)?;
+    if merged_index.has_conflicts() {
+        anyhow::bail!("Conflictos detectados al fusionar '{source_branch}'; resuélvelos antes de continuar");
+    }
+
+    let tree_id = merged_index.write_tree_to(&repo)?;
+    let tree = repo.find_tree(tree_id)?;
+    let sig = repo
+        .signature()
+        .or_else(|_| Signature::now("Forja ADE", "dev@forja.local"))?;
+
+    let oid = repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &[&ours])?;
+    repo.checkout_head(Some(CheckoutBuilder::new().force()))?;
+    Ok(oid.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn git_stage_unstage_diff_commit_and_squash_merge_roundtrip() {
+        let dir = tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Tester").unwrap();
+        cfg.set_str("user.email", "tester@forja.local").unwrap();
+
+        // Commit inicial en rama base
+        std::fs::write(dir.path().join("base.txt"), "hello\n").unwrap();
+        stage_file(dir.path(), "base.txt").unwrap();
+        commit_staged(dir.path(), "init").unwrap();
+
+        let base_branch = inspect_repo(dir.path(), 10).unwrap().current_branch;
+
+        // Crear rama feature con 2 commits
+        let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("feature/test", &head_commit, false).unwrap();
+        checkout_branch(dir.path(), "feature/test").unwrap();
+
+        std::fs::write(dir.path().join("feature.txt"), "line 1\n").unwrap();
+        let unstaged_diff = file_diff(dir.path(), "feature.txt", false).unwrap();
+        assert!(unstaged_diff.contains("+line 1"));
+
+        stage_file(dir.path(), "feature.txt").unwrap();
+        assert_eq!(inspect_repo(dir.path(), 10).unwrap().staged.len(), 1);
+        unstage_file(dir.path(), "feature.txt").unwrap();
+        assert_eq!(inspect_repo(dir.path(), 10).unwrap().staged.len(), 0);
+
+        stage_all(dir.path()).unwrap();
+        commit_staged(dir.path(), "feat: step 1").unwrap();
+
+        std::fs::write(dir.path().join("feature.txt"), "line 1\nline 2\n").unwrap();
+        stage_file(dir.path(), "feature.txt").unwrap();
+        commit_staged(dir.path(), "feat: step 2").unwrap();
+
+        // Volver a la rama base y hacer Squash & Merge
+        checkout_branch(dir.path(), &base_branch).unwrap();
+        let squash_oid =
+            squash_and_merge(dir.path(), "feature/test", "feat: squashed feature").unwrap();
+        assert!(!squash_oid.is_empty());
+
+        let snap = inspect_repo(dir.path(), 10).unwrap();
+        assert_eq!(snap.commits.len(), 2);
+        assert_eq!(snap.commits[0].summary, "feat: squashed feature");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("feature.txt")).unwrap(),
+            "line 1\nline 2\n"
+        );
+    }
+}

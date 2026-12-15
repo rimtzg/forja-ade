@@ -13,7 +13,7 @@ pub use error::{ForjaError, Result};
 pub use i18n::{Locale, TextKey, t};
 pub use layout::{
     ColumnInsertEdge, ColumnNode, GridCellNode, MarkdownViewMode, ToolTab, WindowBounds,
-    WindowNode, WorkspaceLayout,
+    WindowNode, WindowPlacementState, WorkspaceLayout,
 };
 pub use permissions::{PermissionDecision, PermissionEvaluator, PermissionPolicy};
 pub use ports::PortAllocator;

@@ -18,13 +18,27 @@ pub struct WindowNode {
     pub columns: Vec<ColumnNode>,
 }
 
-/// Geometría persistida de una ventana.
+/// Estado de presentación de una ventana del entorno.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowPlacementState {
+    #[default]
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+/// Geometría persistida de una ventana (posición, tamaño, monitor y estado).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WindowBounds {
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    #[serde(default)]
+    pub display_uuid: Option<String>,
+    #[serde(default)]
+    pub state: WindowPlacementState,
 }
 
 /// Columna vertical dentro de una ventana del *Tiling Grid*.
@@ -213,6 +227,7 @@ impl WorkspaceLayout {
             .iter()
             .any(|c| c.cells.iter().any(|cell| cell.id == cell_id));
 
+        let mut handled = false;
         for window in self.windows_mut() {
             for col_idx in 0..window.columns.len() {
                 if let Some(cell_idx) = window.columns[col_idx]
@@ -237,9 +252,17 @@ impl WorkspaceLayout {
                         cell.active_tab_index = cell.tabs.len() - 1;
                     }
                     Self::normalize_window(window);
-                    return Ok(());
+                    handled = true;
+                    break;
                 }
             }
+            if handled {
+                break;
+            }
+        }
+        if handled {
+            self.prune_empty_detached_windows();
+            return Ok(());
         }
         Err(ForjaError::LayoutNodeNotFound(cell_id))
     }
@@ -256,6 +279,7 @@ impl WorkspaceLayout {
             return Ok(());
         }
 
+        let mut handled = false;
         for window in self.windows_mut() {
             for col_idx in 0..window.columns.len() {
                 if let Some(cell_idx) = window.columns[col_idx]
@@ -268,9 +292,17 @@ impl WorkspaceLayout {
                         window.columns.remove(col_idx);
                     }
                     Self::normalize_window(window);
-                    return Ok(());
+                    handled = true;
+                    break;
                 }
             }
+            if handled {
+                break;
+            }
+        }
+        if handled {
+            self.prune_empty_detached_windows();
+            return Ok(());
         }
         Err(ForjaError::LayoutNodeNotFound(cell_id))
     }
@@ -360,6 +392,45 @@ impl WorkspaceLayout {
             return Some(&self.main_window);
         }
         self.detached_windows.iter().find(|w| w.id == window_id)
+    }
+
+    /// Elimina ventanas desacopladas (y columnas/celdas dentro de ellas) que hayan quedado vacías.
+    pub fn prune_empty_detached_windows(&mut self) -> bool {
+        let mut changed = false;
+        for win in &mut self.detached_windows {
+            for col in &mut win.columns {
+                let before_cells = col.cells.len();
+                col.cells.retain(|cell| !cell.tabs.is_empty());
+                if col.cells.len() != before_cells {
+                    changed = true;
+                }
+            }
+            let before_cols = win.columns.len();
+            win.columns.retain(|col| !col.cells.is_empty());
+            if win.columns.len() != before_cols {
+                changed = true;
+            }
+        }
+        let before_wins = self.detached_windows.len();
+        self.detached_windows.retain(|win| !win.columns.is_empty());
+        if self.detached_windows.len() != before_wins {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Actualiza la geometría persistida de `window_id`; devuelve `true` si cambió.
+    pub fn set_window_bounds(&mut self, window_id: Uuid, bounds: WindowBounds) -> bool {
+        for win in self.windows_mut() {
+            if win.id == window_id {
+                if win.bounds.as_ref() == Some(&bounds) {
+                    return false;
+                }
+                win.bounds = Some(bounds);
+                return true;
+            }
+        }
+        false
     }
 
     /// Devuelve `(columnas, celdas, pestañas)` para una ventana específica.
@@ -472,6 +543,7 @@ impl WorkspaceLayout {
         }
 
         let tab = extracted.ok_or(ForjaError::LayoutNodeNotFound(cell_id))?;
+        self.prune_empty_detached_windows();
         let new_window_id = Uuid::new_v4();
         let title = format!("Forja ADE — {}", tab.display_title());
         self.detached_windows.push(WindowNode {
@@ -581,7 +653,7 @@ impl WorkspaceLayout {
         }
 
         let tab = extracted.ok_or(ForjaError::LayoutNodeNotFound(from_cell_id))?;
-        self.detached_windows.retain(|w| !w.columns.is_empty());
+        self.prune_empty_detached_windows();
         self.add_tab(to_cell_id, tab)?;
         self.normalize_weights();
         Ok(())
@@ -682,7 +754,7 @@ impl WorkspaceLayout {
         }
 
         let tab = extracted.ok_or(ForjaError::LayoutNodeNotFound(from_cell_id))?;
-        self.detached_windows.retain(|w| !w.columns.is_empty());
+        self.prune_empty_detached_windows();
 
         let new_cell_id = Uuid::new_v4();
         let new_col = ColumnNode {
@@ -786,7 +858,7 @@ impl WorkspaceLayout {
         }
 
         let tab = extracted.ok_or(ForjaError::LayoutNodeNotFound(from_cell_id))?;
-        self.detached_windows.retain(|w| !w.columns.is_empty());
+        self.prune_empty_detached_windows();
 
         let new_cell_id = Uuid::new_v4();
         for window in self.windows_mut() {
@@ -1195,5 +1267,66 @@ mod tests {
         let cell = &layout.main_window.columns[0].cells[0];
         assert!(matches!(cell.tabs[2], ToolTab::FileManager { .. }));
         assert_eq!(cell.active_tab_index, 2);
+    }
+
+    #[test]
+    fn persists_and_deserializes_window_bounds_with_display_and_state() {
+        let mut layout = WorkspaceLayout::default_for_workspace("Forja Test", "/tmp/repo");
+        let main_id = layout.main_window.id;
+        let bounds = WindowBounds {
+            x: 120.0,
+            y: 80.0,
+            width: 1440.0,
+            height: 900.0,
+            display_uuid: Some("11111111-2222-3333-4444-555555555555".into()),
+            state: WindowPlacementState::Maximized,
+        };
+        assert!(layout.set_window_bounds(main_id, bounds.clone()));
+        assert!(!layout.set_window_bounds(main_id, bounds.clone()));
+
+        let json = serde_json::to_string(&layout).unwrap();
+        let restored: WorkspaceLayout = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.main_window.bounds, Some(bounds));
+
+        // Retrocompatibilidad con JSON antiguo sin `display_uuid` ni `state`
+        let legacy: WindowBounds =
+            serde_json::from_str(r#"{"x":10.0,"y":20.0,"width":800.0,"height":600.0}"#).unwrap();
+        assert_eq!(legacy.display_uuid, None);
+        assert_eq!(legacy.state, WindowPlacementState::Windowed);
+    }
+
+    #[test]
+    fn prunes_empty_detached_windows_on_close_and_detach() {
+        let mut layout = WorkspaceLayout::default_for_workspace("Forja Test", "/tmp/repo");
+        let main_cell = layout.main_window.columns[0].cells[0].id;
+        layout.add_tab(main_cell, ToolTab::DockerManager).unwrap();
+
+        let detached_id = layout.detach_tab(main_cell, 1).unwrap();
+        assert_eq!(layout.detached_windows.len(), 1);
+
+        let detached_cell = layout.detached_windows[0].columns[0].cells[0].id;
+        layout.close_tab(detached_cell, 0).unwrap();
+        assert!(
+            layout.detached_windows.is_empty(),
+            "al cerrar la última pestaña de una ventana desacoplada debe eliminarse la ventana"
+        );
+
+        // Si se desacopla la última pestaña de una ventana desacoplada, la fuente vacía debe podarse
+        layout.add_tab(main_cell, ToolTab::DockerManager).unwrap();
+        let d1 = layout.detach_tab(main_cell, 1).unwrap();
+        let d1_cell = layout.window_by_id(d1).unwrap().columns[0].cells[0].id;
+        let d2 = layout.detach_tab(d1_cell, 0).unwrap();
+        assert_eq!(layout.detached_windows.len(), 1);
+        assert_eq!(layout.detached_windows[0].id, d2);
+
+        // Poda de ventanas huérfanas heredadas
+        layout.detached_windows.push(WindowNode {
+            id: detached_id,
+            title: "Orphan".into(),
+            bounds: None,
+            columns: vec![],
+        });
+        assert!(layout.prune_empty_detached_windows());
+        assert_eq!(layout.detached_windows.len(), 1);
     }
 }
