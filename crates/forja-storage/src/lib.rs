@@ -1,0 +1,319 @@
+//! Capa de persistencia SQLite embebida y resolución multiplataforma de rutas para Forja ADE.
+
+use forja_core::WorkspaceLayout;
+use sqlx::Row;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+/// Resuelve la ruta multiplataforma por usuario para `state.db` usando `directories`.
+pub fn default_db_path() -> anyhow::Result<PathBuf> {
+    let dirs = directories::ProjectDirs::from("dev", "forja", "forja-ade")
+        .ok_or_else(|| anyhow::anyhow!("No se pudo determinar el directorio de datos del usuario"))?;
+    Ok(dirs.data_local_dir().join("state.db"))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceRecord {
+    pub id: String,
+    pub name: String,
+    pub config_path: String,
+    pub last_active_at: String,
+    pub layout: WorkspaceLayout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSessionRecord {
+    pub id: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub parent_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionWorktreeRecord {
+    pub id: String,
+    pub session_id: String,
+    pub repository_id: String,
+    pub worktree_path: String,
+    pub branch_name: String,
+    pub assigned_port: Option<i64>,
+}
+
+/// Repositorio principal de persistencia SQLite para Forja ADE.
+#[derive(Clone)]
+pub struct Storage {
+    pool: SqlitePool,
+}
+
+impl Storage {
+    /// Abre o crea la base de datos SQLite en `db_path` y ejecuta las migraciones pendientes.
+    pub async fn open(db_path: &Path) -> anyhow::Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let opts = SqliteConnectOptions::new()
+            .filename(db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(opts)
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    /// Abre una base de datos SQLite en memoria (útil para tests unitarios y de integración).
+    pub async fn open_in_memory() -> anyhow::Result<Self> {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Inserta o actualiza un workspace y su layout serializado.
+    pub async fn upsert_workspace(
+        &self,
+        id: &str,
+        name: &str,
+        config_path: &str,
+        layout: &WorkspaceLayout,
+    ) -> anyhow::Result<()> {
+        let layout_json = serde_json::to_string(layout)?;
+        sqlx::query(
+            "INSERT INTO workspaces (id, name, config_path, layout_json, last_active_at)
+             VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               config_path = excluded.config_path,
+               layout_json = excluded.layout_json,
+               last_active_at = CURRENT_TIMESTAMP",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(config_path)
+        .bind(layout_json)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Obtiene un workspace por ID.
+    pub async fn get_workspace(&self, id: &str) -> anyhow::Result<Option<WorkspaceRecord>> {
+        let row = sqlx::query(
+            "SELECT id, name, config_path, CAST(last_active_at AS TEXT) AS last_active_at, layout_json
+             FROM workspaces WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(row_to_workspace).transpose()
+    }
+
+    /// Lista todos los workspaces ordenados por actividad reciente.
+    pub async fn list_workspaces(&self) -> anyhow::Result<Vec<WorkspaceRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, name, config_path, CAST(last_active_at AS TEXT) AS last_active_at, layout_json
+             FROM workspaces ORDER BY last_active_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(row_to_workspace).collect()
+    }
+
+    /// Actualiza únicamente el layout del workspace indicado.
+    pub async fn save_workspace_layout(
+        &self,
+        id: &str,
+        layout: &WorkspaceLayout,
+    ) -> anyhow::Result<()> {
+        let layout_json = serde_json::to_string(layout)?;
+        sqlx::query(
+            "UPDATE workspaces SET layout_json = ?, last_active_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+        .bind(layout_json)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Elimina un workspace y en cascada sus sesiones y worktrees asociados.
+    pub async fn delete_workspace(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM workspaces WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Crea una sesión de chat asociada a un workspace.
+    pub async fn create_chat_session(
+        &self,
+        id: &str,
+        workspace_id: &str,
+        title: &str,
+        parent_session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO chat_sessions (id, workspace_id, title, parent_session_id)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(workspace_id)
+        .bind(title)
+        .bind(parent_session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Registra un worktree asociado a una sesión de chat.
+    pub async fn record_session_worktree(
+        &self,
+        id: &str,
+        session_id: &str,
+        repository_id: &str,
+        worktree_path: &str,
+        branch_name: &str,
+        assigned_port: Option<i64>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO session_worktrees (id, session_id, repository_id, worktree_path, branch_name, assigned_port)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(session_id)
+        .bind(repository_id)
+        .bind(worktree_path)
+        .bind(branch_name)
+        .bind(assigned_port)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Lista los worktrees asociados a una sesión.
+    pub async fn list_session_worktrees(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<SessionWorktreeRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, session_id, repository_id, worktree_path, branch_name, assigned_port
+             FROM session_worktrees WHERE session_id = ? ORDER BY created_at ASC",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| SessionWorktreeRecord {
+                id: r.get("id"),
+                session_id: r.get("session_id"),
+                repository_id: r.get("repository_id"),
+                worktree_path: r.get("worktree_path"),
+                branch_name: r.get("branch_name"),
+                assigned_port: r.get("assigned_port"),
+            })
+            .collect())
+    }
+}
+
+fn row_to_workspace(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<WorkspaceRecord> {
+    let layout_json: String = row.get("layout_json");
+    let layout: WorkspaceLayout = serde_json::from_str(&layout_json)?;
+    Ok(WorkspaceRecord {
+        id: row.get("id"),
+        name: row.get("name"),
+        config_path: row.get("config_path"),
+        last_active_at: row.get("last_active_at"),
+        layout,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forja_core::ToolTab;
+    use tempfile::TempDir;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn disk_migration_and_workspace_roundtrip() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("nested").join("state.db");
+        let storage = Storage::open(&db_path).await.unwrap();
+        assert!(db_path.exists());
+
+        let mut layout = WorkspaceLayout::default_for_workspace("Forja Demo", "/tmp/demo");
+        storage
+            .upsert_workspace("ws-1", "Forja Demo", "/tmp/demo/.forja/workspace.json", &layout)
+            .await
+            .unwrap();
+
+        let loaded = storage.get_workspace("ws-1").await.unwrap().unwrap();
+        assert_eq!(loaded.name, "Forja Demo");
+        assert_eq!(loaded.layout, layout);
+
+        let col_id = layout.main_window.columns[0].id;
+        layout
+            .split_column(
+                col_id,
+                ToolTab::Terminal {
+                    pty_id: Uuid::new_v4(),
+                    title: "zsh".into(),
+                },
+            )
+            .unwrap();
+        storage.save_workspace_layout("ws-1", &layout).await.unwrap();
+
+        let updated = storage.get_workspace("ws-1").await.unwrap().unwrap();
+        assert_eq!(updated.layout.main_window.columns.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn session_worktrees_and_cascade_delete() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        let layout = WorkspaceLayout::default_for_workspace("WS", "/tmp/ws");
+        storage
+            .upsert_workspace("ws-1", "WS", "/tmp/ws/.forja/workspace.json", &layout)
+            .await
+            .unwrap();
+
+        storage
+            .create_chat_session("sess-1", "ws-1", "Implementar API", None)
+            .await
+            .unwrap();
+        storage
+            .record_session_worktree(
+                "wt-1",
+                "sess-1",
+                "backend",
+                "/tmp/ws/.worktrees/sess-1",
+                "agent/sess-1",
+                Some(18001),
+            )
+            .await
+            .unwrap();
+
+        let wts = storage.list_session_worktrees("sess-1").await.unwrap();
+        assert_eq!(wts.len(), 1);
+        assert_eq!(wts[0].assigned_port, Some(18001));
+
+        storage.delete_workspace("ws-1").await.unwrap();
+        assert!(storage.list_workspaces().await.unwrap().is_empty());
+        assert!(storage.list_session_worktrees("sess-1").await.unwrap().is_empty());
+    }
+}

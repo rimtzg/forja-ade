@@ -1,0 +1,368 @@
+use crate::error::{ForjaError, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+
+/// Configuración declarativa del workspace (`.forja/workspace.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkspaceConfig {
+    #[serde(rename = "$schema", default)]
+    pub schema: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub repositories: Vec<RepositoryConfig>,
+    #[serde(default)]
+    pub services: ServicesConfig,
+    #[serde(default)]
+    pub agents: Option<AgentsConfig>,
+    #[serde(default)]
+    pub permissions: Option<PermissionsConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RepositoryConfig {
+    pub id: String,
+    pub path: String,
+    pub base_branch: String,
+    #[serde(default)]
+    pub pr_target_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ServicesConfig {
+    #[serde(default)]
+    pub docker: Vec<DockerServiceConfig>,
+    #[serde(default)]
+    pub processes: Vec<ProcessConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DockerServiceConfig {
+    pub id: String,
+    pub image: String,
+    #[serde(default)]
+    pub environment: HashMap<String, String>,
+    #[serde(default)]
+    pub ports: Vec<String>,
+    #[serde(default)]
+    pub healthcheck: Option<HealthcheckConfig>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HealthcheckConfig {
+    pub test: Vec<String>,
+    pub interval_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcessConfig {
+    pub id: String,
+    #[serde(default)]
+    pub repository: Option<String>,
+    pub command: String,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default)]
+    pub dynamic_port: bool,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentsConfig {
+    #[serde(default)]
+    pub execution_mode: Option<String>,
+    #[serde(default)]
+    pub parallel_subagents: Option<bool>,
+    #[serde(default)]
+    pub orchestrator: Option<AgentProfile>,
+    #[serde(default)]
+    pub task_profiles: HashMap<String, AgentProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentProfile {
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PermissionsConfig {
+    #[serde(default)]
+    pub auto_approve_in_worktree: Option<bool>,
+    #[serde(default)]
+    pub require_confirmation_for: Vec<String>,
+    #[serde(default)]
+    pub terminal: Option<TerminalPermissions>,
+    #[serde(default)]
+    pub database: Option<DatabasePermissions>,
+    #[serde(default)]
+    pub docker: Option<DockerPermissions>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TerminalPermissions {
+    #[serde(default)]
+    pub auto_approve_commands: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DatabasePermissions {
+    #[serde(default)]
+    pub allow_read_queries: bool,
+    #[serde(default)]
+    pub require_approval_for_mutations: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DockerPermissions {
+    #[serde(default)]
+    pub allow_container_restart: bool,
+}
+
+impl WorkspaceConfig {
+    /// Carga `.forja/workspace.json` y aplica overrides profundos de `.forja/workspace.local.json` si existe.
+    pub fn load_from_dir(workspace_dir: &Path) -> Result<Self> {
+        let base_path = workspace_dir.join(".forja").join("workspace.json");
+        if !base_path.exists() {
+            return Err(ForjaError::ConfigNotFound(base_path));
+        }
+
+        let base_raw = std::fs::read_to_string(&base_path)?;
+        let mut merged: Value = serde_json::from_str(&base_raw)?;
+
+        let local_path = workspace_dir.join(".forja").join("workspace.local.json");
+        if local_path.exists() {
+            let local_raw = std::fs::read_to_string(&local_path)?;
+            let local_val: Value = serde_json::from_str(&local_raw)?;
+            deep_merge_json(&mut merged, local_val);
+        }
+
+        let config: WorkspaceConfig = serde_json::from_value(merged)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Valida unicidad de repositorios, referencias válidas y ausencia de ciclos en `depends_on`.
+    pub fn validate(&self) -> Result<()> {
+        let mut repo_ids = HashSet::new();
+        for repo in &self.repositories {
+            if !repo_ids.insert(repo.id.as_str()) {
+                return Err(ForjaError::InvalidConfig(format!(
+                    "repositorio duplicado: '{}'",
+                    repo.id
+                )));
+            }
+        }
+
+        let mut service_ids = HashSet::new();
+        let mut deps_map: HashMap<&str, Vec<&str>> = HashMap::new();
+
+        for docker in &self.services.docker {
+            if !service_ids.insert(docker.id.as_str()) {
+                return Err(ForjaError::InvalidConfig(format!(
+                    "servicio/proceso duplicado: '{}'",
+                    docker.id
+                )));
+            }
+            deps_map.insert(
+                docker.id.as_str(),
+                docker.depends_on.iter().map(String::as_str).collect(),
+            );
+        }
+
+        for proc in &self.services.processes {
+            if !service_ids.insert(proc.id.as_str()) {
+                return Err(ForjaError::InvalidConfig(format!(
+                    "servicio/proceso duplicado: '{}'",
+                    proc.id
+                )));
+            }
+            if let Some(repo_id) = &proc.repository {
+                if !repo_ids.contains(repo_id.as_str()) {
+                    return Err(ForjaError::InvalidConfig(format!(
+                        "proceso '{}' referencia repositorio inexistente '{}'",
+                        proc.id, repo_id
+                    )));
+                }
+            }
+            deps_map.insert(
+                proc.id.as_str(),
+                proc.depends_on.iter().map(String::as_str).collect(),
+            );
+        }
+
+        for (node, deps) in &deps_map {
+            for dep in deps {
+                if !service_ids.contains(dep) {
+                    return Err(ForjaError::InvalidConfig(format!(
+                        "'{}' depende de servicio/proceso inexistente '{}'",
+                        node, dep
+                    )));
+                }
+            }
+        }
+
+        // Ordenamiento topológico (Kahn) para detectar ciclos en el grafo de dependencias
+        let mut in_degree: HashMap<&str, usize> = deps_map.keys().map(|&k| (k, 0)).collect();
+        let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (&node, deps) in &deps_map {
+            for &dep in deps {
+                *in_degree.entry(node).or_insert(0) += 1;
+                dependents.entry(dep).or_default().push(node);
+            }
+        }
+
+        let mut queue: VecDeque<&str> = in_degree
+            .iter()
+            .filter_map(|(&node, &deg)| (deg == 0).then_some(node))
+            .collect();
+        let mut visited = 0usize;
+
+        while let Some(curr) = queue.pop_front() {
+            visited += 1;
+            if let Some(children) = dependents.get(curr) {
+                for &child in children {
+                    let deg = in_degree.get_mut(child).unwrap();
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+
+        if visited != deps_map.len() {
+            let stuck: Vec<&str> = in_degree
+                .into_iter()
+                .filter_map(|(k, deg)| (deg > 0).then_some(k))
+                .collect();
+            return Err(ForjaError::DependencyCycle(stuck.join(", ")));
+        }
+
+        Ok(())
+    }
+}
+
+fn deep_merge_json(base: &mut Value, overlay: Value) {
+    match (base, overlay) {
+        (Value::Object(base_map), Value::Object(overlay_map)) => {
+            for (k, v) in overlay_map {
+                match base_map.get_mut(&k) {
+                    Some(existing) => deep_merge_json(existing, v),
+                    None => {
+                        base_map.insert(k, v);
+                    }
+                }
+            }
+        }
+        (base_slot, overlay_val) => {
+            *base_slot = overlay_val;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn load_merges_local_override() {
+        let dir = TempDir::new().unwrap();
+        let forja_dir = dir.path().join(".forja");
+        std::fs::create_dir_all(&forja_dir).unwrap();
+
+        std::fs::write(
+            forja_dir.join("workspace.json"),
+            r#"{
+              "name": "Demo",
+              "repositories": [
+                { "id": "api", "path": "./api", "base_branch": "develop" }
+              ],
+              "services": {
+                "processes": [
+                  { "id": "srv", "repository": "api", "command": "cargo run", "auto_start": true }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            forja_dir.join("workspace.local.json"),
+            r#"{ "name": "Demo Local" }"#,
+        )
+        .unwrap();
+
+        let cfg = WorkspaceConfig::load_from_dir(dir.path()).unwrap();
+        assert_eq!(cfg.name, "Demo Local");
+        assert_eq!(cfg.repositories.len(), 1);
+    }
+
+    #[test]
+    fn detects_dependency_cycle() {
+        let cfg = WorkspaceConfig {
+            schema: None,
+            name: "Cycle".into(),
+            repositories: vec![],
+            services: ServicesConfig {
+                docker: vec![],
+                processes: vec![
+                    ProcessConfig {
+                        id: "a".into(),
+                        repository: None,
+                        command: "echo a".into(),
+                        auto_start: false,
+                        dynamic_port: false,
+                        depends_on: vec!["b".into()],
+                    },
+                    ProcessConfig {
+                        id: "b".into(),
+                        repository: None,
+                        command: "echo b".into(),
+                        auto_start: false,
+                        dynamic_port: false,
+                        depends_on: vec!["a".into()],
+                    },
+                ],
+            },
+            agents: None,
+            permissions: None,
+        };
+
+        assert!(matches!(cfg.validate(), Err(ForjaError::DependencyCycle(_))));
+    }
+
+    #[test]
+    fn rejects_duplicate_repositories() {
+        let cfg = WorkspaceConfig {
+            schema: None,
+            name: "Dup".into(),
+            repositories: vec![
+                RepositoryConfig {
+                    id: "api".into(),
+                    path: "./a".into(),
+                    base_branch: "develop".into(),
+                    pr_target_branch: None,
+                },
+                RepositoryConfig {
+                    id: "api".into(),
+                    path: "./b".into(),
+                    base_branch: "develop".into(),
+                    pr_target_branch: None,
+                },
+            ],
+            services: ServicesConfig::default(),
+            agents: None,
+            permissions: None,
+        };
+
+        assert!(matches!(cfg.validate(), Err(ForjaError::InvalidConfig(_))));
+    }
+}

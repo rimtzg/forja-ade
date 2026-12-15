@@ -1,0 +1,12 @@
+[package]
+name = "forja-ui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+forja-core.workspace = true
+forja-storage.workspace = true
+tokio.workspace = true
+anyhow.workspace = true

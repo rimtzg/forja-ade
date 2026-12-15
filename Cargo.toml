@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/forja-core",
+    "crates/forja-storage",
+    "crates/forja-agents",
+    "crates/forja-mcp",
+    "crates/forja-tools",
+    "crates/forja-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Forja ADE Team"]
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1.54", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+thiserror = "2.0"
+uuid = { version = "1.29", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "migrate"] }
+git2 = { version = "0.20", default-features = false }
+directories = "6.0"
+tempfile = "3"
+
+forja-core = { path = "crates/forja-core" }
+forja-storage = { path = "crates/forja-storage" }
