@@ -13,7 +13,7 @@
 - `crates/forja-agents`: Contratos `AgentProvider` / `ExecutionMode` / `AgentEvent`, `CliAgentAdapter` y `OrchestratorDispatcher`.
 - `crates/forja-tools`: Utilidades locales (`pty`, `process`, `files` Miller Columns, `rest` cliente HTTP, `cdp` controlador Chromium CDP, `git` motor Git con Squash & Merge, `docker` gestor Docker, `database` cliente SQLite, `mobile` simuladores iOS/Android, `media` visor multimedia/PDF).
 - `crates/forja-mcp`: Servidor MCP interno (`protocol`, `server`, `ipc`), IPC TCP loopback autenticado y binario `forja-mcp-bridge`.
-- `crates/forja-ui`: Aplicación GPUI + `gpui-kit 1.0` (binario `Forja-ADE`) con gramáticas `tree-sitter`, menús nativos del sistema, detección automática de idioma y modo claro/oscuro (`main.rs`, `grid.rs`, `chat.rs`, `editor.rs`, `markdown.rs`, `diff.rs`, `rest.rs`, `cdp.rs`, `git.rs`, `docker.rs`, `database.rs`, `mobile.rs`, `media.rs`).
+- `crates/forja-ui`: Aplicación GPUI + `gpui-kit 1.0` (binario `Forja-ADE`) con gramáticas `tree-sitter`, menús nativos del sistema, detección automática de idioma y modo claro/oscuro (`main.rs`, `grid.rs`, `chat.rs`, `editor.rs`, `markdown.rs`, `diff.rs`, `rest.rs`, `cdp.rs`, `git.rs`, `docker.rs`, `database.rs`, `mobile.rs`, `media.rs`, `palette.rs`).
 
 ## Convenciones y Verificación Obligatoria
 

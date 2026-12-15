@@ -9,6 +9,7 @@ mod grid;
 mod markdown;
 mod media;
 mod mobile;
+mod palette;
 mod rest;
 
 use chat::ChatHub;
@@ -18,8 +19,9 @@ use forja_storage::{Storage, default_db_path};
 use forja_tools::{CdpController, ProcessOrchestrator, PtyManager};
 use gpui_kit::KeyBinding;
 use grid::{
-    AppearancePreference, CloseActiveTab, QuitApp, SetAppearanceAction, SharedAppState,
-    TilingGridView, apply_appearance, build_app_menus, open_window_for_state,
+    AppearancePreference, CloseActiveTab, DismissOverlayAction, OpenCommandPaletteAction,
+    OpenQuickOpenAction, QuitApp, SetAppearanceAction, SharedAppState, TilingGridView,
+    apply_appearance, build_app_menus, open_window_for_state,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -131,6 +133,11 @@ fn main() -> anyhow::Result<()> {
                 KeyBinding::new("ctrl-q", QuitApp, None),
                 KeyBinding::new("cmd-w", CloseActiveTab, None),
                 KeyBinding::new("ctrl-w", CloseActiveTab, None),
+                KeyBinding::new("cmd-k", OpenCommandPaletteAction, None),
+                KeyBinding::new("ctrl-k", OpenCommandPaletteAction, None),
+                KeyBinding::new("cmd-p", OpenQuickOpenAction, None),
+                KeyBinding::new("ctrl-p", OpenQuickOpenAction, None),
+                KeyBinding::new("escape", DismissOverlayAction, None),
             ]);
             let is_quitting_for_action = Arc::clone(&shared_state.is_quitting);
             cx.on_action(move |_: &QuitApp, cx| {

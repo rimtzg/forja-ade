@@ -19,7 +19,10 @@ pub use docker::{
     DockerContainer, DockerImage, DockerSnapshot, container_action, container_logs,
     inspect_docker, parse_containers_ndjson, parse_images_ndjson,
 };
-pub use files::{FileEntry, MillerColumn, build_miller_columns, quote_shell_path};
+pub use files::{
+    FileEntry, MillerColumn, build_miller_columns, collect_workspace_files, filter_ranked_matches,
+    quote_shell_path,
+};
 pub use git::{
     GitBranchEntry, GitCommitEntry, GitFileChange, GitRepoSnapshot, checkout_branch, commit_staged,
     file_diff, inspect_repo, squash_and_merge, stage_all, stage_file, unstage_file,

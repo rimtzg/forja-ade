@@ -41,6 +41,9 @@ forja-ade/
   - **Parte 4.3:** **Panel de simuladores/emuladores móviles (iOS & Android)** (`forja-tools/mobile` + `forja-ui/mobile`): detección de simuladores `xcrun simctl` y AVDs/dispositivos `adb`/`emulator`, arranque/apagado, captura de pantalla, visor de logs y herramientas MCP (`mobile_list_devices`, `mobile_logs`).
   - **Parte 4.4:** **Visor nativo Media/PDF** (`forja-tools/media` + `forja-ui/media`): previsualización de imágenes (`png`, `jpg`, `webp`, `svg`, `gif`, `bmp`) y renderizado paginado de PDF (`pdftoppm` / `sips`), controles de zoom y apertura directa desde Miller Columns.
 - **Siguiente — Fase 5:** Pulido de interfaz, atajos y empaquetado/distribución (PostgreSQL/MySQL quedan como ampliación del cliente de BD).
+- **Fase 5 — En progreso:**
+  - **Parte 5.1 (Completada):** **Paleta de comandos (`Cmd/Ctrl+K`) y Quick Open de archivos (`Cmd/Ctrl+P`)** (`forja-tools/files` + `forja-ui/palette`) con búsqueda *fuzzy* ordenada por relevancia, ejecución directa de herramientas/temas/layout y apertura inmediata en el grid activo.
+  - **Siguiente — Partes 5.2–5.3:** Empaquetado/distribución multiplataforma y pulido final.
 
 ## Requisitos y Comandos
 

@@ -59,6 +59,8 @@ pub enum TextKey {
     MenuWindow,
     MenuCloseTab,
     MenuReattachWindow,
+    MenuCommandPalette,
+    MenuQuickOpen,
     MenuAppearance,
     MenuAppearanceSystem,
     MenuAppearanceLight,
@@ -119,6 +121,8 @@ pub enum TextKey {
     PlaceholderGoToLine,
     PlaceholderFind,
     PlaceholderReplace,
+    PlaceholderCommandPalette,
+    PlaceholderQuickOpen,
     ChatEmptyHint,
     ChatYou,
     ChatThinking,
@@ -147,6 +151,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::MenuReattachWindow) => "Reattach Window",
         (Locale::Es, TextKey::MenuReattachWindow) => "Reacoplar ventana",
+
+        (Locale::En, TextKey::MenuCommandPalette) => "Command Palette",
+        (Locale::Es, TextKey::MenuCommandPalette) => "Paleta de comandos",
+
+        (Locale::En, TextKey::MenuQuickOpen) => "Quick Open File",
+        (Locale::Es, TextKey::MenuQuickOpen) => "Abrir archivo rápido",
 
         (Locale::En, TextKey::MenuAppearance) => "Appearance",
         (Locale::Es, TextKey::MenuAppearance) => "Apariencia",
@@ -327,6 +337,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::PlaceholderReplace) => "Replace with...",
         (Locale::Es, TextKey::PlaceholderReplace) => "Reemplazar con...",
+
+        (Locale::En, TextKey::PlaceholderCommandPalette) => "Type a command or tool...",
+        (Locale::Es, TextKey::PlaceholderCommandPalette) => "Escribe un comando o herramienta...",
+
+        (Locale::En, TextKey::PlaceholderQuickOpen) => "Search workspace files...",
+        (Locale::Es, TextKey::PlaceholderQuickOpen) => "Buscar archivos del workspace...",
 
         (Locale::En, TextKey::ChatEmptyHint) => {
             "Start a conversation with the agent. Try typing a plan or `git push` to test permission approval."

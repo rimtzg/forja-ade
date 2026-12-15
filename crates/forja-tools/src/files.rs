@@ -120,6 +120,89 @@ fn read_dir_sorted(dir: &Path) -> Vec<FileEntry> {
     entries
 }
 
+/// Recorre `root` recopilando rutas relativas de archivos (excluyendo `.git`, `target`, `node_modules`, etc.).
+pub fn collect_workspace_files(root: &Path, max_files: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if out.len() >= max_files {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if matches!(
+                name.as_str(),
+                ".git" | "target" | "node_modules" | ".next" | "dist" | "build" | ".idea" | ".vscode"
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if !rel.is_empty() {
+                    out.push(rel);
+                }
+            }
+        }
+        if out.len() >= max_files {
+            break;
+        }
+    }
+    out.sort();
+    out
+}
+
+fn fuzzy_score(candidate: &str, query_lower: &str) -> Option<u8> {
+    if query_lower.is_empty() {
+        return Some(0);
+    }
+    let cand_lower = candidate.to_ascii_lowercase();
+    let basename = cand_lower.rsplit('/').next().unwrap_or(&cand_lower);
+    if basename.starts_with(query_lower) {
+        return Some(3);
+    }
+    if cand_lower.contains(query_lower) {
+        return Some(2);
+    }
+    let mut q_chars = query_lower.chars().peekable();
+    for ch in cand_lower.chars() {
+        if q_chars.peek() == Some(&ch) {
+            q_chars.next();
+            if q_chars.peek().is_none() {
+                return Some(1);
+            }
+        }
+    }
+    None
+}
+
+/// Filtra y ordena `items` por relevancia frente a `query` (prefijo de nombre > subcadena > subsecuencia).
+pub fn filter_ranked_matches<'a>(items: &'a [String], query: &str, limit: usize) -> Vec<&'a str> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return items.iter().take(limit).map(String::as_str).collect();
+    }
+    let mut scored: Vec<(u8, usize, &'a str)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| fuzzy_score(item, &q).map(|score| (score, idx, item.as_str())))
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(limit).map(|(_, _, s)| s).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +237,26 @@ mod tests {
             quote_shell_path(Path::new("my folder/file's.txt")),
             "'my folder/file'\\''s.txt'".to_string()
         );
+    }
+
+    #[test]
+    fn collect_workspace_files_and_ranked_matching_work() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        std::fs::write(root.join("src/grid.rs"), "").unwrap();
+        std::fs::write(root.join("src/main.rs"), "").unwrap();
+        std::fs::write(root.join("target/ignored.rs"), "").unwrap();
+
+        let files = collect_workspace_files(root, 100);
+        assert_eq!(files, vec!["Cargo.toml", "src/grid.rs", "src/main.rs"]);
+
+        let ranked = filter_ranked_matches(&files, "grid", 10);
+        assert_eq!(ranked, vec!["src/grid.rs"]);
+
+        let subseq = filter_ranked_matches(&files, "sgr", 10);
+        assert_eq!(subseq, vec!["src/grid.rs"]);
     }
 }

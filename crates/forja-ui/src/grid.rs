@@ -10,6 +10,7 @@ use crate::git::GitPanelState;
 use crate::markdown::MarkdownBuffer;
 use crate::media::MediaViewerState;
 use crate::mobile::MobilePanelState;
+use crate::palette::{PaletteCommandAction, PaletteMode, PaletteOverlayState};
 use crate::rest::{RestClientState, RestRequestTab, RestResponseTab};
 use forja_agents::ExecutionMode;
 use forja_core::{
@@ -38,7 +39,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
-gpui_kit::actions!(forja, [QuitApp, CloseActiveTab, ResetLayoutAction, ReattachWindowAction]);
+gpui_kit::actions!(
+    forja,
+    [
+        QuitApp,
+        CloseActiveTab,
+        ResetLayoutAction,
+        ReattachWindowAction,
+        OpenCommandPaletteAction,
+        OpenQuickOpenAction,
+        DismissOverlayAction
+    ]
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppearancePreference {
@@ -120,6 +132,12 @@ pub fn build_app_menus(locale: Locale, appearance: AppearancePreference) -> Vec<
         Menu {
             name: t(locale, TextKey::MenuWindow).into(),
             items: vec![
+                MenuItem::action(
+                    t(locale, TextKey::MenuCommandPalette),
+                    OpenCommandPaletteAction,
+                ),
+                MenuItem::action(t(locale, TextKey::MenuQuickOpen), OpenQuickOpenAction),
+                MenuItem::separator(),
                 MenuItem::action(t(locale, TextKey::MenuCloseTab), CloseActiveTab),
                 MenuItem::action(t(locale, TextKey::MenuReattachWindow), ReattachWindowAction),
                 MenuItem::separator(),
@@ -245,7 +263,7 @@ pub enum ToolKind {
 }
 
 impl ToolKind {
-    const ALL: [Self; 13] = [
+    pub const ALL: [Self; 13] = [
         Self::Chat,
         Self::FileManager,
         Self::Terminal,
@@ -261,7 +279,7 @@ impl ToolKind {
         Self::MediaPdfViewer,
     ];
 
-    fn menu_label(self, locale: Locale) -> &'static str {
+    pub fn menu_label(self, locale: Locale) -> &'static str {
         match self {
             Self::Chat => t(locale, TextKey::ToolChat),
             Self::FileManager => t(locale, TextKey::ToolFiles),
@@ -526,6 +544,7 @@ pub struct TilingGridView {
     database_panels: HashMap<Uuid, DatabasePanelState>,
     mobile_panels: HashMap<Uuid, MobilePanelState>,
     media_viewers: HashMap<Uuid, MediaViewerState>,
+    palette: Option<PaletteOverlayState>,
     selected_process_id: Option<String>,
     active_resize: Option<ActiveResize>,
     status_message: String,
@@ -630,10 +649,85 @@ impl TilingGridView {
             database_panels: HashMap::new(),
             mobile_panels: HashMap::new(),
             media_viewers: HashMap::new(),
+            palette: None,
             selected_process_id,
             active_resize: None,
             status_message: initial_status.into(),
         }
+    }
+
+    fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.as_ref().is_some_and(|p| p.mode == mode) {
+            self.palette = None;
+            window.focus(&self.root_focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        let state = PaletteOverlayState::new(
+            mode,
+            &self.state.workspace_root,
+            self.state.locale,
+            window,
+            cx,
+        );
+        let focus_handle = state.query_input.read(cx).focus_handle(cx);
+        self.palette = Some(state);
+        window.focus(&focus_handle, cx);
+        cx.notify();
+    }
+
+    fn execute_palette_action(
+        &mut self,
+        action: PaletteCommandAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette = None;
+        match action {
+            PaletteCommandAction::OpenTool(tool) => {
+                self.open_tool_kind(tool, ToolPlacement::ActiveTab, cx);
+            }
+            PaletteCommandAction::SetAppearance(pref) => {
+                window.dispatch_action(Box::new(SetAppearanceAction { preference: pref }), cx);
+            }
+            PaletteCommandAction::ResetLayout => {
+                self.reset_layout(cx);
+            }
+            PaletteCommandAction::CloseTab => {
+                self.close_active_tab_in_window(window, cx);
+            }
+            PaletteCommandAction::OpenFile(rel) => {
+                let full_path = self.state.workspace_root.join(&rel);
+                let name = full_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&rel)
+                    .to_string();
+                let dragged = DraggedFile {
+                    path: full_path,
+                    name: name.clone(),
+                    is_dir: false,
+                };
+                let tab = tool_tab_for_dropped_path(&self.state.workspace_root, &dragged);
+                let target_cell = self.active_cell_id.or_else(|| {
+                    self.state
+                        .layout
+                        .lock()
+                        .expect("mutex layout envenenado")
+                        .window_by_id(self.target_window_id)
+                        .and_then(|w| w.columns.first())
+                        .and_then(|c| c.cells.first())
+                        .map(|c| c.id)
+                });
+                if let Some(cell_id) = target_cell {
+                    self.mutate_layout(format!("Abierto: {name}"), cx, |layout| {
+                        layout.add_tab(cell_id, tab)
+                    });
+                }
+            }
+        }
+        window.focus(&self.root_focus_handle, cx);
+        cx.notify();
     }
 
     fn record_window_bounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6162,6 +6256,201 @@ impl Render for TilingGridView {
                 None => format!("SQLite: {}", self.state.db_path.display()),
             });
 
+        let palette_overlay: Option<AnyElement> = self.palette.as_ref().map(|pal| {
+            let entries = pal.filtered_entries(self.state.locale, cx);
+            let top_action = entries.first().map(|e| e.action.clone());
+            let mode = pal.mode;
+            let query_input = pal.query_input.clone();
+
+            let entry_rows: Vec<AnyElement> = entries
+                .into_iter()
+                .enumerate()
+                .map(|(idx, entry)| {
+                    let act = entry.action.clone();
+                    div()
+                        .id(ElementId::Name(format!("pal-row-{idx}").into()))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(4.0))
+                        .bg(if idx == 0 {
+                            theme.secondary
+                        } else {
+                            theme.transparent
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.execute_palette_action(act.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .v_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(entry.title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(entry.subtitle),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.0))
+                                .bg(theme.background)
+                                .text_xs()
+                                .text_color(theme.primary)
+                                .child(entry.badge),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .id("palette-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_start()
+                .justify_center()
+                .pt(px(56.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.palette = None;
+                        window.focus(&this.root_focus_handle, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("palette-card")
+                        .v_flex()
+                        .w(px(540.0))
+                        .max_h(px(440.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(theme.primary)
+                        .bg(theme.background)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .bg(theme.secondary)
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("pal-mode-cmd")
+                                                .xsmall()
+                                                .label(if mode == PaletteMode::Commands {
+                                                    "● Comandos (⌘K)"
+                                                } else {
+                                                    "Comandos (⌘K)"
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.palette = None;
+                                                    this.open_palette(
+                                                        PaletteMode::Commands,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("pal-mode-file")
+                                                .xsmall()
+                                                .label(if mode == PaletteMode::QuickOpen {
+                                                    "● Archivos (⌘P)"
+                                                } else {
+                                                    "Archivos (⌘P)"
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.palette = None;
+                                                    this.open_palette(
+                                                        PaletteMode::QuickOpen,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("pal-close")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Esc ×")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.palette = None;
+                                            window.focus(&this.root_focus_handle, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .p_2()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .child(div().flex_1().min_w_0().child(Input::new(&query_input)))
+                                .when_some(top_action, |el, act| {
+                                    el.child(
+                                        Button::new("pal-run-top")
+                                            .small()
+                                            .primary()
+                                            .label("Abrir")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.execute_palette_action(act.clone(), window, cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("palette-list-scroll")
+                                .v_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p_1()
+                                .gap_1()
+                                .children(entry_rows),
+                        ),
+                )
+                .into_any_element()
+        });
+
         div()
             .id(ElementId::Name(
                 format!("win-root-{}", self.target_window_id).into(),
@@ -6169,6 +6458,18 @@ impl Render for TilingGridView {
             .track_focus(&self.root_focus_handle)
             .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
                 this.close_active_tab_in_window(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenCommandPaletteAction, window, cx| {
+                this.open_palette(PaletteMode::Commands, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenQuickOpenAction, window, cx| {
+                this.open_palette(PaletteMode::QuickOpen, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DismissOverlayAction, window, cx| {
+                if this.palette.take().is_some() {
+                    window.focus(&this.root_focus_handle, cx);
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, action: &OpenToolAction, _, cx| {
                 this.open_tool_kind(action.tool, action.placement, cx);
@@ -6256,12 +6557,14 @@ impl Render for TilingGridView {
                     }
                 }),
             )
+            .relative()
             .v_flex()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(grid_body)
             .child(bottom_bar)
+            .when_some(palette_overlay, |el, overlay| el.child(overlay))
     }
 }
 
