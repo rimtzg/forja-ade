@@ -8,6 +8,7 @@ use crate::docker::{DockerPanelState, DockerPanelTab};
 use crate::editor::{CodeEditorBuffer, build_minimap_bars};
 use crate::git::GitPanelState;
 use crate::markdown::MarkdownBuffer;
+use crate::mobile::MobilePanelState;
 use crate::rest::{RestClientState, RestRequestTab, RestResponseTab};
 use forja_agents::ExecutionMode;
 use forja_core::{
@@ -16,9 +17,10 @@ use forja_core::{
 };
 use forja_storage::{SavedRestRequestRecord, Storage};
 use forja_tools::{
-    CdpController, HttpMethod, ProcessOrchestrator, ProcessStatus, PtyManager, RestRequestSpec,
-    build_miller_columns, checkout_branch, commit_staged, container_action, container_logs,
-    execute_rest_request, file_diff, inspect_repo, list_tables, quote_shell_path, run_query,
+    CdpController, HttpMethod, MobilePlatform, ProcessOrchestrator, ProcessStatus, PtyManager,
+    RestRequestSpec, boot_device, build_miller_columns, capture_device_logs, capture_screenshot,
+    checkout_branch, commit_staged, container_action, container_logs, execute_rest_request,
+    file_diff, inspect_repo, list_tables, quote_shell_path, run_query, shutdown_device,
     squash_and_merge, stage_all, stage_file, unstage_file,
 };
 use gpui_kit::component::button::*;
@@ -521,6 +523,7 @@ pub struct TilingGridView {
     git_panels: HashMap<Uuid, GitPanelState>,
     docker_panels: HashMap<Uuid, DockerPanelState>,
     database_panels: HashMap<Uuid, DatabasePanelState>,
+    mobile_panels: HashMap<Uuid, MobilePanelState>,
     selected_process_id: Option<String>,
     active_resize: Option<ActiveResize>,
     status_message: String,
@@ -623,6 +626,7 @@ impl TilingGridView {
             git_panels: HashMap::new(),
             docker_panels: HashMap::new(),
             database_panels: HashMap::new(),
+            mobile_panels: HashMap::new(),
             selected_process_id,
             active_resize: None,
             status_message: initial_status.into(),
@@ -867,6 +871,9 @@ impl TilingGridView {
             }
             ToolTab::DatabaseClient { .. } => {
                 self.database_panels.remove(&cell_id);
+            }
+            ToolTab::MobileEmulator { .. } => {
+                self.mobile_panels.remove(&cell_id);
             }
             _ => {}
         }
@@ -3578,6 +3585,372 @@ impl TilingGridView {
             .into_any_element()
     }
 
+    fn render_mobile_emulator_body(&mut self, cell_id: Uuid, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        if !self.mobile_panels.contains_key(&cell_id) {
+            self.mobile_panels.insert(cell_id, MobilePanelState::new());
+        }
+        let Some(panel) = self.mobile_panels.get(&cell_id) else {
+            return div().into_any_element();
+        };
+
+        let snapshot = panel.snapshot.clone();
+        let selected_device = panel.selected_device.clone();
+        let logs = panel.logs.clone();
+        let screenshot_path = panel.last_screenshot_path.clone();
+        let last_error = panel.last_error.clone();
+
+        let top_bar = div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(if snapshot.ios_available {
+                                Hsla::from(rgb(0x22c55e))
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child("● iOS"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(if snapshot.android_available {
+                                Hsla::from(rgb(0x22c55e))
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child("● Android"),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(ElementId::Name(format!("mob-shot-{cell_id}").into()))
+                            .xsmall()
+                            .outline()
+                            .label("📷 Screenshot")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(p) = this.mobile_panels.get_mut(&cell_id) else {
+                                    return;
+                                };
+                                let Some((plat, dev_id)) = p.selected_device.clone() else {
+                                    p.last_error = Some("Selecciona un dispositivo primero".into());
+                                    cx.notify();
+                                    return;
+                                };
+                                let out_path = std::env::temp_dir()
+                                    .join(format!("forja-mobile-{cell_id}.png"));
+                                match capture_screenshot(plat, &dev_id, &out_path) {
+                                    Ok(path) => {
+                                        p.last_screenshot_path = Some(path);
+                                        p.last_error = None;
+                                        this.status_message = "Captura móvil guardada".into();
+                                    }
+                                    Err(err) => {
+                                        p.last_error = Some(err.to_string());
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("mob-refresh-{cell_id}").into()))
+                            .xsmall()
+                            .outline()
+                            .label("↻ Refresh")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(p) = this.mobile_panels.get_mut(&cell_id) {
+                                    p.refresh();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let device_rows: Vec<AnyElement> = snapshot
+            .devices
+            .iter()
+            .enumerate()
+            .map(|(idx, dev)| {
+                let plat_sel = dev.platform;
+                let id_sel = dev.id.clone();
+                let plat_act = dev.platform;
+                let id_act = dev.id.clone();
+                let is_selected = selected_device
+                    .as_ref()
+                    .is_some_and(|(p, id)| *p == dev.platform && id == &dev.id);
+                let is_active = dev.state.eq_ignore_ascii_case("booted")
+                    || dev.state.eq_ignore_ascii_case("device");
+                let is_avd = dev.state.eq_ignore_ascii_case("avd");
+                let dot_color = if is_active {
+                    Hsla::from(rgb(0x22c55e))
+                } else {
+                    theme.muted_foreground
+                };
+
+                div()
+                    .id(ElementId::Name(format!("mob-dev-{cell_id}-{idx}").into()))
+                    .v_flex()
+                    .gap_1()
+                    .p_2()
+                    .rounded(px(4.0))
+                    .bg(if is_selected {
+                        theme.secondary
+                    } else {
+                        theme.transparent
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = this.mobile_panels.get_mut(&cell_id) {
+                            p.selected_device = Some((plat_sel, id_sel.clone()));
+                            match capture_device_logs(plat_sel, &id_sel, 80) {
+                                Ok(out) => {
+                                    p.logs = out;
+                                    p.last_error = None;
+                                }
+                                Err(err) => {
+                                    p.logs.clear();
+                                    p.last_error = Some(err.to_string());
+                                }
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(div().text_xs().text_color(dot_color).child("●"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(dev.name.clone()),
+                                    ),
+                            )
+                            .when(is_active || is_avd || plat_act == MobilePlatform::Ios, |el| {
+                                el.child(
+                                    Button::new(ElementId::Name(
+                                        format!("mob-act-{cell_id}-{idx}").into(),
+                                    ))
+                                    .xsmall()
+                                    .outline()
+                                    .label(if is_active { "Stop" } else { "Boot" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let res = if is_active {
+                                            shutdown_device(plat_act, &id_act)
+                                        } else {
+                                            boot_device(plat_act, &id_act)
+                                        };
+                                        if let Some(p) = this.mobile_panels.get_mut(&cell_id) {
+                                            match res {
+                                                Ok(msg) => {
+                                                    this.status_message = msg;
+                                                    p.last_error = None;
+                                                    p.refresh();
+                                                }
+                                                Err(err) => {
+                                                    p.last_error = Some(err.to_string());
+                                                }
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(format!(
+                                "{} · {} · {}",
+                                dev.platform.as_str(),
+                                dev.runtime,
+                                dev.state
+                            )),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let left_sidebar = div()
+            .id(ElementId::Name(format!("mob-list-{cell_id}").into()))
+            .v_flex()
+            .w(px(290.0))
+            .min_w(px(230.0))
+            .h_full()
+            .overflow_y_scroll()
+            .p_2()
+            .gap_1()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .children(device_rows);
+
+        let logs_text = if logs.trim().is_empty() {
+            "Selecciona un dispositivo o simulador activo para ver sus logs.".to_string()
+        } else {
+            logs
+        };
+
+        let right_panel = div()
+            .v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .when_some(screenshot_path, |el, path| {
+                el.child(
+                    div()
+                        .v_flex()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .px_2()
+                                .py_1()
+                                .bg(theme.secondary)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(format!("Captura: {}", path.display())),
+                                )
+                                .child(
+                                    Button::new(ElementId::Name(
+                                        format!("mob-clear-shot-{cell_id}").into(),
+                                    ))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("×")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(p) = this.mobile_panels.get_mut(&cell_id) {
+                                            p.last_screenshot_path = None;
+                                        }
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p_2()
+                                .child(img(path).max_h(px(240.0)).object_fit(ObjectFit::Contain)),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Logs del dispositivo"),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("mob-logs-btn-{cell_id}").into()))
+                            .xsmall()
+                            .ghost()
+                            .label("↻ Logs")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(p) = this.mobile_panels.get_mut(&cell_id) {
+                                    p.refresh();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("mob-logs-scroll-{cell_id}").into()))
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .bg(rgb(0x111318))
+                    .text_xs()
+                    .text_color(rgb(0xe5e7eb))
+                    .child(logs_text),
+            );
+
+        div()
+            .v_flex()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .child(top_bar)
+            .when_some(last_error.or(snapshot.note), |el, msg| {
+                el.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(msg),
+                )
+            })
+            .child(
+                div()
+                    .h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(left_sidebar)
+                    .child(right_panel),
+            )
+            .into_any_element()
+    }
+
     fn render_docker_manager_body(&mut self, cell_id: Uuid, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         if !self.docker_panels.contains_key(&cell_id) {
@@ -5291,6 +5664,9 @@ impl TilingGridView {
             Some(ToolTab::DockerManager) => self.render_docker_manager_body(cell_id, cx),
             Some(ToolTab::DatabaseClient { .. }) => {
                 self.render_database_body(cell_id, window, cx)
+            }
+            Some(ToolTab::MobileEmulator { .. }) => {
+                self.render_mobile_emulator_body(cell_id, cx)
             }
             Some(tab) => div()
                 .v_flex()

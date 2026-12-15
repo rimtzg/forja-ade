@@ -7,6 +7,7 @@ mod editor;
 mod git;
 mod grid;
 mod markdown;
+mod mobile;
 mod rest;
 
 use chat::ChatHub;

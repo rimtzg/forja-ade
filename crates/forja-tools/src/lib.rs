@@ -5,6 +5,7 @@ pub mod database;
 pub mod docker;
 pub mod files;
 pub mod git;
+pub mod mobile;
 pub mod process;
 pub mod pty;
 pub mod rest;
@@ -21,6 +22,11 @@ pub use files::{FileEntry, MillerColumn, build_miller_columns, quote_shell_path}
 pub use git::{
     GitBranchEntry, GitCommitEntry, GitFileChange, GitRepoSnapshot, checkout_branch, commit_staged,
     file_diff, inspect_repo, squash_and_merge, stage_all, stage_file, unstage_file,
+};
+pub use mobile::{
+    MobileDevice, MobilePlatform, MobileSnapshot, boot_device, capture_device_logs,
+    capture_screenshot, inspect_mobile_devices, parse_android_avds_and_devices,
+    parse_ios_simctl_json, shutdown_device,
 };
 pub use process::{ProcessOrchestrator, ProcessSnapshot, ProcessStatus};
 pub use pty::{PtyManager, PtySession};

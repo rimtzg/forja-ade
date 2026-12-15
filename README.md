@@ -11,7 +11,7 @@ forja-ade/
     ├── forja-core/      # Layout Tiling Grid, i18n, configuración JSON, puertos, git worktrees y permisos
     ├── forja-storage/   # Persistencia SQLite (migraciones, workspaces, chat, worktrees)
     ├── forja-agents/    # Trait AgentProvider, CliAgentAdapter y OrchestratorDispatcher paralelo
-    ├── forja-tools/     # Terminal PTY, orquestador mprocs, Miller Columns, REST, CDP, Git y Docker
+    ├── forja-tools/     # Terminal PTY, orquestador mprocs, Miller Columns, REST, CDP, Git, Docker, BD y móvil
     ├── forja-mcp/       # Servidor MCP interno (JSON-RPC 2.0), IPC autenticado y binario forja-mcp-bridge
     └── forja-ui/        # Aplicación de escritorio GPUI + gpui-kit
 ```
@@ -38,7 +38,8 @@ forja-ade/
 - **Fase 4 — En progreso:**
   - **Parte 4.1 (Completada):** **Gestor de contenedores e imágenes Docker** (`forja-tools/docker` + `forja-ui/docker`) con listado de contenedores e imágenes, acciones `start`/`stop`/`restart`, visor de logs y herramientas MCP (`docker_list`, `docker_logs`).
   - **Parte 4.2 (Completada):** **Cliente de base de datos SQLite** (`forja-tools/database` + `forja-ui/database`): explorador de tablas/vistas, editor SQL, cuadrícula de resultados, modo solo lectura por defecto (escritura opt-in) y herramientas MCP de solo lectura (`db_list_tables`, `db_query`).
-  - **Siguiente — Partes 4.3–4.4:** Simuladores móviles y visor Media/PDF (PostgreSQL/MySQL quedan como ampliación del cliente de BD).
+  - **Parte 4.3 (Completada):** **Panel de simuladores/emuladores móviles (iOS & Android)** (`forja-tools/mobile` + `forja-ui/mobile`): detección de simuladores `xcrun simctl` y AVDs/dispositivos `adb`/`emulator`, arranque/apagado, captura de pantalla, visor de logs y herramientas MCP (`mobile_list_devices`, `mobile_logs`).
+  - **Siguiente — Parte 4.4:** Visor Media/PDF (PostgreSQL/MySQL quedan como ampliación del cliente de BD).
 
 ## Requisitos y Comandos
 

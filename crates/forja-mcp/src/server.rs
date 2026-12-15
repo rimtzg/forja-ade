@@ -2,8 +2,9 @@ use crate::protocol::{JsonRpcRequest, JsonRpcResponse, McpToolCallResult, McpToo
 use anyhow::Context;
 use forja_core::{MarkdownViewMode, ToolTab, WorkspaceLayout};
 use forja_tools::{
-    CdpController, HttpMethod, ProcessOrchestrator, RestRequestSpec, container_logs,
-    execute_rest_request, file_diff, inspect_docker, inspect_repo, list_tables, run_query,
+    CdpController, HttpMethod, MobilePlatform, ProcessOrchestrator, RestRequestSpec,
+    capture_device_logs, container_logs, execute_rest_request, file_diff, inspect_docker,
+    inspect_mobile_devices, inspect_repo, list_tables, run_query,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -259,6 +260,29 @@ impl McpServer {
                     "additionalProperties": false
                 }),
             },
+            McpToolDefinition {
+                name: "mobile_list_devices".into(),
+                description: "Lista los simuladores iOS (xcrun simctl) y emuladores/dispositivos Android (adb/emulator).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            McpToolDefinition {
+                name: "mobile_logs".into(),
+                description: "Obtiene las últimas líneas de logs de un simulador iOS o dispositivo Android.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "platform": { "type": "string", "description": "'ios' o 'android'." },
+                        "device_id": { "type": "string", "description": "UDID del simulador iOS o serial/ID Android." },
+                        "tail": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    },
+                    "required": ["platform", "device_id"],
+                    "additionalProperties": false
+                }),
+            },
         ]
     }
 
@@ -342,6 +366,8 @@ impl McpServer {
             "docker_logs" => self.tool_docker_logs(&args),
             "db_list_tables" => self.tool_db_list_tables(&args).await,
             "db_query" => self.tool_db_query(&args).await,
+            "mobile_list_devices" => self.tool_mobile_list_devices(),
+            "mobile_logs" => self.tool_mobile_logs(&args),
             _ => Err(anyhow::anyhow!("Herramienta desconocida: {name}")),
         };
         match outcome {
@@ -720,6 +746,33 @@ impl McpServer {
         let result = run_query(&path, sql, true, max_rows).await?;
         Ok(serde_json::to_value(result)?)
     }
+
+    fn tool_mobile_list_devices(&self) -> anyhow::Result<Value> {
+        Ok(serde_json::to_value(inspect_mobile_devices())?)
+    }
+
+    fn tool_mobile_logs(&self, args: &Value) -> anyhow::Result<Value> {
+        let platform_raw = args
+            .get("platform")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("falta parámetro requerido 'platform'"))?;
+        let device_id = args
+            .get("device_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("falta parámetro requerido 'device_id'"))?;
+        let tail = args
+            .get("tail")
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(1, 500) as usize)
+            .unwrap_or(80);
+        let platform = MobilePlatform::from_str_lossy(platform_raw);
+        let logs = capture_device_logs(platform, device_id, tail)?;
+        Ok(json!({
+            "platform": platform.as_str(),
+            "device_id": device_id,
+            "logs": logs,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -786,7 +839,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 18);
     }
 
     #[tokio::test]
