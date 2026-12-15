@@ -1,8 +1,9 @@
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, McpToolCallResult, McpToolDefinition};
 use anyhow::Context;
 use forja_core::{MarkdownViewMode, ToolTab, WorkspaceLayout};
-use forja_tools::ProcessOrchestrator;
+use forja_tools::{HttpMethod, ProcessOrchestrator, RestRequestSpec, execute_rest_request};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -138,6 +139,21 @@ impl McpServer {
                     "additionalProperties": false
                 }),
             },
+            McpToolDefinition {
+                name: "http_request".into(),
+                description: "Ejecuta una petición HTTP/REST y devuelve estado, cabeceras, latencia y cuerpo.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "method": { "type": "string", "description": "GET, POST, PUT, PATCH, DELETE o HEAD (por defecto GET)." },
+                        "url": { "type": "string", "description": "URL destino completa." },
+                        "headers": { "type": "object", "description": "Mapa opcional de cabeceras clave-valor." },
+                        "body": { "type": "string", "description": "Cuerpo opcional de la petición." }
+                    },
+                    "required": ["url"],
+                    "additionalProperties": false
+                }),
+            },
         ]
     }
 
@@ -191,7 +207,7 @@ impl McpServer {
                     return Some(JsonRpcResponse::err(id, -32602, "Falta el campo 'name' en tools/call"));
                 };
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let call_result = self.call_tool(name, args);
+                let call_result = self.call_tool(name, args).await;
                 match serde_json::to_value(call_result) {
                     Ok(val) => Some(JsonRpcResponse::ok(id, val)),
                     Err(err) => Some(JsonRpcResponse::err(id, -32603, err.to_string())),
@@ -203,7 +219,7 @@ impl McpServer {
         }
     }
 
-    fn call_tool(&self, name: &str, args: Value) -> McpToolCallResult {
+    async fn call_tool(&self, name: &str, args: Value) -> McpToolCallResult {
         let outcome = match name {
             "get_workspace_info" => self.tool_get_workspace_info(),
             "list_files" => self.tool_list_files(&args),
@@ -211,6 +227,7 @@ impl McpServer {
             "list_processes" => self.tool_list_processes(),
             "get_process_logs" => self.tool_get_process_logs(&args),
             "open_file_tab" => self.tool_open_file_tab(&args),
+            "http_request" => self.tool_http_request(&args).await,
             _ => Err(anyhow::anyhow!("Herramienta desconocida: {name}")),
         };
         match outcome {
@@ -422,6 +439,56 @@ impl McpServer {
             "layout_revision": rev,
         }))
     }
+
+    async fn tool_http_request(&self, args: &Value) -> anyhow::Result<Value> {
+        let url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("falta parámetro requerido 'url'"))?;
+        let method = args
+            .get("method")
+            .and_then(Value::as_str)
+            .map(HttpMethod::from_str_lossy)
+            .unwrap_or(HttpMethod::Get);
+        let headers = args
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .map(|(k, v)| {
+                        let val_str = v
+                            .as_str()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| v.to_string());
+                        (k.clone(), val_str)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let body = args
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let spec = RestRequestSpec {
+            id: "mcp-http".into(),
+            name: "MCP HTTP Request".into(),
+            method,
+            url: url.to_string(),
+            headers,
+            body,
+        };
+        let resp = execute_rest_request(&spec, &HashMap::new()).await?;
+        Ok(json!({
+            "status": resp.status,
+            "status_text": resp.status_text,
+            "elapsed_ms": resp.elapsed_ms,
+            "size_bytes": resp.size_bytes,
+            "headers": resp.headers,
+            "body": resp.body,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -487,7 +554,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
     }
 
     #[tokio::test]

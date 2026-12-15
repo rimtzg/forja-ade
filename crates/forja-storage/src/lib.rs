@@ -52,6 +52,17 @@ pub struct SessionWorktreeRecord {
     pub assigned_port: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedRestRequestRecord {
+    pub id: String,
+    pub workspace_id: String,
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    pub headers_json: String,
+    pub body: String,
+}
+
 /// Repositorio principal de persistencia SQLite para Forja ADE.
 #[derive(Clone)]
 pub struct Storage {
@@ -164,6 +175,95 @@ impl Storage {
     /// Elimina un workspace y en cascada sus sesiones y worktrees asociados.
     pub async fn delete_workspace(&self, id: &str) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM workspaces WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Obtiene el valor guardado de una preferencia global de la aplicación.
+    pub async fn get_setting(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let row = sqlx::query("SELECT value FROM app_settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get::<String, _>("value")))
+    }
+
+    /// Guarda o actualiza una preferencia global de la aplicación.
+    pub async fn set_setting(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO app_settings (key, value, updated_at)
+             VALUES (?, ?, CURRENT_TIMESTAMP)
+             ON CONFLICT(key) DO UPDATE SET
+               value = excluded.value,
+               updated_at = CURRENT_TIMESTAMP",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Inserta o actualiza una petición REST guardada para un workspace.
+    pub async fn upsert_rest_request(&self, rec: &SavedRestRequestRecord) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO rest_requests (id, workspace_id, name, method, url, headers_json, body, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             ON CONFLICT(id) DO UPDATE SET
+               workspace_id = excluded.workspace_id,
+               name = excluded.name,
+               method = excluded.method,
+               url = excluded.url,
+               headers_json = excluded.headers_json,
+               body = excluded.body,
+               updated_at = CURRENT_TIMESTAMP",
+        )
+        .bind(&rec.id)
+        .bind(&rec.workspace_id)
+        .bind(&rec.name)
+        .bind(&rec.method)
+        .bind(&rec.url)
+        .bind(&rec.headers_json)
+        .bind(&rec.body)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Lista las peticiones REST guardadas para `workspace_id`.
+    pub async fn list_rest_requests(
+        &self,
+        workspace_id: &str,
+    ) -> anyhow::Result<Vec<SavedRestRequestRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, name, method, url, headers_json, body
+             FROM rest_requests
+             WHERE workspace_id = ?
+             ORDER BY updated_at DESC, name ASC",
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| SavedRestRequestRecord {
+                id: r.get("id"),
+                workspace_id: r.get("workspace_id"),
+                name: r.get("name"),
+                method: r.get("method"),
+                url: r.get("url"),
+                headers_json: r.get("headers_json"),
+                body: r.get("body"),
+            })
+            .collect())
+    }
+
+    /// Elimina una petición REST guardada por su identificador.
+    pub async fn delete_rest_request(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM rest_requests WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -457,5 +557,44 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].content, "Analiza el proyecto");
         assert_eq!(msgs[1].role, "assistant");
+    }
+
+    #[tokio::test]
+    async fn app_settings_roundtrip_and_overwrite() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        assert_eq!(storage.get_setting("appearance").await.unwrap(), None);
+
+        storage.set_setting("appearance", "dark").await.unwrap();
+        assert_eq!(
+            storage.get_setting("appearance").await.unwrap().as_deref(),
+            Some("dark")
+        );
+
+        storage.set_setting("appearance", "light").await.unwrap();
+        assert_eq!(
+            storage.get_setting("appearance").await.unwrap().as_deref(),
+            Some("light")
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_requests_crud_roundtrip() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        let rec = SavedRestRequestRecord {
+            id: "rest-1".into(),
+            workspace_id: "default".into(),
+            name: "Health".into(),
+            method: "GET".into(),
+            url: "http://127.0.0.1:8080/health".into(),
+            headers_json: r#"[["Accept","application/json"]]"#.into(),
+            body: String::new(),
+        };
+        storage.upsert_rest_request(&rec).await.unwrap();
+        let list = storage.list_rest_requests("default").await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0], rec);
+
+        storage.delete_rest_request("rest-1").await.unwrap();
+        assert!(storage.list_rest_requests("default").await.unwrap().is_empty());
     }
 }

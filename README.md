@@ -11,7 +11,7 @@ forja-ade/
     ├── forja-core/      # Layout Tiling Grid, i18n, configuración JSON, puertos, git worktrees y permisos
     ├── forja-storage/   # Persistencia SQLite (migraciones, workspaces, chat, worktrees)
     ├── forja-agents/    # Trait AgentProvider, CliAgentAdapter y OrchestratorDispatcher paralelo
-    ├── forja-tools/     # Terminal PTY (portable-pty), orquestador mprocs y Miller Columns
+    ├── forja-tools/     # Terminal PTY (portable-pty), orquestador mprocs, Miller Columns y cliente REST/HTTP
     ├── forja-mcp/       # Servidor MCP interno (JSON-RPC 2.0), IPC autenticado y binario forja-mcp-bridge
     └── forja-ui/        # Aplicación de escritorio GPUI + gpui-kit
 ```
@@ -32,7 +32,8 @@ forja-ade/
   - **Pulido de UX e Internacionalización:** menús nativos del sistema (`Forja ADE` / `Ventana` con selector de apariencia `Sistema`/`Claro`/`Oscuro` y detección automática del tema del SO / `Tools`), localización automática en inglés/español (`i18n` con `sys-locale`), reordenamiento y arrastre de pestañas intra-grid y entre ventanas, divisores redimensionables y atajos `Cmd/Ctrl+W` y `Cmd/Ctrl+Q`.
 - **Fase 3 — En progreso:**
   - **Parte 3.1 (Completada):** Servidor MCP interno (`forja-mcp`) con protocolo JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call` para `get_workspace_info`, `list_files`, `read_file`, `list_processes`, `get_process_logs`, `open_file_tab`), servidor IPC TCP loopback autenticado por token de sesión integrado en `forja-ui` y binario `forja-mcp-bridge` (`stdio` <-> IPC o modo autónomo).
-  - **Siguiente — Partes 3.2–3.4:** Cliente REST/HTTP, controlador Chromium CDP (`chromiumoxide`) y cliente Git visual de 3 paneles con *Squash & Merge*.
+  - **Parte 3.2 (Completada):** **Cliente REST/HTTP nativo** (`forja-tools/rest` + `forja-ui/rest`), persistencia SQLite de peticiones guardadas (`rest_requests`) y preferencia de apariencia (`app_settings`), más herramienta MCP `http_request`.
+  - **Siguiente — Partes 3.3–3.4:** Controlador Chromium CDP (`chromiumoxide`) y cliente Git visual de 3 paneles con *Squash & Merge*.
 
 ## Requisitos y Comandos
 

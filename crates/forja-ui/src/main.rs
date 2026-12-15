@@ -3,6 +3,7 @@ mod diff;
 mod editor;
 mod grid;
 mod markdown;
+mod rest;
 
 use chat::ChatHub;
 use forja_core::{Locale, PortAllocator, WorkspaceConfig};
@@ -38,7 +39,7 @@ fn main() -> anyhow::Result<()> {
         )),
     };
 
-    let (storage, workspace_id, workspace_name, layout) = runtime.block_on(async {
+    let (storage, workspace_id, workspace_name, layout, initial_appearance) = runtime.block_on(async {
         let storage = Storage::open(&db_path).await?;
         let workspace_id = "default".to_string();
         let workspace_name = "Forja ADE Workspace".to_string();
@@ -60,8 +61,15 @@ fn main() -> anyhow::Result<()> {
             }
         };
 
+        let initial_appearance = storage
+            .get_setting("appearance")
+            .await?
+            .as_deref()
+            .map(AppearancePreference::from_str_lossy)
+            .unwrap_or(AppearancePreference::System);
+
         let _ = orchestrator.start_auto_processes().await;
-        anyhow::Ok((storage, workspace_id, workspace_name, layout))
+        anyhow::Ok((storage, workspace_id, workspace_name, layout, initial_appearance))
     })?;
 
     let main_window_id = layout.main_window.id;
@@ -84,7 +92,7 @@ fn main() -> anyhow::Result<()> {
 
     let shared_state = SharedAppState {
         locale,
-        appearance_preference: Arc::new(Mutex::new(AppearancePreference::System)),
+        appearance_preference: Arc::new(Mutex::new(initial_appearance)),
         workspace_id,
         workspace_name,
         workspace_root,
@@ -104,7 +112,7 @@ fn main() -> anyhow::Result<()> {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            apply_appearance(AppearancePreference::System, None, cx);
+            apply_appearance(initial_appearance, None, cx);
             cx.bind_keys([
                 KeyBinding::new("cmd-q", QuitApp, None),
                 KeyBinding::new("ctrl-q", QuitApp, None),
@@ -115,14 +123,21 @@ fn main() -> anyhow::Result<()> {
                 cx.quit();
             });
             let appearance_for_action = Arc::clone(&shared_state.appearance_preference);
+            let storage_for_appearance = shared_state.storage.clone();
+            let runtime_for_appearance = Arc::clone(&shared_state.runtime);
             cx.on_action(move |action: &SetAppearanceAction, cx| {
                 *appearance_for_action
                     .lock()
                     .expect("mutex appearance envenenado") = action.preference;
                 apply_appearance(action.preference, None, cx);
                 cx.set_menus(build_app_menus(locale, action.preference));
+                let pref = action.preference;
+                let storage = storage_for_appearance.clone();
+                runtime_for_appearance.spawn(async move {
+                    let _ = storage.set_setting("appearance", pref.as_str()).await;
+                });
             });
-            cx.set_menus(build_app_menus(locale, AppearancePreference::System));
+            cx.set_menus(build_app_menus(locale, initial_appearance));
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

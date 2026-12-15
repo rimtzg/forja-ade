@@ -4,13 +4,15 @@ use crate::diff::{
 };
 use crate::editor::{CodeEditorBuffer, build_minimap_bars};
 use crate::markdown::MarkdownBuffer;
+use crate::rest::{RestClientState, RestRequestTab, RestResponseTab};
 use forja_agents::ExecutionMode;
 use forja_core::{
     ColumnInsertEdge, GridCellNode, Locale, MarkdownViewMode, TextKey, ToolTab, WorkspaceLayout, t,
 };
-use forja_storage::Storage;
+use forja_storage::{SavedRestRequestRecord, Storage};
 use forja_tools::{
-    ProcessOrchestrator, ProcessStatus, PtyManager, build_miller_columns, quote_shell_path,
+    HttpMethod, ProcessOrchestrator, ProcessStatus, PtyManager, RestRequestSpec,
+    build_miller_columns, execute_rest_request, quote_shell_path,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Editor, Input, InputState};
@@ -33,6 +35,24 @@ pub enum AppearancePreference {
     System,
     Light,
     Dark,
+}
+
+impl AppearancePreference {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
 }
 
 #[derive(gpui_kit::Action, Clone, PartialEq)]
@@ -432,6 +452,7 @@ pub struct TilingGridView {
     code_editors: HashMap<(Uuid, String), CodeEditorBuffer>,
     markdown_editors: HashMap<(Uuid, String), MarkdownBuffer>,
     diff_modes: HashMap<(Uuid, String), DiffViewMode>,
+    rest_clients: HashMap<Uuid, RestClientState>,
     selected_process_id: Option<String>,
     active_resize: Option<ActiveResize>,
     status_message: String,
@@ -498,6 +519,7 @@ impl TilingGridView {
             code_editors: HashMap::new(),
             markdown_editors: HashMap::new(),
             diff_modes: HashMap::new(),
+            rest_clients: HashMap::new(),
             selected_process_id,
             active_resize: None,
             status_message: initial_status.into(),
@@ -687,6 +709,9 @@ impl TilingGridView {
             }
             ToolTab::MarkdownEditor { path, .. } => {
                 self.markdown_editors.remove(&(cell_id, path.clone()));
+            }
+            ToolTab::RestClient { .. } => {
+                self.rest_clients.remove(&cell_id);
             }
             _ => {}
         }
@@ -1544,6 +1569,462 @@ impl TilingGridView {
                     .children(list_items),
             )
             .child(logs_panel)
+            .into_any_element()
+    }
+
+    fn render_rest_client_body(
+        &mut self,
+        cell_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        if !self.rest_clients.contains_key(&cell_id) {
+            let ws_id = self.state.workspace_id.clone();
+            let storage = self.state.storage.clone();
+            let saved_records = self
+                .state
+                .runtime
+                .block_on(async move { storage.list_rest_requests(&ws_id).await })
+                .unwrap_or_default();
+            let specs: Vec<RestRequestSpec> = saved_records
+                .into_iter()
+                .map(|r| RestRequestSpec {
+                    id: r.id,
+                    name: r.name,
+                    method: HttpMethod::from_str_lossy(&r.method),
+                    url: r.url,
+                    headers: serde_json::from_str(&r.headers_json).unwrap_or_default(),
+                    body: r.body,
+                })
+                .collect();
+            self.rest_clients
+                .insert(cell_id, RestClientState::new(specs, window, cx));
+        }
+
+        let Some(rest) = self.rest_clients.get(&cell_id) else {
+            return div().into_any_element();
+        };
+
+        let requests_snapshot = rest.requests.clone();
+        let selected_index = rest.selected_index;
+        let current_method = rest.method;
+        let request_tab = rest.request_tab;
+        let response_tab = rest.response_tab;
+        let in_flight = rest.in_flight.load(Ordering::Relaxed);
+        let name_input = rest.name_input.clone();
+        let url_input = rest.url_input.clone();
+        let headers_input = rest.headers_input.clone();
+        let body_input = rest.body_input.clone();
+        let last_response = rest
+            .last_response
+            .lock()
+            .expect("mutex rest last_response envenenado")
+            .clone();
+
+        let sidebar_items: Vec<AnyElement> = requests_snapshot
+            .iter()
+            .enumerate()
+            .map(|(idx, req)| {
+                let is_selected = idx == selected_index;
+                let req_id = req.id.clone();
+                let item_bg = if is_selected {
+                    theme.secondary
+                } else {
+                    theme.transparent
+                };
+                div()
+                    .id(ElementId::Name(format!("rest-item-{cell_id}-{idx}").into()))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .bg(item_bg)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                            st.selected_index = idx;
+                            st.load_selected_into_inputs(window, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.primary)
+                                    .child(req.method.as_str()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(req.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("rest-del-{cell_id}-{idx}").into()))
+                            .px_1()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                let storage = this.state.storage.clone();
+                                let del_id = req_id.clone();
+                                this.state.runtime.spawn(async move {
+                                    let _ = storage.delete_rest_request(&del_id).await;
+                                });
+                                if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                    if idx < st.requests.len() {
+                                        st.requests.remove(idx);
+                                    }
+                                    if st.requests.is_empty() {
+                                        st.requests.push(RestClientState::default_request());
+                                    }
+                                    st.selected_index = st.selected_index.min(st.requests.len() - 1);
+                                    st.load_selected_into_inputs(window, cx);
+                                }
+                                this.status_message = "Petición REST eliminada".into();
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let sidebar = div()
+            .v_flex()
+            .w(px(210.0))
+            .min_w(px(210.0))
+            .h_full()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .child(
+                        Button::new(ElementId::Name(format!("rest-new-{cell_id}").into()))
+                            .xsmall()
+                            .outline()
+                            .label("+ New")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                    st.requests.push(RestRequestSpec {
+                                        id: Uuid::new_v4().to_string(),
+                                        name: format!("Request {}", st.requests.len() + 1),
+                                        method: HttpMethod::Get,
+                                        url: "http://127.0.0.1:8080/".into(),
+                                        headers: vec![("Accept".into(), "application/json".into())],
+                                        body: String::new(),
+                                    });
+                                    st.selected_index = st.requests.len() - 1;
+                                    st.load_selected_into_inputs(window, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("rest-save-{cell_id}").into()))
+                            .xsmall()
+                            .primary()
+                            .label("Save")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(st) = this.rest_clients.get(&cell_id) else {
+                                    return;
+                                };
+                                let spec = st.current_spec(cx);
+                                let selected = st.selected_index;
+                                if let Some(st_mut) = this.rest_clients.get_mut(&cell_id)
+                                    && let Some(slot) = st_mut.requests.get_mut(selected)
+                                {
+                                    *slot = spec.clone();
+                                }
+                                let rec = SavedRestRequestRecord {
+                                    id: spec.id.clone(),
+                                    workspace_id: this.state.workspace_id.clone(),
+                                    name: spec.name.clone(),
+                                    method: spec.method.as_str().to_string(),
+                                    url: spec.url.clone(),
+                                    headers_json: serde_json::to_string(&spec.headers)
+                                        .unwrap_or_else(|_| "[]".into()),
+                                    body: spec.body.clone(),
+                                };
+                                let storage = this.state.storage.clone();
+                                this.state.runtime.spawn(async move {
+                                    let _ = storage.upsert_rest_request(&rec).await;
+                                });
+                                this.status_message = format!("Guardado REST: {}", spec.name);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("rest-list-{cell_id}").into()))
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_1()
+                    .gap_1()
+                    .children(sidebar_items),
+            );
+
+        let top_bar = div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                Button::new(ElementId::Name(format!("rest-method-{cell_id}").into()))
+                    .small()
+                    .outline()
+                    .label(current_method.as_str())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                            st.method = st.method.next();
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1().min_w_0().child(Input::new(&url_input)))
+            .child(
+                Button::new(ElementId::Name(format!("rest-send-{cell_id}").into()))
+                    .small()
+                    .primary()
+                    .label(if in_flight { "..." } else { "Send" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let Some(st) = this.rest_clients.get(&cell_id) else {
+                            return;
+                        };
+                        if st.in_flight.swap(true, Ordering::SeqCst) {
+                            return;
+                        }
+                        let spec = st.current_spec(cx);
+                        let in_flight_flag = Arc::clone(&st.in_flight);
+                        let resp_slot = Arc::clone(&st.last_response);
+                        let resp_rev = Arc::clone(&st.response_revision);
+                        let layout_rev = Arc::clone(&this.state.layout_revision);
+                        this.status_message = format!("{} {}...", spec.method.as_str(), spec.url);
+                        this.state.runtime.spawn(async move {
+                            let res = execute_rest_request(&spec, &HashMap::new())
+                                .await
+                                .map_err(|err| err.to_string());
+                            *resp_slot
+                                .lock()
+                                .expect("mutex rest last_response envenenado") = Some(res);
+                            in_flight_flag.store(false, Ordering::SeqCst);
+                            resp_rev.fetch_add(1, Ordering::Relaxed);
+                            layout_rev.fetch_add(1, Ordering::Relaxed);
+                        });
+                        cx.notify();
+                    })),
+            );
+
+        let req_editor_panel = div()
+            .v_flex()
+            .h(px(190.0))
+            .min_h(px(140.0))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(ElementId::Name(format!("rest-req-body-{cell_id}").into()))
+                                    .xsmall()
+                                    .label("Body")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                            st.request_tab = RestRequestTab::Body;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(ElementId::Name(format!("rest-req-hdr-{cell_id}").into()))
+                                    .xsmall()
+                                    .label("Headers")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                            st.request_tab = RestRequestTab::Headers;
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().w(px(180.0)).child(Input::new(&name_input))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_1()
+                    .bg(theme.background)
+                    .child(match request_tab {
+                        RestRequestTab::Body => Editor::new(&body_input).h_full().bordered(false),
+                        RestRequestTab::Headers => {
+                            Editor::new(&headers_input).h_full().bordered(false)
+                        }
+                    }),
+            );
+
+        let (status_badge, status_color, response_body_text) = match &last_response {
+            None => (
+                "Ready".to_string(),
+                theme.muted_foreground,
+                "Pulsa Send para ejecutar la petición HTTP.".to_string(),
+            ),
+            Some(Err(err)) => ("ERROR".to_string(), theme.danger, err.clone()),
+            Some(Ok(resp)) => {
+                let badge = format!(
+                    "{} {} · {} ms · {} B",
+                    resp.status, resp.status_text, resp.elapsed_ms, resp.size_bytes
+                );
+                let color = if resp.status < 300 {
+                    Hsla::from(rgb(0x22c55e))
+                } else if resp.status < 500 {
+                    theme.warning
+                } else {
+                    theme.danger
+                };
+                let text = match response_tab {
+                    RestResponseTab::Body => resp.body.clone(),
+                    RestResponseTab::Headers => resp
+                        .headers
+                        .iter()
+                        .map(|(k, v)| format!("{k}: {v}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                };
+                (badge, color, text)
+            }
+        };
+
+        let response_panel = div()
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(ElementId::Name(
+                                    format!("rest-resp-body-{cell_id}").into(),
+                                ))
+                                .xsmall()
+                                .label("Response Body")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                        st.response_tab = RestResponseTab::Body;
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Button::new(ElementId::Name(
+                                    format!("rest-resp-hdr-{cell_id}").into(),
+                                ))
+                                .xsmall()
+                                .label("Response Headers")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                        st.response_tab = RestResponseTab::Headers;
+                                    }
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(status_color)
+                            .child(status_badge),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("rest-resp-scroll-{cell_id}").into()))
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .bg(theme.background)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(response_body_text),
+                    ),
+            );
+
+        div()
+            .h_flex()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .child(sidebar)
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(top_bar)
+                    .child(req_editor_panel)
+                    .child(response_panel),
+            )
             .into_any_element()
     }
 
@@ -2868,6 +3349,7 @@ impl TilingGridView {
                 self.render_terminal_body(cell_id, pty_id, cx)
             }
             Some(ToolTab::ProcessOrchestrator { .. }) => self.render_process_orchestrator_body(cx),
+            Some(ToolTab::RestClient { .. }) => self.render_rest_client_body(cell_id, window, cx),
             Some(tab) => div()
                 .v_flex()
                 .flex_1()

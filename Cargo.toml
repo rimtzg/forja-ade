@@ -29,6 +29,7 @@ git2 = { version = "0.20", default-features = false }
 portable-pty = "0.9"
 directories = "6.0"
 sys-locale = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 gpui-kit = { version = "1.0", features = [
     "tree-sitter-rust",
     "tree-sitter-toml",

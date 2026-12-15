@@ -11,9 +11,9 @@
 - `crates/forja-core`: Modelos de dominio sin dependencias de UI (`layout`, `i18n`, `config`, `ports`, `worktree`, `permissions`, `error`).
 - `crates/forja-storage`: SQLite embebido (`sqlx`, ruta resuelta con `directories::ProjectDirs`) y migraciones en `migrations/`.
 - `crates/forja-agents`: Contratos `AgentProvider` / `ExecutionMode` / `AgentEvent`, `CliAgentAdapter` y `OrchestratorDispatcher`.
-- `crates/forja-tools`: Utilidades locales (`pty`, `process`, `files` Miller Columns).
+- `crates/forja-tools`: Utilidades locales (`pty`, `process`, `files` Miller Columns, `rest` cliente HTTP).
 - `crates/forja-mcp`: Servidor MCP interno (`protocol`, `server`, `ipc`), IPC TCP loopback autenticado y binario `forja-mcp-bridge`.
-- `crates/forja-ui`: Aplicación GPUI + `gpui-kit 1.0` (binario `Forja-ADE`) con gramáticas `tree-sitter`, menús nativos del sistema, detección automática de idioma y modo claro/oscuro (`main.rs`, `grid.rs`, `chat.rs`, `editor.rs`, `markdown.rs`, `diff.rs`).
+- `crates/forja-ui`: Aplicación GPUI + `gpui-kit 1.0` (binario `Forja-ADE`) con gramáticas `tree-sitter`, menús nativos del sistema, detección automática de idioma y modo claro/oscuro (`main.rs`, `grid.rs`, `chat.rs`, `editor.rs`, `markdown.rs`, `diff.rs`, `rest.rs`).
 
 ## Convenciones y Verificación Obligatoria
 
