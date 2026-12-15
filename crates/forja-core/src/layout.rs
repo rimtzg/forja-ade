@@ -268,16 +268,151 @@ impl WorkspaceLayout {
 
     /// Devuelve `(columnas, celdas, pestañas)` de `main_window`.
     pub fn window_stats(&self) -> (usize, usize, usize) {
-        let cols = self.main_window.columns.len();
-        let cells: usize = self.main_window.columns.iter().map(|c| c.cells.len()).sum();
-        let tabs: usize = self
-            .main_window
+        self.stats_for_window(self.main_window.id)
+    }
+
+    /// Devuelve una referencia a la ventana principal o desacoplada según su ID.
+    pub fn window_by_id(&self, window_id: Uuid) -> Option<&WindowNode> {
+        if self.main_window.id == window_id {
+            return Some(&self.main_window);
+        }
+        self.detached_windows.iter().find(|w| w.id == window_id)
+    }
+
+    /// Devuelve `(columnas, celdas, pestañas)` para una ventana específica.
+    pub fn stats_for_window(&self, window_id: Uuid) -> (usize, usize, usize) {
+        let Some(win) = self.window_by_id(window_id) else {
+            return (0, 0, 0);
+        };
+        let cols = win.columns.len();
+        let cells: usize = win.columns.iter().map(|c| c.cells.len()).sum();
+        let tabs: usize = win
             .columns
             .iter()
             .flat_map(|c| &c.cells)
             .map(|cell| cell.tabs.len())
             .sum();
         (cols, cells, tabs)
+    }
+
+    /// Actualiza `current_path` de una pestaña `ToolTab::FileManager`.
+    pub fn set_file_manager_path(
+        &mut self,
+        cell_id: Uuid,
+        tab_index: usize,
+        new_path: String,
+    ) -> Result<()> {
+        for window in self.windows_mut() {
+            for col in &mut window.columns {
+                if let Some(cell) = col.cells.iter_mut().find(|c| c.id == cell_id) {
+                    if let Some(ToolTab::FileManager { current_path }) = cell.tabs.get_mut(tab_index)
+                    {
+                        *current_path = new_path;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(cell_id))
+    }
+
+    /// Desacopla una pestaña en una nueva ventana independiente y devuelve su `WindowNode.id`.
+    pub fn detach_tab(&mut self, cell_id: Uuid, tab_index: usize) -> Result<Uuid> {
+        let total_main_tabs: usize = self
+            .main_window
+            .columns
+            .iter()
+            .flat_map(|c| &c.cells)
+            .map(|cell| cell.tabs.len())
+            .sum();
+        let in_main = self
+            .main_window
+            .columns
+            .iter()
+            .any(|c| c.cells.iter().any(|cell| cell.id == cell_id));
+
+        if in_main && total_main_tabs <= 1 {
+            return Err(ForjaError::InvalidConfig(
+                "no se puede desacoplar la última pestaña de la ventana principal".into(),
+            ));
+        }
+
+        let mut extracted: Option<ToolTab> = None;
+        for window in self.windows_mut() {
+            for col_idx in 0..window.columns.len() {
+                if let Some(cell_idx) = window.columns[col_idx]
+                    .cells
+                    .iter()
+                    .position(|c| c.id == cell_id)
+                {
+                    let cell = &mut window.columns[col_idx].cells[cell_idx];
+                    if tab_index >= cell.tabs.len() {
+                        return Err(ForjaError::LayoutNodeNotFound(cell_id));
+                    }
+                    let tab = cell.tabs.remove(tab_index);
+                    if cell.tabs.is_empty() {
+                        window.columns[col_idx].cells.remove(cell_idx);
+                        if window.columns[col_idx].cells.is_empty() {
+                            window.columns.remove(col_idx);
+                        }
+                    } else if cell.active_tab_index >= cell.tabs.len() {
+                        cell.active_tab_index = cell.tabs.len() - 1;
+                    }
+                    extracted = Some(tab);
+                    break;
+                }
+            }
+            if extracted.is_some() {
+                break;
+            }
+        }
+
+        let tab = extracted.ok_or(ForjaError::LayoutNodeNotFound(cell_id))?;
+        let new_window_id = Uuid::new_v4();
+        let title = format!("Forja ADE — {}", tab.display_title());
+        self.detached_windows.push(WindowNode {
+            id: new_window_id,
+            title,
+            bounds: None,
+            columns: vec![ColumnNode {
+                id: Uuid::new_v4(),
+                width_weight: 1.0,
+                cells: vec![GridCellNode {
+                    id: Uuid::new_v4(),
+                    height_weight: 1.0,
+                    active_tab_index: 0,
+                    tabs: vec![tab],
+                }],
+            }],
+        });
+        Ok(new_window_id)
+    }
+
+    /// Reacopla las columnas de una ventana desacoplada a `main_window`.
+    pub fn reattach_window(&mut self, detached_window_id: Uuid) -> Result<()> {
+        let Some(pos) = self
+            .detached_windows
+            .iter()
+            .position(|w| w.id == detached_window_id)
+        else {
+            return Err(ForjaError::LayoutNodeNotFound(detached_window_id));
+        };
+        let win = self.detached_windows.remove(pos);
+        self.main_window.columns.extend(win.columns);
+        Ok(())
+    }
+
+    /// Cierra y elimina una ventana desacoplada del layout.
+    pub fn close_detached_window(&mut self, detached_window_id: Uuid) -> Result<()> {
+        let Some(pos) = self
+            .detached_windows
+            .iter()
+            .position(|w| w.id == detached_window_id)
+        else {
+            return Err(ForjaError::LayoutNodeNotFound(detached_window_id));
+        };
+        self.detached_windows.remove(pos);
+        Ok(())
     }
 
     fn windows_mut(&mut self) -> impl Iterator<Item = &mut WindowNode> {
@@ -433,5 +568,32 @@ mod tests {
         layout.close_tab(new_cell, 1).unwrap();
         layout.close_tab(new_cell, 0).unwrap();
         assert_eq!(layout.window_stats(), (1, 1, 1));
+    }
+
+    #[test]
+    fn detach_reattach_and_close_detached_windows() {
+        let mut layout = WorkspaceLayout::default_for_workspace("Forja Test", "/tmp/repo");
+        let col_id = layout.main_window.columns[0].id;
+        let cell_id = layout.main_window.columns[0].cells[0].id;
+
+        // Protege la última pestaña de la ventana principal
+        assert!(layout.detach_tab(cell_id, 0).is_err());
+
+        layout.split_column(col_id, ToolTab::DockerManager).unwrap();
+        let second_cell = layout.main_window.columns[1].cells[0].id;
+        let detached_id = layout.detach_tab(second_cell, 0).unwrap();
+
+        assert_eq!(layout.window_stats(), (1, 1, 1));
+        assert_eq!(layout.detached_windows.len(), 1);
+        assert_eq!(layout.stats_for_window(detached_id), (1, 1, 1));
+
+        layout.reattach_window(detached_id).unwrap();
+        assert!(layout.detached_windows.is_empty());
+        assert_eq!(layout.window_stats(), (2, 2, 2));
+
+        let second_cell_again = layout.main_window.columns[1].cells[0].id;
+        let detached_id_2 = layout.detach_tab(second_cell_again, 0).unwrap();
+        layout.close_detached_window(detached_id_2).unwrap();
+        assert!(layout.detached_windows.is_empty());
     }
 }

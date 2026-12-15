@@ -3,9 +3,9 @@ mod grid;
 use forja_core::{PortAllocator, WorkspaceConfig};
 use forja_storage::{Storage, default_db_path};
 use forja_tools::{ProcessOrchestrator, PtyManager};
-use gpui_kit::*;
-use grid::TilingGridView;
-use std::sync::Arc;
+use grid::{SharedAppState, TilingGridView, open_window_for_state};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 
 fn main() -> anyhow::Result<()> {
     let runtime = Arc::new(tokio::runtime::Runtime::new()?);
@@ -52,49 +52,29 @@ fn main() -> anyhow::Result<()> {
         anyhow::Ok((storage, workspace_id, workspace_name, layout))
     })?;
 
+    let main_window_id = layout.main_window.id;
+    let detached_ids: Vec<_> = layout.detached_windows.iter().map(|w| w.id).collect();
+    let shared_state = SharedAppState {
+        workspace_id,
+        workspace_name,
+        workspace_root,
+        db_path,
+        layout: Arc::new(Mutex::new(layout)),
+        layout_revision: Arc::new(AtomicU64::new(1)),
+        storage,
+        runtime,
+        pty_manager,
+        orchestrator,
+    };
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-
-            let storage = storage.clone();
-            let runtime = Arc::clone(&runtime);
-            let pty_manager = Arc::clone(&pty_manager);
-            let orchestrator = Arc::clone(&orchestrator);
-            let workspace_root = workspace_root.clone();
-            let db_path = db_path.clone();
-            let workspace_id = workspace_id.clone();
-            let workspace_name = workspace_name.clone();
-            let layout = layout.clone();
-
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(1280.0), px(800.0)),
-                        cx,
-                    ))),
-                    ..WindowOptions::default()
-                },
-                cx,
-                move |_, cx| {
-                    cx.new(|cx| {
-                        TilingGridView::new(
-                            workspace_id,
-                            workspace_name,
-                            workspace_root,
-                            db_path,
-                            layout,
-                            storage,
-                            runtime,
-                            pty_manager,
-                            orchestrator,
-                            cx,
-                        )
-                    })
-                },
-            )
-            .detach_and_log_err(cx);
+            open_window_for_state(shared_state.clone(), main_window_id, true, cx);
+            for detached_id in detached_ids {
+                open_window_for_state(shared_state.clone(), detached_id, false, cx);
+            }
         });
 
     Ok(())
