@@ -11,7 +11,7 @@ forja-ade/
     ├── forja-core/      # Layout Tiling Grid, i18n, configuración JSON, puertos, git worktrees y permisos
     ├── forja-storage/   # Persistencia SQLite (migraciones, workspaces, chat, worktrees)
     ├── forja-agents/    # Trait AgentProvider, CliAgentAdapter y OrchestratorDispatcher paralelo
-    ├── forja-tools/     # Terminal PTY, orquestador mprocs, Miller Columns, REST, CDP, Git, Docker, BD y móvil
+    ├── forja-tools/     # Terminal PTY, orquestador mprocs, Miller Columns, REST, CDP, Git, Docker, BD, móvil y media
     ├── forja-mcp/       # Servidor MCP interno (JSON-RPC 2.0), IPC autenticado y binario forja-mcp-bridge
     └── forja-ui/        # Aplicación de escritorio GPUI + gpui-kit
 ```
@@ -35,11 +35,12 @@ forja-ade/
   - **Parte 3.2:** **Cliente REST/HTTP nativo** (`forja-tools/rest` + `forja-ui/rest`), persistencia SQLite de peticiones guardadas (`rest_requests`) y preferencia de apariencia (`app_settings`), más herramienta MCP `http_request`.
   - **Parte 3.3:** **Panel de control / red / consola Chromium CDP** (`forja-tools/cdp` + `forja-ui/cdp`) con detección/lanzamiento de navegador, WebSocket CDP en vivo (`Page`, `Runtime`, `Network`, `Log`), evaluador JS y herramientas MCP (`cdp_status`, `cdp_console_logs`, `cdp_network_requests`).
   - **Parte 3.4:** **Cliente Git visual de 3 paneles con Squash & Merge** (`forja-tools/git` + `forja-ui/git`), staging/unstaging, diff unificado, checkout de ramas, commit y herramientas MCP (`git_status`, `git_diff`), además de persistencia de posición/tamaño/monitor de ventanas y poda automática de ventanas desacopladas vacías.
-- **Fase 4 — En progreso:**
-  - **Parte 4.1 (Completada):** **Gestor de contenedores e imágenes Docker** (`forja-tools/docker` + `forja-ui/docker`) con listado de contenedores e imágenes, acciones `start`/`stop`/`restart`, visor de logs y herramientas MCP (`docker_list`, `docker_logs`).
-  - **Parte 4.2 (Completada):** **Cliente de base de datos SQLite** (`forja-tools/database` + `forja-ui/database`): explorador de tablas/vistas, editor SQL, cuadrícula de resultados, modo solo lectura por defecto (escritura opt-in) y herramientas MCP de solo lectura (`db_list_tables`, `db_query`).
-  - **Parte 4.3 (Completada):** **Panel de simuladores/emuladores móviles (iOS & Android)** (`forja-tools/mobile` + `forja-ui/mobile`): detección de simuladores `xcrun simctl` y AVDs/dispositivos `adb`/`emulator`, arranque/apagado, captura de pantalla, visor de logs y herramientas MCP (`mobile_list_devices`, `mobile_logs`).
-  - **Siguiente — Parte 4.4:** Visor Media/PDF (PostgreSQL/MySQL quedan como ampliación del cliente de BD).
+- **Fase 4 — Completada:**
+  - **Parte 4.1:** **Gestor de contenedores e imágenes Docker** (`forja-tools/docker` + `forja-ui/docker`) con listado de contenedores e imágenes, acciones `start`/`stop`/`restart`, visor de logs y herramientas MCP (`docker_list`, `docker_logs`).
+  - **Parte 4.2:** **Cliente de base de datos SQLite** (`forja-tools/database` + `forja-ui/database`): explorador de tablas/vistas, editor SQL, cuadrícula de resultados, modo solo lectura por defecto (escritura opt-in) y herramientas MCP de solo lectura (`db_list_tables`, `db_query`).
+  - **Parte 4.3:** **Panel de simuladores/emuladores móviles (iOS & Android)** (`forja-tools/mobile` + `forja-ui/mobile`): detección de simuladores `xcrun simctl` y AVDs/dispositivos `adb`/`emulator`, arranque/apagado, captura de pantalla, visor de logs y herramientas MCP (`mobile_list_devices`, `mobile_logs`).
+  - **Parte 4.4:** **Visor nativo Media/PDF** (`forja-tools/media` + `forja-ui/media`): previsualización de imágenes (`png`, `jpg`, `webp`, `svg`, `gif`, `bmp`) y renderizado paginado de PDF (`pdftoppm` / `sips`), controles de zoom y apertura directa desde Miller Columns.
+- **Siguiente — Fase 5:** Pulido de interfaz, atajos y empaquetado/distribución (PostgreSQL/MySQL quedan como ampliación del cliente de BD).
 
 ## Requisitos y Comandos
 

@@ -5,6 +5,7 @@ pub mod database;
 pub mod docker;
 pub mod files;
 pub mod git;
+pub mod media;
 pub mod mobile;
 pub mod process;
 pub mod pty;
@@ -22,6 +23,10 @@ pub use files::{FileEntry, MillerColumn, build_miller_columns, quote_shell_path}
 pub use git::{
     GitBranchEntry, GitCommitEntry, GitFileChange, GitRepoSnapshot, checkout_branch, commit_staged,
     file_diff, inspect_repo, squash_and_merge, stage_all, stage_file, unstage_file,
+};
+pub use media::{
+    MediaKind, MediaMetadata, classify_media_path, estimate_pdf_pages, format_byte_size,
+    inspect_media_file, open_in_system_viewer, render_pdf_page_to_png,
 };
 pub use mobile::{
     MobileDevice, MobilePlatform, MobileSnapshot, boot_device, capture_device_logs,

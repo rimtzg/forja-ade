@@ -8,6 +8,7 @@ use crate::docker::{DockerPanelState, DockerPanelTab};
 use crate::editor::{CodeEditorBuffer, build_minimap_bars};
 use crate::git::GitPanelState;
 use crate::markdown::MarkdownBuffer;
+use crate::media::MediaViewerState;
 use crate::mobile::MobilePanelState;
 use crate::rest::{RestClientState, RestRequestTab, RestResponseTab};
 use forja_agents::ExecutionMode;
@@ -17,15 +18,15 @@ use forja_core::{
 };
 use forja_storage::{SavedRestRequestRecord, Storage};
 use forja_tools::{
-    CdpController, HttpMethod, MobilePlatform, ProcessOrchestrator, ProcessStatus, PtyManager,
-    RestRequestSpec, boot_device, build_miller_columns, capture_device_logs, capture_screenshot,
-    checkout_branch, commit_staged, container_action, container_logs, execute_rest_request,
-    file_diff, inspect_repo, list_tables, quote_shell_path, run_query, shutdown_device,
-    squash_and_merge, stage_all, stage_file, unstage_file,
+    CdpController, HttpMethod, MediaKind, MobilePlatform, ProcessOrchestrator, ProcessStatus,
+    PtyManager, RestRequestSpec, boot_device, build_miller_columns, capture_device_logs,
+    capture_screenshot, checkout_branch, commit_staged, container_action, container_logs,
+    execute_rest_request, file_diff, format_byte_size, inspect_repo, list_tables,
+    open_in_system_viewer, quote_shell_path, run_query, shutdown_device, squash_and_merge,
+    stage_all, stage_file, unstage_file,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Editor, Input, InputState};
-use gpui_kit::component::label::Label;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder;
@@ -524,6 +525,7 @@ pub struct TilingGridView {
     docker_panels: HashMap<Uuid, DockerPanelState>,
     database_panels: HashMap<Uuid, DatabasePanelState>,
     mobile_panels: HashMap<Uuid, MobilePanelState>,
+    media_viewers: HashMap<Uuid, MediaViewerState>,
     selected_process_id: Option<String>,
     active_resize: Option<ActiveResize>,
     status_message: String,
@@ -627,6 +629,7 @@ impl TilingGridView {
             docker_panels: HashMap::new(),
             database_panels: HashMap::new(),
             mobile_panels: HashMap::new(),
+            media_viewers: HashMap::new(),
             selected_process_id,
             active_resize: None,
             status_message: initial_status.into(),
@@ -874,6 +877,9 @@ impl TilingGridView {
             }
             ToolTab::MobileEmulator { .. } => {
                 self.mobile_panels.remove(&cell_id);
+            }
+            ToolTab::MediaPdfViewer { .. } => {
+                self.media_viewers.remove(&cell_id);
             }
             _ => {}
         }
@@ -3951,6 +3957,235 @@ impl TilingGridView {
             .into_any_element()
     }
 
+    fn render_media_viewer_body(
+        &mut self,
+        cell_id: Uuid,
+        raw_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        if !self.media_viewers.contains_key(&cell_id) {
+            let trimmed = raw_path.trim();
+            let resolved = if trimmed.is_empty() {
+                PathBuf::new()
+            } else {
+                let p = PathBuf::from(trimmed);
+                if p.is_absolute() {
+                    p
+                } else {
+                    self.state.workspace_root.join(p)
+                }
+            };
+            self.media_viewers
+                .insert(cell_id, MediaViewerState::new(resolved, cell_id, window, cx));
+        }
+
+        let Some(viewer) = self.media_viewers.get(&cell_id) else {
+            return div().into_any_element();
+        };
+
+        let path_input = viewer.path_input.clone();
+        let path_for_open = path_input.clone();
+        let active_path = viewer.active_path.clone();
+        let zoom = viewer.zoom_percent;
+        let current_page = viewer.current_page;
+        let metadata = viewer.metadata.clone();
+        let preview_path = viewer.preview_path.clone();
+        let last_error = viewer.last_error.clone();
+        let is_pdf = metadata
+            .as_ref()
+            .is_some_and(|m| m.kind == MediaKind::Pdf);
+        let total_pages = metadata
+            .as_ref()
+            .and_then(|m| m.page_count)
+            .unwrap_or(1);
+
+        let top_bar = div()
+            .h_flex()
+            .items_center()
+            .gap_1()
+            .p_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(div().flex_1().min_w_0().child(Input::new(&path_input)))
+            .child(
+                Button::new(ElementId::Name(format!("med-open-{cell_id}").into()))
+                    .xsmall()
+                    .primary()
+                    .label("Abrir")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let raw = path_for_open.read(cx).value().to_string();
+                        let p = PathBuf::from(raw.trim());
+                        let target = if p.is_absolute() {
+                            p
+                        } else {
+                            this.state.workspace_root.join(p)
+                        };
+                        if let Some(v) = this.media_viewers.get_mut(&cell_id) {
+                            v.current_page = 1;
+                            v.load(target, cell_id);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(ElementId::Name(format!("med-zout-{cell_id}").into()))
+                    .xsmall()
+                    .outline()
+                    .label("-")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(v) = this.media_viewers.get_mut(&cell_id) {
+                            v.zoom_percent = v.zoom_percent.saturating_sub(25).max(25);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(ElementId::Name(format!("med-z100-{cell_id}").into()))
+                    .xsmall()
+                    .ghost()
+                    .label(format!("{zoom}%"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(v) = this.media_viewers.get_mut(&cell_id) {
+                            v.zoom_percent = 100;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(ElementId::Name(format!("med-zin-{cell_id}").into()))
+                    .xsmall()
+                    .outline()
+                    .label("+")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(v) = this.media_viewers.get_mut(&cell_id) {
+                            v.zoom_percent = (v.zoom_percent + 25).min(400);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(is_pdf, |el| {
+                el.child(
+                    Button::new(ElementId::Name(format!("med-prev-{cell_id}").into()))
+                        .xsmall()
+                        .outline()
+                        .label("◀")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(v) = this.media_viewers.get_mut(&cell_id)
+                                && v.current_page > 1
+                            {
+                                v.current_page -= 1;
+                                let p = v.active_path.clone();
+                                v.load(p, cell_id);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Pág {current_page}/{total_pages}")),
+                )
+                .child(
+                    Button::new(ElementId::Name(format!("med-next-{cell_id}").into()))
+                        .xsmall()
+                        .outline()
+                        .label("▶")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(v) = this.media_viewers.get_mut(&cell_id)
+                                && v.current_page < total_pages
+                            {
+                                v.current_page += 1;
+                                let p = v.active_path.clone();
+                                v.load(p, cell_id);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                Button::new(ElementId::Name(format!("med-sys-{cell_id}").into()))
+                    .xsmall()
+                    .outline()
+                    .label("↗ Sistema")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !active_path.as_os_str().is_empty()
+                            && let Err(err) = open_in_system_viewer(&active_path)
+                            && let Some(v) = this.media_viewers.get_mut(&cell_id)
+                        {
+                            v.last_error = Some(err.to_string());
+                        }
+                        cx.notify();
+                    })),
+            );
+
+        let info_text = match (&metadata, &last_error) {
+            (_, Some(err)) => err.clone(),
+            (Some(meta), None) => {
+                let kind_label = match meta.kind {
+                    MediaKind::Image => "Imagen",
+                    MediaKind::Pdf => "PDF",
+                    MediaKind::Unsupported => "Archivo",
+                };
+                format!(
+                    "{} · {} · {}",
+                    meta.file_name,
+                    kind_label,
+                    format_byte_size(meta.size_bytes)
+                )
+            }
+            (None, None) => {
+                "Introduce una ruta o arrastra una imagen / PDF desde el explorador de archivos."
+                    .into()
+            }
+        };
+
+        let info_color = if last_error.is_some() {
+            theme.danger
+        } else {
+            theme.muted_foreground
+        };
+
+        let canvas = div()
+            .id(ElementId::Name(format!("med-canvas-{cell_id}").into()))
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .overflow_scroll()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(rgb(0x111318))
+            .when_some(preview_path, |el, path| {
+                let scaled_w = px(640.0 * (zoom as f32) / 100.0);
+                el.child(img(path).w(scaled_w).object_fit(ObjectFit::Contain))
+            });
+
+        div()
+            .v_flex()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .child(top_bar)
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .text_xs()
+                    .text_color(info_color)
+                    .child(info_text),
+            )
+            .child(canvas)
+            .into_any_element()
+    }
+
     fn render_docker_manager_body(&mut self, cell_id: Uuid, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         if !self.docker_panels.contains_key(&cell_id) {
@@ -5668,32 +5903,9 @@ impl TilingGridView {
             Some(ToolTab::MobileEmulator { .. }) => {
                 self.render_mobile_emulator_body(cell_id, cx)
             }
-            Some(tab) => div()
-                .v_flex()
-                .flex_1()
-                .size_full()
-                .p_4()
-                .gap_2()
-                .justify_center()
-                .items_center()
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(4.0))
-                        .bg(theme.secondary)
-                        .text_xs()
-                        .text_color(theme.secondary_foreground)
-                        .child(tab.badge()),
-                )
-                .child(Label::new(tab.display_title()).text_lg())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(tab.summary()),
-                )
-                .into_any_element(),
+            Some(ToolTab::MediaPdfViewer { path }) => {
+                self.render_media_viewer_body(cell_id, path, window, cx)
+            }
             None => div()
                 .flex_1()
                 .p_4()
@@ -6120,7 +6332,9 @@ fn tool_tab_for_dropped_path(workspace_root: &Path, dragged: &DraggedFile) -> To
             path: rel,
             mode: MarkdownViewMode::Split,
         },
-        "pdf" | "png" | "jpg" | "jpeg" | "svg" | "webp" => ToolTab::MediaPdfViewer { path: rel },
+        "pdf" | "png" | "jpg" | "jpeg" | "svg" | "webp" | "gif" | "bmp" => {
+            ToolTab::MediaPdfViewer { path: rel }
+        }
         _ => ToolTab::CodeEditor {
             path: rel,
             cursor_line: Some(1),
