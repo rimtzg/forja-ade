@@ -1,0 +1,42 @@
+# Forja ADE (Agentic Development Environment)
+
+Entorno de desarrollo agéntico (*Agentic Development Environment*) de código abierto y multiplataforma, implementado nativamente en **Rust** con interfaz gráfica acelerada por GPU sobre **GPUI** (`gpui-kit 1.0`).
+
+## Arquitectura del Workspace
+
+```text
+forja-ade/
+├── Cargo.toml
+└── crates/
+    ├── forja-core/      # Layout Tiling Grid, configuración JSON, puertos, git worktrees y permisos
+    ├── forja-storage/   # Persistencia SQLite (migraciones, workspaces, chat, worktrees)
+    ├── forja-agents/    # Trait AgentProvider, CliAgentAdapter y OrchestratorDispatcher paralelo
+    ├── forja-tools/     # Terminal PTY (portable-pty), orquestador mprocs y Miller Columns
+    ├── forja-mcp/       # Servidor MCP interno y puente IPC (Fase 3)
+    └── forja-ui/        # Aplicación de escritorio GPUI + gpui-kit
+```
+
+## Estado del Desarrollo
+
+- **Fase 1 — Completada:**
+  - Workspace Cargo de 6 crates, configuración `.forja/workspace.json` + `.forja/workspace.local.json`, asignador dinámico de puertos y gestión de `git worktrees` (`forja-core`).
+  - Persistencia SQLite multiplataforma con `directories` y migraciones `sqlx` (`forja-storage`).
+  - Interfaz *Tiling Grid* persistente con pestañas por celda y ventanas desacoplables (`forja-ui`).
+  - Terminal PTY nativa (`portable-pty`) y orquestador de procesos estilo `mprocs` (`forja-tools`).
+  - Navegador de archivos estilo Miller Columns con scroll horizontal, auto-scroll y Drag & Drop hacia Terminal/celdas/Chat.
+- **Fase 2 — En progreso:**
+  - **Parte 2.1:** Motor de permisos/sandboxing (`PermissionEvaluator`), `AgentProvider`, `CliAgentAdapter`, `OrchestratorDispatcher` y persistencia de sesiones/mensajes de chat.
+  - **Parte 2.2:** Interfaz interactiva de **Chat Agéntico y Planificador** (`PlanFirst`/`Direct`, selector de proveedor, streaming en vivo, tarjetas de aprobación de permisos y ramificación de sesiones).
+  - **Pendiente en Fase 2:** Editor de código (`tree-sitter`, minimapa) y editor/lector Markdown + comparador visual de diffs.
+
+## Requisitos y Comandos
+
+- **Rust:** Toolchain estable (edition `2024`) + `cargo-nextest`.
+- **Verificar compilación y ejecutar pruebas:**
+  ```bash
+  cargo check --workspace && cargo nextest run --workspace
+  ```
+- **Ejecutar la aplicación de escritorio:**
+  ```bash
+  cargo run -p forja-ui
+  ```

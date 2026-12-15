@@ -9,6 +9,7 @@ license.workspace = true
 forja-core.workspace = true
 forja-storage.workspace = true
 forja-tools.workspace = true
+forja-agents.workspace = true
 gpui-kit.workspace = true
 tokio.workspace = true
 anyhow.workspace = true

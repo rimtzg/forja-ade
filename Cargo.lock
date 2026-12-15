@@ -1851,6 +1851,7 @@ name = "forja-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "forja-agents",
  "forja-core",
  "forja-storage",
  "forja-tools",

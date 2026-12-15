@@ -1,5 +1,7 @@
+mod chat;
 mod grid;
 
+use chat::ChatHub;
 use forja_core::{PortAllocator, WorkspaceConfig};
 use forja_storage::{Storage, default_db_path};
 use forja_tools::{ProcessOrchestrator, PtyManager};
@@ -13,6 +15,7 @@ fn main() -> anyhow::Result<()> {
     let workspace_root = std::env::current_dir()?;
     let port_allocator = Arc::new(PortAllocator::default());
     let pty_manager = Arc::new(PtyManager::new());
+    let chat_hub = Arc::new(ChatHub::new());
 
     let orchestrator = match WorkspaceConfig::load_from_dir(&workspace_root) {
         Ok(cfg) => Arc::new(ProcessOrchestrator::from_config(
@@ -65,6 +68,7 @@ fn main() -> anyhow::Result<()> {
         runtime,
         pty_manager,
         orchestrator,
+        chat_hub,
     };
 
     gpui_kit::application()

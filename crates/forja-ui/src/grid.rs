@@ -1,9 +1,12 @@
+use crate::chat::ChatHub;
+use forja_agents::ExecutionMode;
 use forja_core::{GridCellNode, MarkdownViewMode, ToolTab, WorkspaceLayout};
 use forja_storage::Storage;
 use forja_tools::{
     ProcessOrchestrator, ProcessStatus, PtyManager, build_miller_columns, quote_shell_path,
 };
 use gpui_kit::component::button::*;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::*;
 use gpui_kit::*;
@@ -60,6 +63,7 @@ pub struct SharedAppState {
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub pty_manager: Arc<PtyManager>,
     pub orchestrator: Arc<ProcessOrchestrator>,
+    pub chat_hub: Arc<ChatHub>,
 }
 
 /// Abre una ventana nativa GPUI para `target_window_id` (principal o desacoplada).
@@ -96,6 +100,7 @@ pub struct TilingGridView {
     terminal_focus_handles: HashMap<Uuid, FocusHandle>,
     file_manager_scroll_handles: HashMap<Uuid, ScrollHandle>,
     pending_scroll_to_right: HashSet<Uuid>,
+    chat_inputs: HashMap<Uuid, Entity<InputState>>,
     selected_process_id: Option<String>,
     next_tool_counter: usize,
     status_message: String,
@@ -112,15 +117,18 @@ impl TilingGridView {
 
         let pty_bg = Arc::clone(&state.pty_manager);
         let orch_bg = Arc::clone(&state.orchestrator);
+        let chat_bg = Arc::clone(&state.chat_hub);
         let layout_rev_bg = Arc::clone(&state.layout_revision);
         cx.spawn(async move |this, cx| {
             let mut last_rev = pty_bg.total_revision()
                 + orch_bg.revision()
+                + chat_bg.revision()
                 + layout_rev_bg.load(Ordering::Relaxed);
             loop {
                 cx.background_executor().timer(Duration::from_millis(80)).await;
                 let current_rev = pty_bg.total_revision()
                     + orch_bg.revision()
+                    + chat_bg.revision()
                     + layout_rev_bg.load(Ordering::Relaxed);
                 if current_rev != last_rev {
                     last_rev = current_rev;
@@ -140,6 +148,7 @@ impl TilingGridView {
             terminal_focus_handles: HashMap::new(),
             file_manager_scroll_handles: HashMap::new(),
             pending_scroll_to_right: HashSet::new(),
+            chat_inputs: HashMap::new(),
             selected_process_id,
             next_tool_counter: 0,
             status_message: if is_main_window {
@@ -157,8 +166,8 @@ impl TilingGridView {
 
         if let Ok(right_col) = layout.split_column(
             left_col,
-            ToolTab::ProcessOrchestrator {
-                workspace_id: workspace_id.to_string(),
+            ToolTab::Chat {
+                session_id: Uuid::new_v4(),
             },
         ) {
             let _ = layout.adjust_column_weight(right_col, 0.8);
@@ -170,6 +179,13 @@ impl TilingGridView {
                 .and_then(|c| c.cells.first())
                 .map(|cell| cell.id)
             {
+                let _ = layout.add_tab(
+                    right_cell,
+                    ToolTab::ProcessOrchestrator {
+                        workspace_id: workspace_id.to_string(),
+                    },
+                );
+                let _ = layout.select_tab(right_cell, 0);
                 let _ = layout.split_cell(
                     right_cell,
                     ToolTab::Terminal {
@@ -724,7 +740,351 @@ impl TilingGridView {
             .into_any_element()
     }
 
-    fn render_cell(&mut self, cell: &GridCellNode, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_chat_body(
+        &mut self,
+        cell_id: Uuid,
+        session_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        self.state.chat_hub.ensure_session(
+            session_id,
+            &self.state.workspace_id,
+            &self.state.storage,
+            &self.state.runtime,
+        );
+        let snap = self.state.chat_hub.snapshot(session_id);
+
+        let input_entity = self
+            .chat_inputs
+            .entry(session_id)
+            .or_insert_with(|| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("Escribe una instrucción o pregunta para el agente...")
+                })
+            })
+            .clone();
+
+        let is_plan_first = snap.execution_mode == ExecutionMode::PlanFirst;
+        let is_streaming = snap.is_streaming;
+        let provider_label = snap.provider.label();
+
+        let header = div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(ElementId::Name(format!("chat-plan-{session_id}").into()))
+                            .xsmall()
+                            .label("Plan First")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state
+                                    .chat_hub
+                                    .set_execution_mode(session_id, ExecutionMode::PlanFirst);
+                                this.status_message = "Modo Chat: PlanFirst".into();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("chat-direct-{session_id}").into()))
+                            .xsmall()
+                            .label("Direct")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state
+                                    .chat_hub
+                                    .set_execution_mode(session_id, ExecutionMode::Direct);
+                                this.status_message = "Modo Chat: Direct".into();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(if is_plan_first {
+                                "· [PlanFirst]"
+                            } else {
+                                "· [Direct]"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(ElementId::Name(
+                            format!("chat-provider-{session_id}").into(),
+                        ))
+                        .xsmall()
+                        .ghost()
+                        .label(format!("Agente: {provider_label}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.chat_hub.cycle_provider(session_id);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("chat-branch-{session_id}").into()))
+                            .xsmall()
+                            .ghost()
+                            .label("⑂ Ramificar")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let child_id = this.state.chat_hub.branch_session(
+                                    session_id,
+                                    &this.state.workspace_id,
+                                    &this.state.storage,
+                                    &this.state.runtime,
+                                );
+                                this.mutate_layout("Sesión de chat ramificada", cx, |layout| {
+                                    layout.add_tab(cell_id, ToolTab::Chat { session_id: child_id })
+                                });
+                            })),
+                    ),
+            );
+
+        let mut msg_elements: Vec<AnyElement> = Vec::new();
+        if snap.messages.is_empty() && !is_streaming {
+            msg_elements.push(
+                div()
+                    .p_3()
+                    .rounded(px(6.0))
+                    .bg(theme.secondary)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Inicia una conversación con el agente. Prueba escribir un plan o incluir `git push` para validar la tarjeta de permisos.")
+                    .into_any_element(),
+            );
+        } else {
+            for msg in &snap.messages {
+                let is_user = msg.role == "user";
+                let bubble_bg = if is_user {
+                    theme.secondary
+                } else {
+                    theme.background
+                };
+                let role_label = if is_user {
+                    "Tú".to_string()
+                } else {
+                    msg.sender.clone()
+                };
+                msg_elements.push(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(bubble_bg)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(role_label),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(msg.content.clone()),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        if is_streaming {
+            if !snap.streaming_thinking.is_empty() {
+                msg_elements.push(
+                    div()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Razonamiento: {}", snap.streaming_thinking))
+                        .into_any_element(),
+                );
+            }
+            if !snap.streaming_content.is_empty() {
+                msg_elements.push(
+                    div()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(snap.streaming_content.clone())
+                        .into_any_element(),
+                );
+            }
+        }
+
+        for perm in &snap.pending_permissions {
+            let req_id = perm.request_id;
+            msg_elements.push(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .p_2()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if perm.is_dangerous {
+                        theme.danger
+                    } else {
+                        theme.warning
+                    })
+                    .bg(theme.secondary)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(match &perm.target_path {
+                                Some(p) => format!(
+                                    "Permiso requerido: {} ({})",
+                                    perm.action_description,
+                                    p.display()
+                                ),
+                                None => format!("Permiso requerido: {}", perm.action_description),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new(ElementId::Name(format!("perm-allow-{req_id}").into()))
+                                    .xsmall()
+                                    .primary()
+                                    .label("Aprobar")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.chat_hub.resolve_permission(
+                                            session_id,
+                                            req_id,
+                                            true,
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(ElementId::Name(format!("perm-deny-{req_id}").into()))
+                                    .xsmall()
+                                    .outline()
+                                    .label("Rechazar")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.chat_hub.resolve_permission(
+                                            session_id,
+                                            req_id,
+                                            false,
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let input_for_send = input_entity.clone();
+        let input_for_drop = input_entity.clone();
+
+        let composer = div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(div().flex_1().min_w_0().child(Input::new(&input_entity)))
+            .child(
+                Button::new(ElementId::Name(format!("chat-send-{session_id}").into()))
+                    .small()
+                    .primary()
+                    .label(if is_streaming { "..." } else { "Enviar" })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let prompt = input_for_send.read(cx).value().to_string();
+                        if prompt.trim().is_empty() {
+                            return;
+                        }
+                        input_for_send.update(cx, |state, cx| {
+                            state.set_value("", window, cx);
+                        });
+                        this.state.chat_hub.send_prompt(
+                            session_id,
+                            &this.state.workspace_id,
+                            prompt,
+                            this.state.workspace_root.clone(),
+                            &this.state.storage,
+                            &this.state.runtime,
+                        );
+                        cx.notify();
+                    })),
+            );
+
+        div()
+            .v_flex()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .on_drop(cx.listener(move |this, dragged: &DraggedFile, window, cx| {
+                let rel = dragged
+                    .path
+                    .strip_prefix(&this.state.workspace_root)
+                    .unwrap_or(&dragged.path)
+                    .to_string_lossy()
+                    .into_owned();
+                let current = input_for_drop.read(cx).value().to_string();
+                let next_val = if current.is_empty() {
+                    format!("@{rel} ")
+                } else {
+                    format!("{current} @{rel} ")
+                };
+                input_for_drop.update(cx, |state, cx| {
+                    state.set_value(next_val, window, cx);
+                });
+                this.status_message = format!("Referencia añadida al chat: {rel}");
+                cx.notify();
+            }))
+            .child(header)
+            .child(
+                div()
+                    .id(ElementId::Name(format!("chat-msgs-{session_id}").into()))
+                    .v_flex()
+                    .flex_1()
+                    .size_full()
+                    .min_h_0()
+                    .p_3()
+                    .gap_2()
+                    .overflow_y_scroll()
+                    .children(msg_elements),
+            )
+            .child(composer)
+            .into_any_element()
+    }
+
+    fn render_cell(
+        &mut self,
+        cell: &GridCellNode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let cell_id = cell.id;
         let target_window_id = self.target_window_id;
@@ -894,8 +1254,14 @@ impl TilingGridView {
                     ),
             );
 
-        let is_terminal = matches!(active_tab, Some(ToolTab::Terminal { .. }));
+        let is_terminal_or_chat = matches!(
+            active_tab,
+            Some(ToolTab::Terminal { .. } | ToolTab::Chat { .. })
+        );
         let body: AnyElement = match active_tab {
+            Some(ToolTab::Chat { session_id }) => {
+                self.render_chat_body(cell_id, session_id, window, cx)
+            }
             Some(ToolTab::FileManager { current_path }) => {
                 self.render_file_manager_body(cell_id, active_idx, current_path, cx)
             }
@@ -931,7 +1297,7 @@ impl TilingGridView {
         };
 
         let mut cell_el = cell_box.child(header).child(body);
-        if !is_terminal {
+        if !is_terminal_or_chat {
             cell_el = cell_el.on_drop(cx.listener(move |this, dragged: &DraggedFile, _, cx| {
                 let tab = tool_tab_for_dropped_path(&this.state.workspace_root, dragged);
                 this.mutate_layout(format!("Abierto por Drop: {}", dragged.name), cx, |layout| {
@@ -944,7 +1310,7 @@ impl TilingGridView {
 }
 
 impl Render for TilingGridView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (cols_count, cells_count, tabs_count, last_col_id, columns) = {
             let guard = self.state.layout.lock().expect("mutex layout envenenado");
@@ -1082,7 +1448,7 @@ impl Render for TilingGridView {
         for col in &columns {
             let mut cell_elements: Vec<AnyElement> = Vec::with_capacity(col.cells.len());
             for cell in &col.cells {
-                cell_elements.push(self.render_cell(cell, cx).into_any_element());
+                cell_elements.push(self.render_cell(cell, window, cx).into_any_element());
             }
 
             let mut col_box = div()

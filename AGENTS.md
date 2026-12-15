@@ -1,0 +1,27 @@
+# AGENTS.md — Guía para Agentes en Forja ADE
+
+## Flujo de Trabajo y Ramas
+
+- **Rama activa de desarrollo:** `develop`.
+- **Política de CI/CD Diferido:** `.github/workflows/` permanece vacío durante las Fases 1 a 5; los pipelines de GitHub Actions se implementan exclusivamente en la Fase 6.
+- **Documentación viva:** En cada commit que cierre un punto o hito, actualizar `README.md` y `AGENTS.md` con el estado actual de crates, módulos y comandos.
+
+## Estructura de Crates
+
+- `crates/forja-core`: Modelos de dominio sin dependencias de UI (`layout`, `config`, `ports`, `worktree`, `permissions`, `error`).
+- `crates/forja-storage`: SQLite embebido (`sqlx`, ruta resuelta con `directories::ProjectDirs`) y migraciones en `migrations/`.
+- `crates/forja-agents`: Contratos `AgentProvider` / `ExecutionMode` / `AgentEvent`, `CliAgentAdapter` y `OrchestratorDispatcher`.
+- `crates/forja-tools`: Utilidades locales (`pty`, `process`, `files` Miller Columns).
+- `crates/forja-mcp`: Servidor MCP interno y bridge IPC (stub para Fase 3).
+- `crates/forja-ui`: Aplicación GPUI + `gpui-kit 1.0` (`main.rs`, `grid.rs`, `chat.rs`).
+
+## Convenciones y Verificación Obligatoria
+
+- **Edition:** Rust `2024`.
+- **Pruebas:** Usar siempre `cargo nextest run` en lugar de `cargo test`.
+- **Verificación previa a cada commit:**
+  1. `cargo check --workspace` (sin errores ni warnings).
+  2. `cargo nextest run --workspace` (todos los tests deben pasar).
+- **UI con `gpui-kit 1.0`:**
+  - Usar `cx.theme().clone()` o clonar valores antes de closures `cx.listener(...)` para evitar conflictos de préstamo con `cx`.
+  - Los estados largos compartidos entre ventanas (`SharedAppState`) se sincronizan mediante revisión atómica y `Arc<Mutex<...>>`.
