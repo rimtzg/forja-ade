@@ -13,7 +13,7 @@
 - `crates/forja-agents`: Contratos `AgentProvider` / `ExecutionMode` / `AgentEvent`, `CliAgentAdapter` y `OrchestratorDispatcher`.
 - `crates/forja-tools`: Utilidades locales (`pty`, `process`, `files` Miller Columns).
 - `crates/forja-mcp`: Servidor MCP interno y bridge IPC (stub para Fase 3).
-- `crates/forja-ui`: Aplicación GPUI + `gpui-kit 1.0` (`main.rs`, `grid.rs`, `chat.rs`).
+- `crates/forja-ui`: Aplicación GPUI + `gpui-kit 1.0` con gramáticas `tree-sitter` habilitadas (`main.rs`, `grid.rs`, `chat.rs`, `editor.rs`).
 
 ## Convenciones y Verificación Obligatoria
 

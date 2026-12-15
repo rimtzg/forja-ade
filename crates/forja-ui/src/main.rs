@@ -1,4 +1,5 @@
 mod chat;
+mod editor;
 mod grid;
 
 use chat::ChatHub;

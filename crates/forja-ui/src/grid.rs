@@ -1,4 +1,5 @@
 use crate::chat::ChatHub;
+use crate::editor::{CodeEditorBuffer, build_minimap_bars};
 use forja_agents::ExecutionMode;
 use forja_core::{GridCellNode, MarkdownViewMode, ToolTab, WorkspaceLayout};
 use forja_storage::Storage;
@@ -6,9 +7,10 @@ use forja_tools::{
     ProcessOrchestrator, ProcessStatus, PtyManager, build_miller_columns, quote_shell_path,
 };
 use gpui_kit::component::button::*;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Editor, Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::*;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -101,6 +103,7 @@ pub struct TilingGridView {
     file_manager_scroll_handles: HashMap<Uuid, ScrollHandle>,
     pending_scroll_to_right: HashSet<Uuid>,
     chat_inputs: HashMap<Uuid, Entity<InputState>>,
+    code_editors: HashMap<(Uuid, String), CodeEditorBuffer>,
     selected_process_id: Option<String>,
     next_tool_counter: usize,
     status_message: String,
@@ -149,6 +152,7 @@ impl TilingGridView {
             file_manager_scroll_handles: HashMap::new(),
             pending_scroll_to_right: HashSet::new(),
             chat_inputs: HashMap::new(),
+            code_editors: HashMap::new(),
             selected_process_id,
             next_tool_counter: 0,
             status_message: if is_main_window {
@@ -289,6 +293,9 @@ impl TilingGridView {
             scroll_handle.scroll_to_item(columns.len() - 1);
         }
 
+        let active_is_file = self.state.workspace_root.join(&active_path).is_file();
+        let active_path_for_open = current_path.clone();
+
         let header = div()
             .h_flex()
             .items_center()
@@ -305,15 +312,45 @@ impl TilingGridView {
                     .child(format!("Miller Columns · {current_path} (arrastra a Terminal o celda)")),
             )
             .child(
-                Button::new(ElementId::Name(format!("fm-root-{cell_id}").into()))
-                    .xsmall()
-                    .ghost()
-                    .label("↑ Raíz")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.mutate_layout("Directorio raíz", cx, |layout| {
-                            layout.set_file_manager_path(cell_id, tab_index, ".".into())
-                        });
-                    })),
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .when(active_is_file, |el| {
+                        el.child(
+                            Button::new(ElementId::Name(format!("fm-open-{cell_id}").into()))
+                                .xsmall()
+                                .primary()
+                                .label("Abrir")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let dragged = DraggedFile {
+                                        path: this.state.workspace_root.join(&active_path_for_open),
+                                        name: active_path_for_open.clone(),
+                                        is_dir: false,
+                                    };
+                                    let tab = tool_tab_for_dropped_path(
+                                        &this.state.workspace_root,
+                                        &dragged,
+                                    );
+                                    this.mutate_layout(
+                                        format!("Abierto: {}", active_path_for_open),
+                                        cx,
+                                        |layout| layout.add_tab(cell_id, tab),
+                                    );
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(ElementId::Name(format!("fm-root-{cell_id}").into()))
+                            .xsmall()
+                            .ghost()
+                            .label("↑ Raíz")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mutate_layout("Directorio raíz", cx, |layout| {
+                                    layout.set_file_manager_path(cell_id, tab_index, ".".into())
+                                });
+                            })),
+                    ),
             );
 
         let mut col_elements: Vec<AnyElement> = Vec::with_capacity(columns.len());
@@ -1079,6 +1116,337 @@ impl TilingGridView {
             .into_any_element()
     }
 
+    fn render_code_editor_body(
+        &mut self,
+        cell_id: Uuid,
+        path: String,
+        cursor_line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let key = (cell_id, path.clone());
+        let workspace_root = self.state.workspace_root.clone();
+
+        if !self.code_editors.contains_key(&key) {
+            let buf = CodeEditorBuffer::open(&workspace_root, &path, cursor_line, window, cx);
+            self.code_editors.insert(key.clone(), buf);
+        }
+
+        let (
+            display_path,
+            language,
+            is_dirty,
+            line_count,
+            show_goto,
+            show_find,
+            editor_state,
+            goto_input,
+            find_input,
+            replace_input,
+            minimap_bars,
+        ) = {
+            let buf = self.code_editors.get(&key).expect("CodeEditorBuffer recién insertado");
+            let content = buf.current_content(cx);
+            (
+                buf.display_path.clone(),
+                buf.language,
+                buf.is_dirty(cx),
+                content.lines().count().max(1),
+                buf.show_goto_bar,
+                buf.show_find_bar,
+                buf.editor_state.clone(),
+                buf.goto_input.clone(),
+                buf.find_input.clone(),
+                buf.replace_input.clone(),
+                build_minimap_bars(&content, 72),
+            )
+        };
+
+        let key_save = key.clone();
+        let key_goto_toggle = key.clone();
+        let key_find_toggle = key.clone();
+        let key_reload = key.clone();
+        let key_shortcuts = key.clone();
+        let key_goto_exec = key.clone();
+        let key_replace_exec = key.clone();
+        let key_minimap = key.clone();
+
+        let toolbar = div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(theme.foreground)
+                            .child(if is_dirty {
+                                format!("● {display_path}")
+                            } else {
+                                display_path.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .px_1()
+                            .rounded(px(3.0))
+                            .bg(theme.background)
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{language} · {line_count} líneas")),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(ElementId::Name(format!("ed-save-{cell_id}").into()))
+                            .xsmall()
+                            .primary()
+                            .label("Guardar (⌘S)")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(buf) = this.code_editors.get_mut(&key_save) {
+                                    match buf.save(cx) {
+                                        Ok(()) => {
+                                            this.status_message =
+                                                format!("Guardado: {}", buf.display_path);
+                                        }
+                                        Err(err) => {
+                                            this.status_message =
+                                                format!("Error al guardar: {err}");
+                                        }
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("ed-goto-{cell_id}").into()))
+                            .xsmall()
+                            .ghost()
+                            .label("Ir a línea")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(buf) = this.code_editors.get_mut(&key_goto_toggle) {
+                                    buf.show_goto_bar = !buf.show_goto_bar;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("ed-find-{cell_id}").into()))
+                            .xsmall()
+                            .ghost()
+                            .label("Buscar/Reemplazar")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(buf) = this.code_editors.get_mut(&key_find_toggle) {
+                                    buf.show_find_bar = !buf.show_find_bar;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("ed-reload-{cell_id}").into()))
+                            .xsmall()
+                            .ghost()
+                            .label("Recargar")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(buf) = this.code_editors.get_mut(&key_reload) {
+                                    match buf.reload(window, cx) {
+                                        Ok(()) => {
+                                            this.status_message =
+                                                format!("Recargado: {}", buf.display_path);
+                                        }
+                                        Err(err) => {
+                                            this.status_message =
+                                                format!("Error al recargar: {err}");
+                                        }
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+
+        let mut container = div()
+            .id(ElementId::Name(format!("ed-wrap-{cell_id}").into()))
+            .v_flex()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let cmd_or_ctrl =
+                    event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
+                if !cmd_or_ctrl {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "s" => {
+                        if let Some(buf) = this.code_editors.get_mut(&key_shortcuts) {
+                            if let Err(err) = buf.save(cx) {
+                                this.status_message = format!("Error al guardar: {err}");
+                            } else {
+                                this.status_message = format!("Guardado: {}", buf.display_path);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    "g" => {
+                        if let Some(buf) = this.code_editors.get_mut(&key_shortcuts) {
+                            buf.show_goto_bar = !buf.show_goto_bar;
+                            cx.notify();
+                        }
+                    }
+                    "f" => {
+                        if let Some(buf) = this.code_editors.get_mut(&key_shortcuts) {
+                            buf.show_find_bar = !buf.show_find_bar;
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            }))
+            .child(toolbar);
+
+        if show_goto {
+            let goto_input_read = goto_input.clone();
+            container = container.child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .child(div().w(px(160.0)).child(Input::new(&goto_input)))
+                    .child(
+                        Button::new(ElementId::Name(format!("ed-goto-btn-{cell_id}").into()))
+                            .xsmall()
+                            .primary()
+                            .label("Ir")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let raw = goto_input_read.read(cx).value().to_string();
+                                if let Ok(line) = raw.trim().parse::<usize>()
+                                    && let Some(buf) = this.code_editors.get(&key_goto_exec)
+                                {
+                                    buf.jump_to_line(line, window, cx);
+                                    this.status_message = format!("Ir a línea {line}");
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
+
+        if show_find {
+            container = container.child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .child(div().flex_1().min_w_0().child(Input::new(&find_input)))
+                    .child(div().flex_1().min_w_0().child(Input::new(&replace_input)))
+                    .child(
+                        Button::new(ElementId::Name(format!("ed-rep-btn-{cell_id}").into()))
+                            .xsmall()
+                            .primary()
+                            .label("Reemplazar todo")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(buf) = this.code_editors.get_mut(&key_replace_exec) {
+                                    let count = buf.replace_all(window, cx);
+                                    this.status_message =
+                                        format!("{count} reemplazo(s) aplicados");
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
+
+        let mut minimap_items: Vec<AnyElement> = Vec::with_capacity(minimap_bars.len());
+        for (bar_idx, (target_line, density)) in minimap_bars.into_iter().enumerate() {
+            let key_jump = key_minimap.clone();
+            let bar_width = (density * 72.0).max(8.0);
+            let bar = div()
+                .id(ElementId::Name(
+                    format!("ed-mm-{cell_id}-{bar_idx}").into(),
+                ))
+                .w(px(bar_width))
+                .h(px(3.0))
+                .rounded(px(1.0))
+                .bg(theme.muted_foreground)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(buf) = this.code_editors.get(&key_jump) {
+                        buf.jump_to_line(target_line, window, cx);
+                        this.status_message = format!("Minimapa → línea {target_line}");
+                        cx.notify();
+                    }
+                }))
+                .into_any_element();
+            minimap_items.push(bar);
+        }
+
+        let minimap = div()
+            .id(ElementId::Name(format!("ed-minimap-{cell_id}").into()))
+            .v_flex()
+            .w(px(88.0))
+            .min_w(px(88.0))
+            .flex_shrink_0()
+            .h_full()
+            .p_2()
+            .gap_1()
+            .border_l_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Minimapa"),
+            )
+            .children(minimap_items);
+
+        container
+            .child(
+                div()
+                    .h_flex()
+                    .flex_1()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .size_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(Editor::new(&editor_state).h_full().bordered(false)),
+                    )
+                    .child(minimap),
+            )
+            .into_any_element()
+    }
+
     fn render_cell(
         &mut self,
         cell: &GridCellNode,
@@ -1151,6 +1519,8 @@ impl TilingGridView {
                             if let ToolTab::Terminal { pty_id, .. } = tab_to_close {
                                 this.state.pty_manager.remove(pty_id);
                                 this.terminal_focus_handles.remove(&pty_id);
+                            } else if let ToolTab::CodeEditor { path, .. } = &tab_to_close {
+                                this.code_editors.remove(&(cell_id, path.clone()));
                             }
                             this.mutate_layout("Pestaña cerrada", cx, |layout| {
                                 layout.close_tab(cell_id, idx)
@@ -1261,6 +1631,9 @@ impl TilingGridView {
         let body: AnyElement = match active_tab {
             Some(ToolTab::Chat { session_id }) => {
                 self.render_chat_body(cell_id, session_id, window, cx)
+            }
+            Some(ToolTab::CodeEditor { path, cursor_line }) => {
+                self.render_code_editor_body(cell_id, path, cursor_line, window, cx)
             }
             Some(ToolTab::FileManager { current_path }) => {
                 self.render_file_manager_body(cell_id, active_idx, current_path, cx)

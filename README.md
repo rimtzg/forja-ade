@@ -27,7 +27,8 @@ forja-ade/
 - **Fase 2 — En progreso:**
   - **Parte 2.1:** Motor de permisos/sandboxing (`PermissionEvaluator`), `AgentProvider`, `CliAgentAdapter`, `OrchestratorDispatcher` y persistencia de sesiones/mensajes de chat.
   - **Parte 2.2:** Interfaz interactiva de **Chat Agéntico y Planificador** (`PlanFirst`/`Direct`, selector de proveedor, streaming en vivo, tarjetas de aprobación de permisos y ramificación de sesiones).
-  - **Pendiente en Fase 2:** Editor de código (`tree-sitter`, minimapa) y editor/lector Markdown + comparador visual de diffs.
+  - **Parte 2.3:** **Editor de código estilo Sublime Text** (`tree-sitter`, números de línea, minimapa interactivo, *Go to Line* `Cmd/Ctrl+G`, *Find & Replace* `Cmd/Ctrl+F` y guardado explícito `Cmd/Ctrl+S`).
+  - **Pendiente en Fase 2:** Editor/lector Markdown estilo StackEdit (*scroll sync*) y comparador visual de diffs.
 
 ## Requisitos y Comandos
 
