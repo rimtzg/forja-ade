@@ -1,5 +1,6 @@
 mod cdp;
 mod chat;
+mod database;
 mod diff;
 mod docker;
 mod editor;

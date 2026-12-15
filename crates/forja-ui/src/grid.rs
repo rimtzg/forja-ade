@@ -1,5 +1,6 @@
 use crate::cdp::{CdpPanelState, CdpPanelTab};
 use crate::chat::ChatHub;
+use crate::database::DatabasePanelState;
 use crate::diff::{
     DiffLineKind, DiffViewMode, compute_line_diff, diff_stats, to_split_rows,
 };
@@ -17,8 +18,8 @@ use forja_storage::{SavedRestRequestRecord, Storage};
 use forja_tools::{
     CdpController, HttpMethod, ProcessOrchestrator, ProcessStatus, PtyManager, RestRequestSpec,
     build_miller_columns, checkout_branch, commit_staged, container_action, container_logs,
-    execute_rest_request, file_diff, inspect_repo, quote_shell_path, squash_and_merge, stage_all,
-    stage_file, unstage_file,
+    execute_rest_request, file_diff, inspect_repo, list_tables, quote_shell_path, run_query,
+    squash_and_merge, stage_all, stage_file, unstage_file,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Editor, Input, InputState};
@@ -507,6 +508,7 @@ pub struct TilingGridView {
     is_main_window: bool,
     root_focus_handle: FocusHandle,
     active_cell_id: Option<Uuid>,
+    persisted_active_cell_id: Option<Uuid>,
     terminal_focus_handles: HashMap<Uuid, FocusHandle>,
     file_manager_scroll_handles: HashMap<Uuid, ScrollHandle>,
     pending_scroll_to_right: HashSet<Uuid>,
@@ -518,6 +520,7 @@ pub struct TilingGridView {
     cdp_panels: HashMap<Uuid, CdpPanelState>,
     git_panels: HashMap<Uuid, GitPanelState>,
     docker_panels: HashMap<Uuid, DockerPanelState>,
+    database_panels: HashMap<Uuid, DatabasePanelState>,
     selected_process_id: Option<String>,
     active_resize: Option<ActiveResize>,
     status_message: String,
@@ -531,7 +534,7 @@ impl TilingGridView {
         cx: &mut Context<Self>,
     ) -> Self {
         let selected_process_id = state.orchestrator.snapshot().first().map(|p| p.id.clone());
-        let initial_active_cell = state
+        let first_cell = state
             .layout
             .lock()
             .expect("mutex layout envenenado")
@@ -539,6 +542,33 @@ impl TilingGridView {
             .and_then(|w| w.columns.first())
             .and_then(|c| c.cells.first())
             .map(|cell| cell.id);
+
+        // Restaura el grid activo guardado si todavía existe en esta ventana.
+        let saved_active_cell: Option<Uuid> = {
+            let storage = state.storage.clone();
+            let key = format!("active_cell:{target_window_id}");
+            state
+                .runtime
+                .block_on(async move { storage.get_setting(&key).await })
+                .ok()
+                .flatten()
+                .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+        };
+        let initial_active_cell = saved_active_cell
+            .filter(|saved_id| {
+                state
+                    .layout
+                    .lock()
+                    .expect("mutex layout envenenado")
+                    .window_by_id(target_window_id)
+                    .is_some_and(|w| {
+                        w.columns
+                            .iter()
+                            .flat_map(|c| &c.cells)
+                            .any(|cell| cell.id == *saved_id)
+                    })
+            })
+            .or(first_cell);
 
         let pty_bg = Arc::clone(&state.pty_manager);
         let orch_bg = Arc::clone(&state.orchestrator);
@@ -580,6 +610,7 @@ impl TilingGridView {
             is_main_window,
             root_focus_handle: cx.focus_handle(),
             active_cell_id: initial_active_cell,
+            persisted_active_cell_id: initial_active_cell,
             terminal_focus_handles: HashMap::new(),
             file_manager_scroll_handles: HashMap::new(),
             pending_scroll_to_right: HashSet::new(),
@@ -591,6 +622,7 @@ impl TilingGridView {
             cdp_panels: HashMap::new(),
             git_panels: HashMap::new(),
             docker_panels: HashMap::new(),
+            database_panels: HashMap::new(),
             selected_process_id,
             active_resize: None,
             status_message: initial_status.into(),
@@ -832,6 +864,9 @@ impl TilingGridView {
             }
             ToolTab::DockerManager => {
                 self.docker_panels.remove(&cell_id);
+            }
+            ToolTab::DatabaseClient { .. } => {
+                self.database_panels.remove(&cell_id);
             }
             _ => {}
         }
@@ -3202,6 +3237,347 @@ impl TilingGridView {
             .into_any_element()
     }
 
+    fn load_database_tables(&mut self, cell_id: Uuid, cx: &mut Context<Self>) {
+        let Some(panel) = self.database_panels.get_mut(&cell_id) else {
+            return;
+        };
+        panel.loaded = true;
+        let path = PathBuf::from(panel.path_input.read(cx).value().to_string());
+        let tables_slot = Arc::clone(&panel.tables);
+        let err_slot = Arc::clone(&panel.tables_error);
+        let layout_rev = Arc::clone(&self.state.layout_revision);
+        self.state.runtime.spawn(async move {
+            match list_tables(&path).await {
+                Ok(tables) => {
+                    *tables_slot.lock().expect("mutex db tables envenenado") = tables;
+                    *err_slot.lock().expect("mutex db error envenenado") = None;
+                }
+                Err(err) => {
+                    tables_slot.lock().expect("mutex db tables envenenado").clear();
+                    *err_slot.lock().expect("mutex db error envenenado") = Some(err.to_string());
+                }
+            }
+            layout_rev.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+
+    fn run_database_query(&mut self, cell_id: Uuid, sql: String, cx: &mut Context<Self>) {
+        let Some(panel) = self.database_panels.get(&cell_id) else {
+            return;
+        };
+        if panel.in_flight.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let path = PathBuf::from(panel.path_input.read(cx).value().to_string());
+        let read_only = !panel.allow_writes;
+        let result_slot = Arc::clone(&panel.result);
+        let in_flight = Arc::clone(&panel.in_flight);
+        let layout_rev = Arc::clone(&self.state.layout_revision);
+        self.status_message = "Ejecutando consulta SQL...".into();
+        self.state.runtime.spawn(async move {
+            let res = run_query(&path, &sql, read_only, 500)
+                .await
+                .map_err(|err| err.to_string());
+            *result_slot.lock().expect("mutex db result envenenado") = Some(res);
+            in_flight.store(false, Ordering::SeqCst);
+            layout_rev.fetch_add(1, Ordering::Relaxed);
+        });
+        cx.notify();
+    }
+
+    fn render_database_body(
+        &mut self,
+        cell_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        if !self.database_panels.contains_key(&cell_id) {
+            let default_path = self.state.db_path.clone();
+            self.database_panels
+                .insert(cell_id, DatabasePanelState::new(&default_path, window, cx));
+        }
+        if self.database_panels.get(&cell_id).is_some_and(|p| !p.loaded) {
+            self.load_database_tables(cell_id, cx);
+        }
+        let Some(panel) = self.database_panels.get(&cell_id) else {
+            return div().into_any_element();
+        };
+
+        let path_input = panel.path_input.clone();
+        let sql_input = panel.sql_input.clone();
+        let sql_for_run = sql_input.clone();
+        let allow_writes = panel.allow_writes;
+        let in_flight = panel.in_flight.load(Ordering::Relaxed);
+        let tables = panel.tables.lock().expect("mutex db tables envenenado").clone();
+        let tables_error = panel
+            .tables_error
+            .lock()
+            .expect("mutex db error envenenado")
+            .clone();
+        let result = panel.result.lock().expect("mutex db result envenenado").clone();
+
+        let top_bar = div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(div().flex_1().min_w_0().child(Input::new(&path_input)))
+            .child(
+                Button::new(ElementId::Name(format!("db-open-{cell_id}").into()))
+                    .small()
+                    .outline()
+                    .label("Abrir")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.load_database_tables(cell_id, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(ElementId::Name(format!("db-writes-{cell_id}").into()))
+                    .small()
+                    .outline()
+                    .label(if allow_writes {
+                        "Escritura: ON"
+                    } else {
+                        "Escritura: OFF"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = this.database_panels.get_mut(&cell_id) {
+                            p.allow_writes = !p.allow_writes;
+                        }
+                        cx.notify();
+                    })),
+            );
+
+        let table_rows: Vec<AnyElement> = tables
+            .iter()
+            .enumerate()
+            .map(|(idx, table)| {
+                let name = table.name.clone();
+                let sql_target = sql_input.clone();
+                div()
+                    .id(ElementId::Name(format!("db-table-{cell_id}-{idx}").into()))
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let sql = format!("SELECT * FROM \"{}\" LIMIT 100;", name.replace('"', "\"\""));
+                        sql_target.update(cx, |st, cx| {
+                            st.set_value(sql.clone(), window, cx);
+                        });
+                        this.run_database_query(cell_id, sql, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(if table.kind == "view" { "V" } else { "T" }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(table.name.clone()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let sidebar = div()
+            .v_flex()
+            .w(px(220.0))
+            .min_w(px(180.0))
+            .h_full()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Tablas ({})", tables.len())),
+            )
+            .when_some(tables_error, |el, err| {
+                el.child(div().p_2().text_xs().text_color(theme.danger).child(err))
+            })
+            .child(
+                div()
+                    .id(ElementId::Name(format!("db-tables-scroll-{cell_id}").into()))
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_1()
+                    .gap_1()
+                    .children(table_rows),
+            );
+
+        let editor_panel = div()
+            .v_flex()
+            .h(px(160.0))
+            .min_h(px(120.0))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_1()
+                    .bg(theme.background)
+                    .child(Editor::new(&sql_input).h_full().bordered(false)),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .child(
+                        Button::new(ElementId::Name(format!("db-run-{cell_id}").into()))
+                            .small()
+                            .primary()
+                            .label(if in_flight { "..." } else { "Ejecutar" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let sql = sql_for_run.read(cx).value().to_string();
+                                this.run_database_query(cell_id, sql, cx);
+                            })),
+                    ),
+            );
+
+        let (summary, summary_color, grid): (String, Hsla, AnyElement) = match result {
+            None => (
+                "Selecciona una tabla o escribe una consulta SQL.".into(),
+                theme.muted_foreground,
+                div().into_any_element(),
+            ),
+            Some(Err(err)) => (err, theme.danger, div().into_any_element()),
+            Some(Ok(res)) => {
+                let summary = match res.rows_affected {
+                    Some(n) => format!("{n} filas afectadas · {} ms", res.elapsed_ms),
+                    None => format!(
+                        "{} filas · {} ms{}",
+                        res.rows.len(),
+                        res.elapsed_ms,
+                        if res.truncated { " · resultado truncado" } else { "" }
+                    ),
+                };
+                let header = div()
+                    .h_flex()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .children(res.columns.iter().map(|c| {
+                        div()
+                            .w(px(150.0))
+                            .min_w(px(150.0))
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(c.clone())
+                    }));
+                let body_rows: Vec<AnyElement> = res
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        div()
+                            .h_flex()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .children(row.iter().map(|cell| {
+                                div()
+                                    .w(px(150.0))
+                                    .min_w(px(150.0))
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(cell.clone())
+                            }))
+                            .into_any_element()
+                    })
+                    .collect();
+                (
+                    summary,
+                    theme.muted_foreground,
+                    div()
+                        .id(ElementId::Name(format!("db-result-scroll-{cell_id}").into()))
+                        .v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_scroll()
+                        .bg(theme.background)
+                        .child(header)
+                        .children(body_rows)
+                        .into_any_element(),
+                )
+            }
+        };
+
+        let result_panel = div()
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .text_xs()
+                    .text_color(summary_color)
+                    .child(summary),
+            )
+            .child(grid);
+
+        div()
+            .v_flex()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .child(top_bar)
+            .child(
+                div()
+                    .h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(editor_panel)
+                            .child(result_panel),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_docker_manager_body(&mut self, cell_id: Uuid, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         if !self.docker_panels.contains_key(&cell_id) {
@@ -4913,6 +5289,9 @@ impl TilingGridView {
             }
             Some(ToolTab::GitVisual { .. }) => self.render_git_visual_body(cell_id, window, cx),
             Some(ToolTab::DockerManager) => self.render_docker_manager_body(cell_id, cx),
+            Some(ToolTab::DatabaseClient { .. }) => {
+                self.render_database_body(cell_id, window, cx)
+            }
             Some(tab) => div()
                 .v_flex()
                 .flex_1()
@@ -5019,6 +5398,18 @@ impl Render for TilingGridView {
         }
 
         let target_window_id = self.target_window_id;
+
+        // Persiste el grid activo cuando cambia (se restaura al reabrir la aplicación).
+        if self.active_cell_id != self.persisted_active_cell_id {
+            if let Some(active_id) = self.active_cell_id {
+                let storage = self.state.storage.clone();
+                let key = format!("active_cell:{target_window_id}");
+                self.state.runtime.spawn(async move {
+                    let _ = storage.set_setting(&key, &active_id.to_string()).await;
+                });
+            }
+            self.persisted_active_cell_id = self.active_cell_id;
+        }
 
         let total_col_weight: f32 = columns
             .iter()

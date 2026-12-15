@@ -3,7 +3,7 @@ use anyhow::Context;
 use forja_core::{MarkdownViewMode, ToolTab, WorkspaceLayout};
 use forja_tools::{
     CdpController, HttpMethod, ProcessOrchestrator, RestRequestSpec, container_logs,
-    execute_rest_request, file_diff, inspect_docker, inspect_repo,
+    execute_rest_request, file_diff, inspect_docker, inspect_repo, list_tables, run_query,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -233,6 +233,32 @@ impl McpServer {
                     "additionalProperties": false
                 }),
             },
+            McpToolDefinition {
+                name: "db_list_tables".into(),
+                description: "Lista las tablas y vistas de una base de datos SQLite dentro del workspace.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Ruta del archivo SQLite dentro del workspace." }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            },
+            McpToolDefinition {
+                name: "db_query".into(),
+                description: "Ejecuta una consulta de solo lectura (SELECT, WITH, PRAGMA, EXPLAIN) sobre una base SQLite del workspace.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Ruta del archivo SQLite dentro del workspace." },
+                        "sql": { "type": "string", "description": "Consulta SQL de solo lectura." },
+                        "max_rows": { "type": "integer", "minimum": 1, "maximum": 1000 }
+                    },
+                    "required": ["path", "sql"],
+                    "additionalProperties": false
+                }),
+            },
         ]
     }
 
@@ -314,6 +340,8 @@ impl McpServer {
             "git_diff" => self.tool_git_diff(&args),
             "docker_list" => self.tool_docker_list(),
             "docker_logs" => self.tool_docker_logs(&args),
+            "db_list_tables" => self.tool_db_list_tables(&args).await,
+            "db_query" => self.tool_db_query(&args).await,
             _ => Err(anyhow::anyhow!("Herramienta desconocida: {name}")),
         };
         match outcome {
@@ -660,6 +688,38 @@ impl McpServer {
             "logs": logs,
         }))
     }
+
+    async fn tool_db_list_tables(&self, args: &Value) -> anyhow::Result<Value> {
+        let raw = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("falta parámetro requerido 'path'"))?;
+        let path = self.backend.resolve_safe_path(raw)?;
+        let tables = list_tables(&path).await?;
+        Ok(json!({
+            "path": self.backend.relative_display(&path),
+            "tables": tables,
+        }))
+    }
+
+    async fn tool_db_query(&self, args: &Value) -> anyhow::Result<Value> {
+        let raw = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("falta parámetro requerido 'path'"))?;
+        let sql = args
+            .get("sql")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("falta parámetro requerido 'sql'"))?;
+        let max_rows = args
+            .get("max_rows")
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(1, 1000) as usize)
+            .unwrap_or(200);
+        let path = self.backend.resolve_safe_path(raw)?;
+        let result = run_query(&path, sql, true, max_rows).await?;
+        Ok(serde_json::to_value(result)?)
+    }
 }
 
 #[cfg(test)]
@@ -726,7 +786,53 @@ mod tests {
             .await
             .unwrap();
         let tools = list.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 16);
+    }
+
+    #[tokio::test]
+    async fn db_query_tool_reads_sqlite_and_rejects_writes() {
+        use sqlx::ConnectOptions;
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("app.db");
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE t (id INTEGER, name TEXT)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO t VALUES (1, 'uno')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        drop(conn);
+
+        let server = test_server(dir.path());
+        let call = |sql: &'static str, id: u64| JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(id)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "db_query",
+                "arguments": { "path": "app.db", "sql": sql }
+            })),
+        };
+
+        let ok = server.handle_request(call("SELECT name FROM t", 1)).await.unwrap();
+        let text = ok.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.contains("uno"));
+
+        let blocked = server
+            .handle_request(call("DELETE FROM t", 2))
+            .await
+            .unwrap();
+        assert_eq!(blocked.result.unwrap()["isError"], true);
     }
 
     #[tokio::test]

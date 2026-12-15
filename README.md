@@ -37,7 +37,8 @@ forja-ade/
   - **Parte 3.4:** **Cliente Git visual de 3 paneles con Squash & Merge** (`forja-tools/git` + `forja-ui/git`), staging/unstaging, diff unificado, checkout de ramas, commit y herramientas MCP (`git_status`, `git_diff`), además de persistencia de posición/tamaño/monitor de ventanas y poda automática de ventanas desacopladas vacías.
 - **Fase 4 — En progreso:**
   - **Parte 4.1 (Completada):** **Gestor de contenedores e imágenes Docker** (`forja-tools/docker` + `forja-ui/docker`) con listado de contenedores e imágenes, acciones `start`/`stop`/`restart`, visor de logs y herramientas MCP (`docker_list`, `docker_logs`).
-  - **Siguiente — Partes 4.2–4.4:** Clientes de bases de datos, simuladores móviles y visor Media/PDF.
+  - **Parte 4.2 (Completada):** **Cliente de base de datos SQLite** (`forja-tools/database` + `forja-ui/database`): explorador de tablas/vistas, editor SQL, cuadrícula de resultados, modo solo lectura por defecto (escritura opt-in) y herramientas MCP de solo lectura (`db_list_tables`, `db_query`).
+  - **Siguiente — Partes 4.3–4.4:** Simuladores móviles y visor Media/PDF (PostgreSQL/MySQL quedan como ampliación del cliente de BD).
 
 ## Requisitos y Comandos
 
