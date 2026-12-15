@@ -3,6 +3,7 @@ use crate::chat::ChatHub;
 use crate::diff::{
     DiffLineKind, DiffViewMode, compute_line_diff, diff_stats, to_split_rows,
 };
+use crate::docker::{DockerPanelState, DockerPanelTab};
 use crate::editor::{CodeEditorBuffer, build_minimap_bars};
 use crate::git::GitPanelState;
 use crate::markdown::MarkdownBuffer;
@@ -15,8 +16,9 @@ use forja_core::{
 use forja_storage::{SavedRestRequestRecord, Storage};
 use forja_tools::{
     CdpController, HttpMethod, ProcessOrchestrator, ProcessStatus, PtyManager, RestRequestSpec,
-    build_miller_columns, checkout_branch, commit_staged, execute_rest_request, file_diff,
-    inspect_repo, quote_shell_path, squash_and_merge, stage_all, stage_file, unstage_file,
+    build_miller_columns, checkout_branch, commit_staged, container_action, container_logs,
+    execute_rest_request, file_diff, inspect_repo, quote_shell_path, squash_and_merge, stage_all,
+    stage_file, unstage_file,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Editor, Input, InputState};
@@ -515,6 +517,7 @@ pub struct TilingGridView {
     rest_clients: HashMap<Uuid, RestClientState>,
     cdp_panels: HashMap<Uuid, CdpPanelState>,
     git_panels: HashMap<Uuid, GitPanelState>,
+    docker_panels: HashMap<Uuid, DockerPanelState>,
     selected_process_id: Option<String>,
     active_resize: Option<ActiveResize>,
     status_message: String,
@@ -587,6 +590,7 @@ impl TilingGridView {
             rest_clients: HashMap::new(),
             cdp_panels: HashMap::new(),
             git_panels: HashMap::new(),
+            docker_panels: HashMap::new(),
             selected_process_id,
             active_resize: None,
             status_message: initial_status.into(),
@@ -825,6 +829,9 @@ impl TilingGridView {
             }
             ToolTab::GitVisual { .. } => {
                 self.git_panels.remove(&cell_id);
+            }
+            ToolTab::DockerManager => {
+                self.docker_panels.remove(&cell_id);
             }
             _ => {}
         }
@@ -3195,6 +3202,390 @@ impl TilingGridView {
             .into_any_element()
     }
 
+    fn render_docker_manager_body(&mut self, cell_id: Uuid, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        if !self.docker_panels.contains_key(&cell_id) {
+            self.docker_panels.insert(cell_id, DockerPanelState::new());
+        }
+        let Some(panel) = self.docker_panels.get(&cell_id) else {
+            return div().into_any_element();
+        };
+        let active_tab = panel.active_tab;
+        let snapshot = panel.snapshot.clone();
+        let selected_id = panel.selected_container_id.clone();
+        let selected_logs = panel.selected_logs.clone();
+        let last_error = panel.last_error.clone();
+
+        let daemon_color = if snapshot.daemon_available {
+            Hsla::from(rgb(0x22c55e))
+        } else {
+            theme.danger
+        };
+
+        let top_bar = div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(daemon_color)
+                            .child(if snapshot.daemon_available {
+                                "● Docker Ready"
+                            } else {
+                                "● Docker Offline"
+                            }),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("dk-tab-c-{cell_id}").into()))
+                            .xsmall()
+                            .label(format!("Contenedores ({})", snapshot.containers.len()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(p) = this.docker_panels.get_mut(&cell_id) {
+                                    p.active_tab = DockerPanelTab::Containers;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("dk-tab-i-{cell_id}").into()))
+                            .xsmall()
+                            .label(format!("Imágenes ({})", snapshot.images.len()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(p) = this.docker_panels.get_mut(&cell_id) {
+                                    p.active_tab = DockerPanelTab::Images;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                Button::new(ElementId::Name(format!("dk-refresh-{cell_id}").into()))
+                    .xsmall()
+                    .outline()
+                    .label("↻ Refresh")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = this.docker_panels.get_mut(&cell_id) {
+                            p.refresh();
+                        }
+                        cx.notify();
+                    })),
+            );
+
+        let body: AnyElement = match active_tab {
+            DockerPanelTab::Containers => {
+                let rows: Vec<AnyElement> = snapshot
+                    .containers
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, c)| {
+                        let cid_select = c.id.clone();
+                        let cid_toggle = c.id.clone();
+                        let cid_restart = c.id.clone();
+                        let is_selected = selected_id.as_deref() == Some(c.id.as_str());
+                        let is_running = c.state.eq_ignore_ascii_case("running");
+                        let state_color = if is_running {
+                            Hsla::from(rgb(0x22c55e))
+                        } else {
+                            theme.muted_foreground
+                        };
+                        div()
+                            .id(ElementId::Name(format!("dk-row-{cell_id}-{idx}").into()))
+                            .v_flex()
+                            .gap_1()
+                            .p_2()
+                            .rounded(px(4.0))
+                            .bg(if is_selected {
+                                theme.secondary
+                            } else {
+                                theme.transparent
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(p) = this.docker_panels.get_mut(&cell_id) {
+                                    p.selected_container_id = Some(cid_select.clone());
+                                    match container_logs(&cid_select, 120) {
+                                        Ok(logs) => {
+                                            p.selected_logs = logs;
+                                            p.last_error = None;
+                                        }
+                                        Err(err) => {
+                                            p.last_error = Some(err.to_string());
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(state_color)
+                                                    .child("●"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(theme.foreground)
+                                                    .truncate()
+                                                    .child(c.name.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(ElementId::Name(
+                                                    format!("dk-act-{cell_id}-{idx}").into(),
+                                                ))
+                                                .xsmall()
+                                                .outline()
+                                                .label(if is_running { "Stop" } else { "Start" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let action =
+                                                        if is_running { "stop" } else { "start" };
+                                                    let res =
+                                                        container_action(&cid_toggle, action);
+                                                    if let Some(p) =
+                                                        this.docker_panels.get_mut(&cell_id)
+                                                    {
+                                                        if let Err(err) = res {
+                                                            p.last_error = Some(err.to_string());
+                                                        } else {
+                                                            p.refresh();
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(ElementId::Name(
+                                                    format!("dk-rst-{cell_id}-{idx}").into(),
+                                                ))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("↻")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let res =
+                                                        container_action(&cid_restart, "restart");
+                                                    if let Some(p) =
+                                                        this.docker_panels.get_mut(&cell_id)
+                                                    {
+                                                        if let Err(err) = res {
+                                                            p.last_error = Some(err.to_string());
+                                                        } else {
+                                                            p.refresh();
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(format!("{} · {}", c.image, c.status)),
+                            )
+                            .when(!c.ports.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.primary)
+                                        .truncate()
+                                        .child(c.ports.clone()),
+                                )
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+
+                let logs_text = if selected_logs.trim().is_empty() {
+                    "Selecciona un contenedor para ver sus logs.".to_string()
+                } else {
+                    selected_logs
+                };
+
+                div()
+                    .h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("dk-c-scroll-{cell_id}").into()))
+                            .v_flex()
+                            .w(px(300.0))
+                            .min_w(px(240.0))
+                            .h_full()
+                            .overflow_y_scroll()
+                            .p_2()
+                            .gap_1()
+                            .border_r_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .children(rows),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_2()
+                                    .py_1()
+                                    .border_b_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.secondary)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(
+                                                "Logs ({})",
+                                                selected_id.as_deref().unwrap_or("ninguno")
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new(ElementId::Name(
+                                            format!("dk-logs-btn-{cell_id}").into(),
+                                        ))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("↻ Logs")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(p) = this.docker_panels.get_mut(&cell_id) {
+                                                p.refresh();
+                                            }
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("dk-logs-scroll-{cell_id}").into()))
+                                    .v_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .p_2()
+                                    .bg(rgb(0x111318))
+                                    .text_xs()
+                                    .text_color(rgb(0xe5e7eb))
+                                    .child(logs_text),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            DockerPanelTab::Images => {
+                let img_rows: Vec<AnyElement> = snapshot
+                    .images
+                    .iter()
+                    .map(|img| {
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(format!("{}:{}", img.repository, img.tag)),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(img.id.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme.primary)
+                                            .child(img.size.clone()),
+                                    ),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                div()
+                    .id(ElementId::Name(format!("dk-img-scroll-{cell_id}").into()))
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .bg(theme.background)
+                    .children(img_rows)
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .v_flex()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .child(top_bar)
+            .when_some(snapshot.daemon_error.or(last_error), |el, msg| {
+                el.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(msg),
+                )
+            })
+            .child(body)
+            .into_any_element()
+    }
+
     fn render_chat_body(
         &mut self,
         cell_id: Uuid,
@@ -4521,6 +4912,7 @@ impl TilingGridView {
                 self.render_cdp_panel_body(cell_id, url, debug_port, window, cx)
             }
             Some(ToolTab::GitVisual { .. }) => self.render_git_visual_body(cell_id, window, cx),
+            Some(ToolTab::DockerManager) => self.render_docker_manager_body(cell_id, cx),
             Some(tab) => div()
                 .v_flex()
                 .flex_1()

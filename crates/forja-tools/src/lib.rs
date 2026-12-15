@@ -1,6 +1,7 @@
 //! Herramientas locales integradas (terminal PTY, orquestador de procesos, Miller Columns, navegador CDP, REST, Git, Docker, BD) para Forja ADE.
 
 pub mod cdp;
+pub mod docker;
 pub mod files;
 pub mod git;
 pub mod process;
@@ -9,6 +10,10 @@ pub mod rest;
 
 pub use cdp::{
     CdpConsoleEntry, CdpController, CdpNetworkEntry, CdpSessionSnapshot, CdpTarget,
+};
+pub use docker::{
+    DockerContainer, DockerImage, DockerSnapshot, container_action, container_logs,
+    inspect_docker, parse_containers_ndjson, parse_images_ndjson,
 };
 pub use files::{FileEntry, MillerColumn, build_miller_columns, quote_shell_path};
 pub use git::{

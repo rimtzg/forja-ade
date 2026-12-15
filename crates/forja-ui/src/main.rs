@@ -1,6 +1,7 @@
 mod cdp;
 mod chat;
 mod diff;
+mod docker;
 mod editor;
 mod git;
 mod grid;

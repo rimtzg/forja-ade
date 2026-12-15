@@ -11,7 +11,7 @@ forja-ade/
     ├── forja-core/      # Layout Tiling Grid, i18n, configuración JSON, puertos, git worktrees y permisos
     ├── forja-storage/   # Persistencia SQLite (migraciones, workspaces, chat, worktrees)
     ├── forja-agents/    # Trait AgentProvider, CliAgentAdapter y OrchestratorDispatcher paralelo
-    ├── forja-tools/     # Terminal PTY, orquestador mprocs, Miller Columns, REST, Chromium CDP y Git
+    ├── forja-tools/     # Terminal PTY, orquestador mprocs, Miller Columns, REST, CDP, Git y Docker
     ├── forja-mcp/       # Servidor MCP interno (JSON-RPC 2.0), IPC autenticado y binario forja-mcp-bridge
     └── forja-ui/        # Aplicación de escritorio GPUI + gpui-kit
 ```
@@ -35,7 +35,9 @@ forja-ade/
   - **Parte 3.2:** **Cliente REST/HTTP nativo** (`forja-tools/rest` + `forja-ui/rest`), persistencia SQLite de peticiones guardadas (`rest_requests`) y preferencia de apariencia (`app_settings`), más herramienta MCP `http_request`.
   - **Parte 3.3:** **Panel de control / red / consola Chromium CDP** (`forja-tools/cdp` + `forja-ui/cdp`) con detección/lanzamiento de navegador, WebSocket CDP en vivo (`Page`, `Runtime`, `Network`, `Log`), evaluador JS y herramientas MCP (`cdp_status`, `cdp_console_logs`, `cdp_network_requests`).
   - **Parte 3.4:** **Cliente Git visual de 3 paneles con Squash & Merge** (`forja-tools/git` + `forja-ui/git`), staging/unstaging, diff unificado, checkout de ramas, commit y herramientas MCP (`git_status`, `git_diff`), además de persistencia de posición/tamaño/monitor de ventanas y poda automática de ventanas desacopladas vacías.
-- **Siguiente — Fase 4:** Contenedores Docker, clientes de bases de datos, simuladores móviles y visor Media/PDF.
+- **Fase 4 — En progreso:**
+  - **Parte 4.1 (Completada):** **Gestor de contenedores e imágenes Docker** (`forja-tools/docker` + `forja-ui/docker`) con listado de contenedores e imágenes, acciones `start`/`stop`/`restart`, visor de logs y herramientas MCP (`docker_list`, `docker_logs`).
+  - **Siguiente — Partes 4.2–4.4:** Clientes de bases de datos, simuladores móviles y visor Media/PDF.
 
 ## Requisitos y Comandos
 

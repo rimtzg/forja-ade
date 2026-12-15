@@ -2,8 +2,8 @@ use crate::protocol::{JsonRpcRequest, JsonRpcResponse, McpToolCallResult, McpToo
 use anyhow::Context;
 use forja_core::{MarkdownViewMode, ToolTab, WorkspaceLayout};
 use forja_tools::{
-    CdpController, HttpMethod, ProcessOrchestrator, RestRequestSpec, execute_rest_request,
-    file_diff, inspect_repo,
+    CdpController, HttpMethod, ProcessOrchestrator, RestRequestSpec, container_logs,
+    execute_rest_request, file_diff, inspect_docker, inspect_repo,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -211,6 +211,28 @@ impl McpServer {
                     "additionalProperties": false
                 }),
             },
+            McpToolDefinition {
+                name: "docker_list".into(),
+                description: "Lista los contenedores e imágenes Docker locales y el estado del daemon.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            McpToolDefinition {
+                name: "docker_logs".into(),
+                description: "Obtiene las últimas líneas de logs de un contenedor Docker.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "container_id": { "type": "string", "description": "ID o nombre del contenedor." },
+                        "tail": { "type": "integer", "minimum": 1, "maximum": 1000 }
+                    },
+                    "required": ["container_id"],
+                    "additionalProperties": false
+                }),
+            },
         ]
     }
 
@@ -290,6 +312,8 @@ impl McpServer {
             "cdp_network_requests" => self.tool_cdp_network_requests(&args),
             "git_status" => self.tool_git_status(),
             "git_diff" => self.tool_git_diff(&args),
+            "docker_list" => self.tool_docker_list(),
+            "docker_logs" => self.tool_docker_logs(&args),
             _ => Err(anyhow::anyhow!("Herramienta desconocida: {name}")),
         };
         match outcome {
@@ -615,6 +639,27 @@ impl McpServer {
             "diff": diff,
         }))
     }
+
+    fn tool_docker_list(&self) -> anyhow::Result<Value> {
+        Ok(serde_json::to_value(inspect_docker())?)
+    }
+
+    fn tool_docker_logs(&self, args: &Value) -> anyhow::Result<Value> {
+        let container_id = args
+            .get("container_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("falta parámetro requerido 'container_id'"))?;
+        let tail = args
+            .get("tail")
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(1, 1000) as usize)
+            .unwrap_or(100);
+        let logs = container_logs(container_id, tail)?;
+        Ok(json!({
+            "container_id": container_id,
+            "logs": logs,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -681,7 +726,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 14);
     }
 
     #[tokio::test]
