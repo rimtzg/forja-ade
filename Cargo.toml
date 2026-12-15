@@ -49,3 +49,4 @@ forja-core = { path = "crates/forja-core" }
 forja-storage = { path = "crates/forja-storage" }
 forja-tools = { path = "crates/forja-tools" }
 forja-agents = { path = "crates/forja-agents" }
+forja-mcp = { path = "crates/forja-mcp" }

@@ -12,7 +12,7 @@ forja-ade/
     ├── forja-storage/   # Persistencia SQLite (migraciones, workspaces, chat, worktrees)
     ├── forja-agents/    # Trait AgentProvider, CliAgentAdapter y OrchestratorDispatcher paralelo
     ├── forja-tools/     # Terminal PTY (portable-pty), orquestador mprocs y Miller Columns
-    ├── forja-mcp/       # Servidor MCP interno y puente IPC (Fase 3)
+    ├── forja-mcp/       # Servidor MCP interno (JSON-RPC 2.0), IPC autenticado y binario forja-mcp-bridge
     └── forja-ui/        # Aplicación de escritorio GPUI + gpui-kit
 ```
 
@@ -30,7 +30,9 @@ forja-ade/
   - **Parte 2.3:** **Editor de código estilo Sublime Text** (`tree-sitter`, números de línea, minimapa interactivo, *Go to Line* `Cmd/Ctrl+G`, *Find & Replace* `Cmd/Ctrl+F` y guardado explícito `Cmd/Ctrl+S`).
   - **Parte 2.4:** **Editor/lector Markdown estilo StackEdit** (barra de formato, modos `Raw` / `Split` / `Preview`, *scroll sync*) y **comparador visual de diffs** (*Inline* y *Side-by-Side*).
   - **Pulido de UX e Internacionalización:** menús nativos del sistema (`Forja ADE` / `Ventana` con selector de apariencia `Sistema`/`Claro`/`Oscuro` y detección automática del tema del SO / `Tools`), localización automática en inglés/español (`i18n` con `sys-locale`), reordenamiento y arrastre de pestañas intra-grid y entre ventanas, divisores redimensionables y atajos `Cmd/Ctrl+W` y `Cmd/Ctrl+Q`.
-- **Siguiente — Fase 3:** Servidor MCP interno (`forja-mcp-bridge`), Cliente REST/HTTP, controlador Chromium CDP (`chromiumoxide`) y cliente Git visual de 3 paneles con *Squash & Merge*.
+- **Fase 3 — En progreso:**
+  - **Parte 3.1 (Completada):** Servidor MCP interno (`forja-mcp`) con protocolo JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call` para `get_workspace_info`, `list_files`, `read_file`, `list_processes`, `get_process_logs`, `open_file_tab`), servidor IPC TCP loopback autenticado por token de sesión integrado en `forja-ui` y binario `forja-mcp-bridge` (`stdio` <-> IPC o modo autónomo).
+  - **Siguiente — Partes 3.2–3.4:** Cliente REST/HTTP, controlador Chromium CDP (`chromiumoxide`) y cliente Git visual de 3 paneles con *Squash & Merge*.
 
 ## Requisitos y Comandos
 
@@ -42,4 +44,8 @@ forja-ade/
 - **Ejecutar la aplicación de escritorio:**
   ```bash
   cargo run -p forja-ui
+  ```
+- **Probar el puente MCP por `stdio`:**
+  ```bash
+  printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p forja-mcp --bin forja-mcp-bridge
   ```

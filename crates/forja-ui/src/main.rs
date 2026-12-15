@@ -6,6 +6,7 @@ mod markdown;
 
 use chat::ChatHub;
 use forja_core::{Locale, PortAllocator, WorkspaceConfig};
+use forja_mcp::{ForjaWorkspaceBackend, McpServer, bind_and_serve};
 use forja_storage::{Storage, default_db_path};
 use forja_tools::{ProcessOrchestrator, PtyManager};
 use gpui_kit::KeyBinding;
@@ -65,6 +66,22 @@ fn main() -> anyhow::Result<()> {
 
     let main_window_id = layout.main_window.id;
     let detached_ids: Vec<_> = layout.detached_windows.iter().map(|w| w.id).collect();
+    let shared_layout = Arc::new(Mutex::new(layout));
+    let layout_revision = Arc::new(AtomicU64::new(1));
+
+    let mcp_backend = Arc::new(ForjaWorkspaceBackend {
+        workspace_id: workspace_id.clone(),
+        workspace_name: workspace_name.clone(),
+        workspace_root: workspace_root.clone(),
+        layout: Arc::clone(&shared_layout),
+        layout_revision: Arc::clone(&layout_revision),
+        orchestrator: Arc::clone(&orchestrator),
+    });
+    let _mcp_handle = runtime.block_on(async {
+        bind_and_serve(Arc::new(McpServer::new(mcp_backend))).await
+    })?;
+    let mcp_addr = Some(_mcp_handle.addr().to_string());
+
     let shared_state = SharedAppState {
         locale,
         appearance_preference: Arc::new(Mutex::new(AppearancePreference::System)),
@@ -72,13 +89,14 @@ fn main() -> anyhow::Result<()> {
         workspace_name,
         workspace_root,
         db_path,
-        layout: Arc::new(Mutex::new(layout)),
-        layout_revision: Arc::new(AtomicU64::new(1)),
+        layout: shared_layout,
+        layout_revision,
         storage,
         runtime,
         pty_manager,
         orchestrator,
         chat_hub,
+        mcp_addr,
         cross_window_drag_tab: Arc::new(Mutex::new(None)),
     };
 

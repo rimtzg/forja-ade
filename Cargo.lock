@@ -1816,6 +1816,17 @@ dependencies = [
 [[package]]
 name = "forja-mcp"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "forja-core",
+ "forja-tools",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "forja-storage"
@@ -1854,6 +1865,7 @@ dependencies = [
  "anyhow",
  "forja-agents",
  "forja-core",
+ "forja-mcp",
  "forja-storage",
  "forja-tools",
  "gpui-kit",

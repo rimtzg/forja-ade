@@ -5,5 +5,19 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
-[dependencies]
+[[bin]]
+name = "forja-mcp-bridge"
+path = "src/bin/forja-mcp-bridge.rs"
 
+[dependencies]
+forja-core.workspace = true
+forja-tools.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

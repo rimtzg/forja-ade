@@ -351,6 +351,7 @@ pub struct SharedAppState {
     pub pty_manager: Arc<PtyManager>,
     pub orchestrator: Arc<ProcessOrchestrator>,
     pub chat_hub: Arc<ChatHub>,
+    pub mcp_addr: Option<String>,
     pub cross_window_drag_tab: Arc<Mutex<Option<(PathBuf, DraggedTab)>>>,
 }
 
@@ -3132,7 +3133,10 @@ impl Render for TilingGridView {
             .text_color(theme.muted_foreground)
             .child(format!("Workspace: {}", self.state.workspace_id))
             .child(self.status_message.clone())
-            .child(format!("SQLite: {}", self.state.db_path.display()));
+            .child(match &self.state.mcp_addr {
+                Some(addr) => format!("MCP: {addr} · SQLite: {}", self.state.db_path.display()),
+                None => format!("SQLite: {}", self.state.db_path.display()),
+            });
 
         div()
             .id(ElementId::Name(
