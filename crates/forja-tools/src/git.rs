@@ -201,6 +201,10 @@ pub fn file_diff(repo_path: &Path, rel_path: &str, staged: bool) -> anyhow::Resu
             if full.is_file() {
                 if let Ok(text) = std::fs::read_to_string(&full) {
                     out.push_str(&format!("--- /dev/null\n+++ b/{rel_path}\n"));
+                    let count = text.lines().count();
+                    if count > 0 {
+                        out.push_str(&format!("@@ -0,0 +1,{count} @@\n"));
+                    }
                     for l in text.lines() {
                         out.push('+');
                         out.push_str(l);
@@ -325,6 +329,155 @@ pub fn squash_and_merge(
     Ok(oid.to_string())
 }
 
+/// Lista los archivos modificados en el commit `commit_oid` respecto a su primer padre.
+pub fn commit_files(repo_path: &Path, commit_oid: &str) -> anyhow::Result<Vec<GitFileChange>> {
+    let repo = Repository::discover(repo_path)?;
+    let oid = git2::Oid::from_str(commit_oid)?;
+    let commit = repo.find_commit(oid)?;
+    let commit_tree = commit.tree()?;
+    let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
+    let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&commit_tree), None)?;
+
+    let mut files = Vec::new();
+    for delta in diff.deltas() {
+        let path = delta
+            .new_file()
+            .path()
+            .or_else(|| delta.old_file().path())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if path.is_empty() {
+            continue;
+        }
+        let status = match delta.status() {
+            git2::Delta::Added => "A",
+            git2::Delta::Deleted => "D",
+            git2::Delta::Renamed => "R",
+            git2::Delta::Copied => "C",
+            _ => "M",
+        };
+        files.push(GitFileChange {
+            path,
+            status: status.to_string(),
+            staged: false,
+            unstaged: false,
+        });
+    }
+    Ok(files)
+}
+
+/// Obtiene el diff unificado de `rel_path` dentro del commit `commit_oid`.
+pub fn commit_file_diff(
+    repo_path: &Path,
+    commit_oid: &str,
+    rel_path: &str,
+) -> anyhow::Result<String> {
+    let repo = Repository::discover(repo_path)?;
+    let oid = git2::Oid::from_str(commit_oid)?;
+    let commit = repo.find_commit(oid)?;
+    let commit_tree = commit.tree()?;
+    let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
+    let mut opts = DiffOptions::new();
+    opts.pathspec(rel_path);
+    let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&commit_tree), Some(&mut opts))?;
+
+    let mut out = String::new();
+    diff.print(DiffFormat::Patch, |_delta, _hunk, line| {
+        let origin = line.origin();
+        if matches!(origin, '+' | '-' | ' ') {
+            out.push(origin);
+        }
+        out.push_str(&String::from_utf8_lossy(line.content()));
+        true
+    })?;
+    Ok(out)
+}
+
+/// Crea una rama nueva desde `HEAD` y cambia a ella.
+pub fn create_branch(repo_path: &Path, branch_name: &str) -> anyhow::Result<()> {
+    let name = branch_name.trim();
+    if name.is_empty() {
+        anyhow::bail!("El nombre de la rama no puede estar vacío");
+    }
+    let repo = Repository::discover(repo_path)?;
+    let head_commit = repo.head()?.peel_to_commit()?;
+    repo.branch(name, &head_commit, false)?;
+    checkout_branch(repo_path, name)
+}
+
+fn summarize_git_output(stdout: &[u8], stderr: &[u8], fallback: &str) -> String {
+    let text = String::from_utf8_lossy(stdout);
+    let err_text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .chain(err_text.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Ejecuta `git pull` en `repo_path`.
+pub fn pull_repo(repo_path: &Path) -> anyhow::Result<String> {
+    let output = std::process::Command::new("git")
+        .arg("pull")
+        .current_dir(repo_path)
+        .output()
+        .context("Error ejecutando git pull")?;
+    if output.status.success() {
+        Ok(summarize_git_output(
+            &output.stdout,
+            &output.stderr,
+            "Pull completado",
+        ))
+    } else {
+        anyhow::bail!(
+            "{}",
+            summarize_git_output(&output.stderr, &output.stdout, "Error al ejecutar git pull")
+        )
+    }
+}
+
+/// Ejecuta `git push` en `repo_path`, configurando upstream en `origin HEAD` si hace falta.
+pub fn push_repo(repo_path: &Path) -> anyhow::Result<String> {
+    let output = std::process::Command::new("git")
+        .arg("push")
+        .current_dir(repo_path)
+        .output()
+        .context("Error ejecutando git push")?;
+    if output.status.success() {
+        return Ok(summarize_git_output(
+            &output.stdout,
+            &output.stderr,
+            "Push completado",
+        ));
+    }
+
+    let stderr_str = String::from_utf8_lossy(&output.stderr);
+    if stderr_str.contains("has no upstream branch") || stderr_str.contains("set-upstream") {
+        let retry = std::process::Command::new("git")
+            .args(["push", "--set-upstream", "origin", "HEAD"])
+            .current_dir(repo_path)
+            .output()
+            .context("Error ejecutando git push --set-upstream")?;
+        if retry.status.success() {
+            return Ok(summarize_git_output(
+                &retry.stdout,
+                &retry.stderr,
+                "Push completado",
+            ));
+        }
+        anyhow::bail!(
+            "{}",
+            summarize_git_output(&retry.stderr, &retry.stdout, "Error al ejecutar git push")
+        );
+    }
+
+    anyhow::bail!(
+        "{}",
+        summarize_git_output(&output.stderr, &output.stdout, "Error al ejecutar git push")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +532,31 @@ mod tests {
             std::fs::read_to_string(dir.path().join("feature.txt")).unwrap(),
             "line 1\nline 2\n"
         );
+
+        let c_files = commit_files(dir.path(), &squash_oid).unwrap();
+        assert_eq!(c_files.len(), 1);
+        assert_eq!(c_files[0].path, "feature.txt");
+        let c_diff = commit_file_diff(dir.path(), &squash_oid, "feature.txt").unwrap();
+        assert!(c_diff.contains("+line 1"));
+    }
+
+    #[test]
+    fn create_branch_creates_and_checks_out_branch() {
+        let dir = tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Tester").unwrap();
+        cfg.set_str("user.email", "tester@forja.local").unwrap();
+
+        std::fs::write(dir.path().join("init.txt"), "init\n").unwrap();
+        stage_file(dir.path(), "init.txt").unwrap();
+        commit_staged(dir.path(), "init").unwrap();
+
+        assert!(create_branch(dir.path(), "   ").is_err());
+
+        create_branch(dir.path(), "feat/new-login").unwrap();
+        let snap = inspect_repo(dir.path(), 10).unwrap();
+        assert_eq!(snap.current_branch, "feat/new-login");
+        assert!(snap.branches.iter().any(|b| b.name == "feat/new-login" && b.is_head));
     }
 }

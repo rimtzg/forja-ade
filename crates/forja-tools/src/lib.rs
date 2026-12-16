@@ -20,12 +20,16 @@ pub use docker::{
     inspect_docker, parse_containers_ndjson, parse_images_ndjson,
 };
 pub use files::{
-    FileEntry, MillerColumn, build_miller_columns, collect_workspace_files, filter_ranked_matches,
-    quote_shell_path,
+    FileEntry, FileTreeRow, MillerColumn, build_miller_columns, build_miller_columns_with_options,
+    build_multi_root_file_tree, build_multi_root_miller_columns,
+    build_multi_root_miller_columns_with_options, collect_workspace_files, create_directory_in,
+    create_file_in, delete_file, filter_ranked_matches, quote_shell_path, resolve_multi_root_path,
+    to_virtual_miller_path,
 };
 pub use git::{
-    GitBranchEntry, GitCommitEntry, GitFileChange, GitRepoSnapshot, checkout_branch, commit_staged,
-    file_diff, inspect_repo, squash_and_merge, stage_all, stage_file, unstage_file,
+    GitBranchEntry, GitCommitEntry, GitFileChange, GitRepoSnapshot, checkout_branch,
+    commit_file_diff, commit_files, commit_staged, create_branch, file_diff, inspect_repo,
+    pull_repo, push_repo, squash_and_merge, stage_all, stage_file, unstage_file,
 };
 pub use media::{
     MediaKind, MediaMetadata, classify_media_path, estimate_pdf_pages, format_byte_size,
@@ -37,7 +41,9 @@ pub use mobile::{
     parse_ios_simctl_json, shutdown_device,
 };
 pub use process::{ProcessOrchestrator, ProcessSnapshot, ProcessStatus};
-pub use pty::{PtyManager, PtySession};
+pub use pty::{
+    AnsiStyle, PtyManager, PtySession, StyledLine, StyledSpan, TerminalGitInfo, detect_git_info,
+};
 pub use rest::{
     HttpMethod, RestRequestSpec, RestResponse, execute_rest_request, format_headers_text,
     interpolate_vars, parse_headers_text,

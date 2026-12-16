@@ -56,6 +56,7 @@ impl Locale {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextKey {
     MenuQuit,
+    MenuSwitchWorkspace,
     MenuWindow,
     MenuCloseTab,
     MenuReattachWindow,
@@ -143,6 +144,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::MenuQuit) => "Quit",
         (Locale::Es, TextKey::MenuQuit) => "Salir",
 
+        (Locale::En, TextKey::MenuSwitchWorkspace) => "Switch Workspace...",
+        (Locale::Es, TextKey::MenuSwitchWorkspace) => "Cambiar workspace...",
+
         (Locale::En, TextKey::MenuWindow) => "Window",
         (Locale::Es, TextKey::MenuWindow) => "Ventana",
 
@@ -194,11 +198,11 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ToolChat) => "Agentic Chat",
         (Locale::Es, TextKey::ToolChat) => "Chat Agéntico",
 
-        (Locale::En, TextKey::ToolFiles) => "Files (Miller)",
-        (Locale::Es, TextKey::ToolFiles) => "Archivos (Miller)",
+        (Locale::En, TextKey::ToolFiles) => "File Explorer",
+        (Locale::Es, TextKey::ToolFiles) => "Explorador de Archivos",
 
-        (Locale::En, TextKey::ToolTerminal) => "PTY Terminal",
-        (Locale::Es, TextKey::ToolTerminal) => "Terminal PTY",
+        (Locale::En, TextKey::ToolTerminal) => "Terminal Emulator",
+        (Locale::Es, TextKey::ToolTerminal) => "Emulador de Terminal",
 
         (Locale::En, TextKey::ToolProcesses) => "Process Orchestrator",
         (Locale::Es, TextKey::ToolProcesses) => "Orquestador de Procesos",
@@ -209,8 +213,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ToolMarkdown) => "Markdown Editor",
         (Locale::Es, TextKey::ToolMarkdown) => "Editor Markdown",
 
-        (Locale::En, TextKey::ToolGitVisual) => "Git Visual",
-        (Locale::Es, TextKey::ToolGitVisual) => "Git Visual",
+        (Locale::En, TextKey::ToolGitVisual) => "Git Client",
+        (Locale::Es, TextKey::ToolGitVisual) => "Cliente Git",
 
         (Locale::En, TextKey::ToolBrowserCdp) => "CDP Browser",
         (Locale::Es, TextKey::ToolBrowserCdp) => "Navegador CDP",

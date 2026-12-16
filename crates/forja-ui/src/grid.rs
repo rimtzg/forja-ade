@@ -6,7 +6,14 @@ use crate::diff::{
 };
 use crate::docker::{DockerPanelState, DockerPanelTab};
 use crate::editor::{CodeEditorBuffer, build_minimap_bars};
-use crate::git::GitPanelState;
+use crate::git::{GitPanelState, UnifiedDiffLineKind, parse_unified_diff};
+use crate::icons::{
+    ICON_CHEVRON_RIGHT, ICON_DOTS_VERTICAL, ICON_FILE_CODE_OUTLINE, ICON_FILE_MINUS,
+    ICON_FILE_PLUS_OUTLINE, ICON_FILE_TREE, ICON_FOLDER_HOME_OUTLINE, ICON_FOLDER_OUTLINE,
+    ICON_FOLDER_PLUS_OUTLINE, ICON_POWERLINE_ARROW, ICON_SOURCE_BRANCH,
+    ICON_SOURCE_BRANCH_PLUS, ICON_SOURCE_MERGE, ICON_TRAY_ARROW_DOWN, ICON_TRAY_ARROW_UP,
+    ICON_VIEW_COLUMN_OUTLINE, current_os_icon, git_status_color, git_status_icon_path,
+};
 use crate::markdown::MarkdownBuffer;
 use crate::media::MediaViewerState;
 use crate::mobile::MobilePanelState;
@@ -15,16 +22,19 @@ use crate::rest::{RestClientState, RestRequestTab, RestResponseTab};
 use forja_agents::ExecutionMode;
 use forja_core::{
     ColumnInsertEdge, GridCellNode, Locale, MarkdownViewMode, TextKey, ToolTab,
-    WindowBounds as CoreWindowBounds, WindowPlacementState, WorkspaceLayout, t,
+    WindowBounds as CoreWindowBounds, WindowPlacementState, WorkspaceConfig, WorkspaceLayout, t,
 };
+use forja_core::config::RepositoryConfig;
 use forja_storage::{SavedRestRequestRecord, Storage};
 use forja_tools::{
     CdpController, HttpMethod, MediaKind, MobilePlatform, ProcessOrchestrator, ProcessStatus,
-    PtyManager, RestRequestSpec, boot_device, build_miller_columns, capture_device_logs,
-    capture_screenshot, checkout_branch, commit_staged, container_action, container_logs,
+    PtyManager, RestRequestSpec, boot_device, build_multi_root_file_tree,
+    build_multi_root_miller_columns_with_options, capture_device_logs, capture_screenshot,
+    checkout_branch, commit_file_diff, commit_files, commit_staged, container_action,
+    container_logs, create_branch, create_directory_in, create_file_in, delete_file,
     execute_rest_request, file_diff, format_byte_size, inspect_repo, list_tables,
-    open_in_system_viewer, quote_shell_path, run_query, shutdown_device, squash_and_merge,
-    stage_all, stage_file, unstage_file,
+    open_in_system_viewer, pull_repo, push_repo, quote_shell_path, run_query, shutdown_device,
+    squash_and_merge, stage_file, to_virtual_miller_path, unstage_file,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Editor, Input, InputState};
@@ -48,7 +58,10 @@ gpui_kit::actions!(
         ReattachWindowAction,
         OpenCommandPaletteAction,
         OpenQuickOpenAction,
-        DismissOverlayAction
+        DismissOverlayAction,
+        SwitchWorkspaceAction,
+        TerminalTabAction,
+        TerminalBacktabAction
     ]
 );
 
@@ -126,7 +139,14 @@ pub fn build_app_menus(locale: Locale, appearance: AppearancePreference) -> Vec<
     vec![
         Menu {
             name: "Forja ADE".into(),
-            items: vec![MenuItem::action(t(locale, TextKey::MenuQuit), QuitApp)],
+            items: vec![
+                MenuItem::action(
+                    t(locale, TextKey::MenuSwitchWorkspace),
+                    SwitchWorkspaceAction,
+                ),
+                MenuItem::separator(),
+                MenuItem::action(t(locale, TextKey::MenuQuit), QuitApp),
+            ],
             disabled: false,
         },
         Menu {
@@ -189,6 +209,9 @@ impl Render for DraggedFilePreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         div()
+            .h_flex()
+            .items_center()
+            .gap_1()
             .px_2()
             .py_1()
             .rounded(px(4.0))
@@ -197,11 +220,18 @@ impl Render for DraggedFilePreview {
             .bg(theme.secondary)
             .text_color(theme.foreground)
             .text_xs()
-            .child(format!(
-                "{} {}",
-                if self.is_dir { "📁" } else { "📄" },
-                self.label
-            ))
+            .child(
+                svg()
+                    .path(if self.is_dir {
+                        ICON_FOLDER_OUTLINE
+                    } else {
+                        ICON_FILE_CODE_OUTLINE
+                    })
+                    .size(px(14.0))
+                    .flex_shrink_0()
+                    .text_color(theme.foreground),
+            )
+            .child(self.label.clone())
     }
 }
 
@@ -365,6 +395,8 @@ pub struct SharedAppState {
     pub workspace_id: String,
     pub workspace_name: String,
     pub workspace_root: PathBuf,
+    pub workspace_folders: Arc<Mutex<Vec<(String, PathBuf)>>>,
+    pub workspace_config_path: Option<PathBuf>,
     pub db_path: PathBuf,
     pub layout: Arc<Mutex<WorkspaceLayout>>,
     pub layout_revision: Arc<AtomicU64>,
@@ -375,7 +407,10 @@ pub struct SharedAppState {
     pub chat_hub: Arc<ChatHub>,
     pub cdp: Arc<CdpController>,
     pub mcp_addr: Option<String>,
+    #[allow(dead_code)]
+    pub mcp_handle: Option<Arc<forja_mcp::McpIpcHandle>>,
     pub is_quitting: Arc<AtomicBool>,
+    pub is_switching_workspace: Arc<AtomicBool>,
     pub cross_window_drag_tab: Arc<Mutex<Option<(PathBuf, DraggedTab)>>>,
 }
 
@@ -462,6 +497,7 @@ pub fn open_window_for_state(
         },
         cx,
         move |window, cx| {
+            state.is_switching_workspace.store(false, Ordering::SeqCst);
             let initial_pref = *state
                 .appearance_preference
                 .lock()
@@ -486,7 +522,9 @@ pub fn open_window_for_state(
             if !is_main_window {
                 let state_for_close = state.clone();
                 window.on_window_should_close(cx, move |_window, _cx| {
-                    if !state_for_close.is_quitting.load(Ordering::SeqCst) {
+                    if !state_for_close.is_quitting.load(Ordering::SeqCst)
+                        && !state_for_close.is_switching_workspace.load(Ordering::SeqCst)
+                    {
                         let snapshot_to_save = {
                             let mut guard = state_for_close
                                 .layout
@@ -522,6 +560,48 @@ pub fn open_window_for_state(
     .detach_and_log_err(cx);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileManagerViewMode {
+    Columns,
+    Tree,
+}
+
+#[derive(Clone)]
+struct FileManagerContextMenu {
+    cell_id: Uuid,
+    tab_index: usize,
+    target_dir: PathBuf,
+    target_file: Option<PathBuf>,
+    position: Point<Pixels>,
+}
+
+#[derive(Clone)]
+struct FileManagerOptionsMenu {
+    position: Point<Pixels>,
+}
+
+#[derive(Clone)]
+struct TerminalOptionsMenu {
+    pty_id: Uuid,
+    position: Point<Pixels>,
+}
+
+struct FileManagerCreatePrompt {
+    cell_id: Uuid,
+    target_dir: PathBuf,
+    is_dir: bool,
+    input: Entity<InputState>,
+    error: Option<String>,
+}
+
+struct FileManagerDeleteConfirm {
+    cell_id: Uuid,
+    tab_index: usize,
+    file_path: PathBuf,
+    parent_dir: PathBuf,
+    error: Option<String>,
+}
+
 /// Vista del sistema *Tiling Grid* para una ventana específica (principal o desacoplada).
 pub struct TilingGridView {
     state: SharedAppState,
@@ -531,8 +611,20 @@ pub struct TilingGridView {
     active_cell_id: Option<Uuid>,
     persisted_active_cell_id: Option<Uuid>,
     terminal_focus_handles: HashMap<Uuid, FocusHandle>,
+    terminal_scroll_handles: HashMap<Uuid, ScrollHandle>,
+    terminal_last_revisions: HashMap<Uuid, u64>,
+    terminal_options_menu: Option<TerminalOptionsMenu>,
     file_manager_scroll_handles: HashMap<Uuid, ScrollHandle>,
+    file_manager_col_scroll_handles: HashMap<(Uuid, usize), ScrollHandle>,
+    file_manager_tree_scroll_handles: HashMap<Uuid, ScrollHandle>,
+    file_manager_view_modes: HashMap<Uuid, FileManagerViewMode>,
+    file_manager_expanded_dirs: HashMap<Uuid, HashSet<PathBuf>>,
     pending_scroll_to_right: HashSet<Uuid>,
+    file_manager_show_hidden: bool,
+    file_manager_context_menu: Option<FileManagerContextMenu>,
+    file_manager_options_menu: Option<FileManagerOptionsMenu>,
+    file_manager_create_prompt: Option<FileManagerCreatePrompt>,
+    file_manager_delete_confirm: Option<FileManagerDeleteConfirm>,
     chat_inputs: HashMap<Uuid, Entity<InputState>>,
     code_editors: HashMap<(Uuid, String), CodeEditorBuffer>,
     markdown_editors: HashMap<(Uuid, String), MarkdownBuffer>,
@@ -636,8 +728,20 @@ impl TilingGridView {
             active_cell_id: initial_active_cell,
             persisted_active_cell_id: initial_active_cell,
             terminal_focus_handles: HashMap::new(),
+            terminal_scroll_handles: HashMap::new(),
+            terminal_last_revisions: HashMap::new(),
+            terminal_options_menu: None,
             file_manager_scroll_handles: HashMap::new(),
+            file_manager_col_scroll_handles: HashMap::new(),
+            file_manager_tree_scroll_handles: HashMap::new(),
+            file_manager_view_modes: HashMap::new(),
+            file_manager_expanded_dirs: HashMap::new(),
             pending_scroll_to_right: HashSet::new(),
+            file_manager_show_hidden: false,
+            file_manager_context_menu: None,
+            file_manager_options_menu: None,
+            file_manager_create_prompt: None,
+            file_manager_delete_confirm: None,
             chat_inputs: HashMap::new(),
             code_editors: HashMap::new(),
             markdown_editors: HashMap::new(),
@@ -1271,19 +1375,30 @@ impl TilingGridView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
+        let workspace_folders = self
+            .state
+            .workspace_folders
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let active_current_path = current_path.clone();
         let active_path = PathBuf::from(&current_path);
-        let columns = build_miller_columns(&self.state.workspace_root, &active_path);
-        let scroll_handle = self
-            .file_manager_scroll_handles
-            .entry(cell_id)
-            .or_insert_with(ScrollHandle::new)
-            .clone();
-        if self.pending_scroll_to_right.remove(&cell_id) && !columns.is_empty() {
-            scroll_handle.scroll_to_item(columns.len() - 1);
-        }
+        let view_mode = self
+            .file_manager_view_modes
+            .get(&cell_id)
+            .copied()
+            .unwrap_or(FileManagerViewMode::Columns);
 
-        let active_is_file = self.state.workspace_root.join(&active_path).is_file();
-        let active_path_for_open = current_path.clone();
+        let hover_btn_color = theme.primary;
+        let hover_btn_bg = theme.background;
+        let root_group: SharedString = format!("fm-root-btn-{cell_id}").into();
+        let view_mode_group: SharedString = format!("fm-view-mode-btn-{cell_id}").into();
+        let dots_group: SharedString = format!("fm-dots-btn-{cell_id}").into();
+        let view_mode_icon = if view_mode == FileManagerViewMode::Columns {
+            ICON_FILE_TREE
+        } else {
+            ICON_VIEW_COLUMN_OUTLINE
+        };
 
         let header = div()
             .h_flex()
@@ -1297,75 +1412,277 @@ impl TilingGridView {
             .bg(theme.secondary)
             .child(
                 div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("📁 {current_path}")),
+                    .child(
+                        svg()
+                            .path(ICON_FOLDER_OUTLINE)
+                            .size(px(14.0))
+                            .flex_shrink_0()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(div().truncate().child(current_path)),
             )
             .child(
                 div()
                     .h_flex()
                     .items_center()
                     .gap_1()
-                    .when(active_is_file, |el| {
-                        el.child(
-                            Button::new(ElementId::Name(format!("fm-open-{cell_id}").into()))
-                                .xsmall()
-                                .primary()
-                                .label(t(self.state.locale, TextKey::BtnOpen))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let dragged = DraggedFile {
-                                        path: this.state.workspace_root.join(&active_path_for_open),
-                                        name: active_path_for_open.clone(),
-                                        is_dir: false,
-                                    };
-                                    let tab = tool_tab_for_dropped_path(
-                                        &this.state.workspace_root,
-                                        &dragged,
-                                    );
-                                    this.mutate_layout(
-                                        format!("Abierto: {}", active_path_for_open),
-                                        cx,
-                                        |layout| layout.add_tab(cell_id, tab),
-                                    );
-                                })),
-                        )
-                    })
                     .child(
-                        Button::new(ElementId::Name(format!("fm-root-{cell_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label(t(self.state.locale, TextKey::BtnRoot))
+                        div()
+                            .id(ElementId::Name(root_group.clone()))
+                            .group(root_group.clone())
+                            .px_1()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .hover(move |s| s.bg(hover_btn_bg))
+                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mutate_layout("Directorio raíz", cx, |layout| {
                                     layout.set_file_manager_path(cell_id, tab_index, ".".into())
                                 });
-                            })),
+                            }))
+                            .child(
+                                svg()
+                                    .path(ICON_FOLDER_HOME_OUTLINE)
+                                    .size(px(15.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.muted_foreground)
+                                    .group_hover(root_group, move |s| {
+                                        s.text_color(hover_btn_color)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(view_mode_group.clone()))
+                            .group(view_mode_group.clone())
+                            .px_1()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .hover(move |s| s.bg(hover_btn_bg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let entry = this
+                                    .file_manager_view_modes
+                                    .entry(cell_id)
+                                    .or_insert(FileManagerViewMode::Columns);
+                                *entry = match *entry {
+                                    FileManagerViewMode::Columns => FileManagerViewMode::Tree,
+                                    FileManagerViewMode::Tree => FileManagerViewMode::Columns,
+                                };
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .path(view_mode_icon)
+                                    .size(px(15.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.muted_foreground)
+                                    .group_hover(view_mode_group, move |s| {
+                                        s.text_color(hover_btn_color)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(dots_group.clone()))
+                            .group(dots_group.clone())
+                            .px_1()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .hover(move |s| s.bg(hover_btn_bg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.file_manager_context_menu = None;
+                                    this.file_manager_options_menu =
+                                        Some(FileManagerOptionsMenu {
+                                            position: event.position,
+                                        });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .path(ICON_DOTS_VERTICAL)
+                                    .size(px(15.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.muted_foreground)
+                                    .group_hover(dots_group, move |s| {
+                                        s.text_color(hover_btn_color)
+                                    }),
+                            ),
                     ),
             );
 
-        let mut col_elements: Vec<AnyElement> = Vec::with_capacity(columns.len());
-        for (col_idx, col) in columns.iter().enumerate() {
+        let create_prompt_row: Option<AnyElement> = self
+            .file_manager_create_prompt
+            .as_ref()
+            .filter(|p| p.cell_id == cell_id)
+            .map(|prompt| {
+                let prompt_icon = if prompt.is_dir {
+                    ICON_FOLDER_PLUS_OUTLINE
+                } else {
+                    ICON_FILE_PLUS_OUTLINE
+                };
+                let target_dir_label = prompt
+                    .target_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(".")
+                    .to_string();
+                let input_entity = prompt.input.clone();
+                let err_msg = prompt.error.clone();
+                let hover_ok_bg = theme.background;
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                svg()
+                                    .path(prompt_icon)
+                                    .size(px(14.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.primary),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{target_dir_label}/")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&input_entity)),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("fm-create-ok-{cell_id}").into()))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.primary)
+                                    .hover(move |s| s.bg(hover_ok_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let Some(p) = this.file_manager_create_prompt.as_mut() else {
+                                            return;
+                                        };
+                                        let name = p.input.read(cx).value().to_string();
+                                        let res = if p.is_dir {
+                                            create_directory_in(&p.target_dir, &name)
+                                        } else {
+                                            create_file_in(&p.target_dir, &name)
+                                        };
+                                        match res {
+                                            Ok(created_path) => {
+                                                let created_name = created_path
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("")
+                                                    .to_string();
+                                                let is_dir = p.is_dir;
+                                                p.input.update(cx, |st, cx| {
+                                                    st.set_value("", window, cx);
+                                                });
+                                                this.file_manager_create_prompt = None;
+                                                this.status_message = if is_dir {
+                                                    format!("Carpeta creada: {created_name}")
+                                                } else {
+                                                    format!("Archivo creado: {created_name}")
+                                                };
+                                            }
+                                            Err(err) => {
+                                                p.error = Some(err.to_string());
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("✓"),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("fm-create-cancel-{cell_id}").into(),
+                                    ))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .hover(move |s| s.bg(hover_ok_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.file_manager_create_prompt = None;
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+                    .when_some(err_msg, |el, err| {
+                        el.child(div().text_xs().text_color(theme.danger).child(err))
+                    })
+                    .into_any_element()
+            });
+
+        let body_element: AnyElement = match view_mode {
+            FileManagerViewMode::Columns => {
+                let columns = build_multi_root_miller_columns_with_options(
+                    &workspace_folders,
+                    &active_path,
+                    self.file_manager_show_hidden,
+                );
+                let scroll_handle = self
+                    .file_manager_scroll_handles
+                    .entry(cell_id)
+                    .or_insert_with(ScrollHandle::new)
+                    .clone();
+                if self.pending_scroll_to_right.remove(&cell_id) && !columns.is_empty() {
+                    scroll_handle.scroll_to_item(columns.len() - 1);
+                }
+
+                let mut col_elements: Vec<AnyElement> = Vec::with_capacity(columns.len());
+                for (col_idx, col) in columns.iter().enumerate() {
             let mut rows: Vec<AnyElement> = Vec::with_capacity(col.entries.len());
             for (entry_idx, entry) in col.entries.iter().enumerate() {
                 let is_selected = col.selected_path.as_ref() == Some(&entry.path);
-                let rel_path = entry
-                    .path
-                    .strip_prefix(&self.state.workspace_root)
-                    .unwrap_or(&entry.path)
-                    .to_string_lossy()
-                    .into_owned();
+                let rel_path = to_virtual_miller_path(&workspace_folders, &entry.path);
                 let is_dir = entry.is_dir;
                 let entry_path = entry.path.clone();
+                let entry_path_for_menu = entry.path.clone();
+                let col_dir_for_row = col.dir_path.clone();
                 let entry_name = entry.name.clone();
                 let drag_payload = DraggedFile {
                     path: entry_path.clone(),
                     name: entry_name.clone(),
                     is_dir,
                 };
-                let icon = if is_dir { "▸ 📁" } else { "  📄" };
+                let entry_text_color = if is_selected {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                };
 
                 let row = div()
                     .id(ElementId::Name(
@@ -1384,11 +1701,7 @@ impl TilingGridView {
                         theme.transparent
                     })
                     .text_xs()
-                    .text_color(if is_selected {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground
-                    })
+                    .text_color(entry_text_color)
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         if !is_dir && event.click_count() >= 2 {
@@ -1415,6 +1728,23 @@ impl TilingGridView {
                             layout.set_file_manager_path(cell_id, tab_index, target)
                         });
                     }))
+                    .when(!is_dir, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.file_manager_options_menu = None;
+                                this.file_manager_context_menu = Some(FileManagerContextMenu {
+                                    cell_id,
+                                    tab_index,
+                                    target_dir: col_dir_for_row.clone(),
+                                    target_file: Some(entry_path_for_menu.clone()),
+                                    position: event.position,
+                                });
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .on_drag(drag_payload, |dragged, _, _, cx| {
                         cx.new(|_| DraggedFilePreview {
                             label: dragged.name.clone(),
@@ -1427,36 +1757,100 @@ impl TilingGridView {
                             dragged.is_dir,
                         )])))
                     })
-                    .child(format!("{icon} {}", entry.name))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .flex_1()
+                            .when(is_dir, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child("▸"),
+                                )
+                                .child(
+                                    svg()
+                                        .path(ICON_FOLDER_OUTLINE)
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(entry_text_color),
+                                )
+                                .child(div().truncate().child(entry.name.clone()))
+                            })
+                            .when(!is_dir, |el| {
+                                el.child(div().w(px(10.0)).flex_shrink_0())
+                                    .child(
+                                        svg()
+                                            .path(ICON_FILE_CODE_OUTLINE)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(entry_text_color),
+                                    )
+                                    .child(div().truncate().child(entry.name.clone()))
+                            }),
+                    )
                     .into_any_element();
                 rows.push(row);
             }
 
+            let can_create_in_col = col.dir_path.is_dir();
+            let target_dir_for_menu = col.dir_path.clone();
+            let col_scroll = self
+                .file_manager_col_scroll_handles
+                .entry((cell_id, col_idx))
+                .or_insert_with(ScrollHandle::new)
+                .clone();
             let col_view = div()
-                .id(ElementId::Name(format!("fm-col-{cell_id}-{col_idx}").into()))
-                .v_flex()
+                .relative()
                 .w(px(200.0))
                 .min_w(px(200.0))
                 .flex_shrink_0()
                 .h_full()
-                .p_1()
-                .gap_1()
                 .border_r_1()
                 .border_color(theme.border)
-                .overflow_y_scroll()
-                .children(rows)
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("fm-col-{cell_id}-{col_idx}").into()))
+                        .track_scroll(&col_scroll)
+                        .restrict_scroll_to_axis()
+                        .v_flex()
+                        .size_full()
+                        .min_h_0()
+                        .p_1()
+                        .gap_1()
+                        .overflow_y_scroll()
+                        .when(can_create_in_col, |el| {
+                            el.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.file_manager_options_menu = None;
+                                    this.file_manager_context_menu = Some(FileManagerContextMenu {
+                                        cell_id,
+                                        tab_index,
+                                        target_dir: target_dir_for_menu.clone(),
+                                        target_file: None,
+                                        position: event.position,
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                        })
+                        .children(rows),
+                )
+                .child(
+                    gpui_kit::component::scroll::Scrollbar::vertical(&col_scroll)
+                        .id(ElementId::Name(
+                            format!("fm-col-vbar-{cell_id}-{col_idx}").into(),
+                        ))
+                        .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                )
                 .into_any_element();
             col_elements.push(col_view);
         }
 
-        div()
-            .v_flex()
-            .flex_1()
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .child(header)
-            .child(
                 div()
                     .relative()
                     .flex_1()
@@ -1467,6 +1861,7 @@ impl TilingGridView {
                         div()
                             .id(ElementId::Name(format!("fm-scroll-{cell_id}").into()))
                             .track_scroll(&scroll_handle)
+                            .restrict_scroll_to_axis()
                             .h_flex()
                             .size_full()
                             .min_w_0()
@@ -1478,8 +1873,240 @@ impl TilingGridView {
                         gpui_kit::component::scroll::Scrollbar::horizontal(&scroll_handle)
                             .id(ElementId::Name(format!("fm-hbar-{cell_id}").into()))
                             .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
-                    ),
-            )
+                    )
+                    .into_any_element()
+            }
+            FileManagerViewMode::Tree => {
+                let expanded = self
+                    .file_manager_expanded_dirs
+                    .get(&cell_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let tree_rows = build_multi_root_file_tree(
+                    &workspace_folders,
+                    &expanded,
+                    self.file_manager_show_hidden,
+                );
+                let tree_scroll = self
+                    .file_manager_tree_scroll_handles
+                    .entry(cell_id)
+                    .or_insert_with(ScrollHandle::new)
+                    .clone();
+                let single_root_dir = if workspace_folders.len() == 1 {
+                    let canon = std::fs::canonicalize(&workspace_folders[0].1)
+                        .unwrap_or_else(|_| workspace_folders[0].1.clone());
+                    canon.is_dir().then_some(canon)
+                } else {
+                    None
+                };
+
+                let mut rendered_rows: Vec<AnyElement> = Vec::with_capacity(tree_rows.len());
+                for (row_idx, tree_row) in tree_rows.iter().enumerate() {
+                    let entry = &tree_row.entry;
+                    let rel_path = to_virtual_miller_path(&workspace_folders, &entry.path);
+                    let is_selected = rel_path == active_current_path;
+                    let is_dir = entry.is_dir;
+                    let is_expanded = tree_row.is_expanded;
+                    let entry_path = entry.path.clone();
+                    let entry_path_for_menu = entry.path.clone();
+                    let parent_dir_for_menu = tree_row.parent_dir.clone();
+                    let entry_name = entry.name.clone();
+                    let drag_payload = DraggedFile {
+                        path: entry_path.clone(),
+                        name: entry_name.clone(),
+                        is_dir,
+                    };
+                    let entry_text_color = if is_selected {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    };
+                    let left_pad = px(8.0 + (tree_row.depth as f32) * 16.0);
+
+                    let row = div()
+                        .id(ElementId::Name(format!("fm-tree-{cell_id}-{row_idx}").into()))
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .pl(left_pad)
+                        .pr_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .bg(if is_selected {
+                            theme.secondary
+                        } else {
+                            theme.transparent
+                        })
+                        .text_xs()
+                        .text_color(entry_text_color)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            if !is_dir && event.click_count() >= 2 {
+                                let dragged = DraggedFile {
+                                    path: entry_path.clone(),
+                                    name: entry_name.clone(),
+                                    is_dir: false,
+                                };
+                                let tab = tool_tab_for_dropped_path(
+                                    &this.state.workspace_root,
+                                    &dragged,
+                                );
+                                let opened_name = entry_name.clone();
+                                this.mutate_layout(
+                                    format!("Abierto: {opened_name}"),
+                                    cx,
+                                    |layout| layout.add_tab(cell_id, tab),
+                                );
+                                return;
+                            }
+                            if is_dir {
+                                let expanded_set = this
+                                    .file_manager_expanded_dirs
+                                    .entry(cell_id)
+                                    .or_default();
+                                if !expanded_set.remove(&entry_path) {
+                                    expanded_set.insert(entry_path.clone());
+                                }
+                            }
+                            let target = rel_path.clone();
+                            this.mutate_layout(
+                                format!("Seleccionado: {target}"),
+                                cx,
+                                |layout| layout.set_file_manager_path(cell_id, tab_index, target),
+                            );
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.file_manager_options_menu = None;
+                                if is_dir {
+                                    this.file_manager_context_menu =
+                                        Some(FileManagerContextMenu {
+                                            cell_id,
+                                            tab_index,
+                                            target_dir: entry_path_for_menu.clone(),
+                                            target_file: None,
+                                            position: event.position,
+                                        });
+                                } else {
+                                    this.file_manager_context_menu =
+                                        Some(FileManagerContextMenu {
+                                            cell_id,
+                                            tab_index,
+                                            target_dir: parent_dir_for_menu.clone(),
+                                            target_file: Some(entry_path_for_menu.clone()),
+                                            position: event.position,
+                                        });
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .on_drag(drag_payload, |dragged, _, _, cx| {
+                            cx.new(|_| DraggedFilePreview {
+                                label: dragged.name.clone(),
+                                is_dir: dragged.is_dir,
+                            })
+                        })
+                        .external_drag_payload::<DraggedFile>(|dragged, _, _| {
+                            Some(ExternalDragPayload::Files(FileDragPaths::new([(
+                                dragged.path.clone(),
+                                dragged.is_dir,
+                            )])))
+                        })
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .flex_1()
+                                .when(is_dir, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .child(if is_expanded { "▾" } else { "▸" }),
+                                    )
+                                    .child(
+                                        svg()
+                                            .path(ICON_FOLDER_OUTLINE)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(entry_text_color),
+                                    )
+                                    .child(div().truncate().child(entry.name.clone()))
+                                })
+                                .when(!is_dir, |el| {
+                                    el.child(div().w(px(10.0)).flex_shrink_0())
+                                        .child(
+                                            svg()
+                                                .path(ICON_FILE_CODE_OUTLINE)
+                                                .size(px(14.0))
+                                                .flex_shrink_0()
+                                                .text_color(entry_text_color),
+                                        )
+                                        .child(div().truncate().child(entry.name.clone()))
+                                }),
+                        )
+                        .into_any_element();
+                    rendered_rows.push(row);
+                }
+
+                div()
+                    .relative()
+                    .flex_1()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("fm-tree-scroll-{cell_id}").into()))
+                            .track_scroll(&tree_scroll)
+                            .restrict_scroll_to_axis()
+                            .v_flex()
+                            .size_full()
+                            .min_h_0()
+                            .p_1()
+                            .gap_0p5()
+                            .overflow_y_scroll()
+                            .when_some(single_root_dir, |el, root_dir| {
+                                el.on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.file_manager_options_menu = None;
+                                        this.file_manager_context_menu =
+                                            Some(FileManagerContextMenu {
+                                                cell_id,
+                                                tab_index,
+                                                target_dir: root_dir.clone(),
+                                                target_file: None,
+                                                position: event.position,
+                                            });
+                                        cx.notify();
+                                    }),
+                                )
+                            })
+                            .children(rendered_rows),
+                    )
+                    .child(
+                        gpui_kit::component::scroll::Scrollbar::vertical(&tree_scroll)
+                            .id(ElementId::Name(format!("fm-tree-vbar-{cell_id}").into()))
+                            .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .v_flex()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .child(header)
+            .when_some(create_prompt_row, |el, row| el.child(row))
+            .child(body_element)
             .into_any_element()
     }
 
@@ -1487,6 +2114,7 @@ impl TilingGridView {
         &mut self,
         cell_id: Uuid,
         pty_id: Uuid,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
@@ -1514,24 +2142,115 @@ impl TilingGridView {
         };
 
         let alive = session.is_alive();
-        let lines = session.snapshot_lines(40);
-        let output_text = if lines.is_empty() {
-            String::from(" ")
-        } else {
-            lines.join("\n")
-        };
+        let current_cwd = session.current_cwd().display().to_string();
+        let git_info = session.git_info();
+        let os_bg = rgb(0xd4d4d8);
+        let os_fg = rgb(0x111318);
+        let path_bg = rgb(0x1d4ed8);
+        let path_fg = rgb(0xf8fafc);
+        let branch_bg = git_info
+            .as_ref()
+            .map(|g| if g.dirty { rgb(0xca8a04) } else { rgb(0x16a34a) });
+        let branch_fg = rgb(0x111318);
+        let styled_lines = session.snapshot_styled_lines(2000);
+        let scroll_handle = self
+            .terminal_scroll_handles
+            .entry(pty_id)
+            .or_insert_with(ScrollHandle::new)
+            .clone();
+        let rev = session.revision();
+        let prev_rev = self.terminal_last_revisions.insert(pty_id, rev);
+        if prev_rev != Some(rev) {
+            scroll_handle.scroll_to_bottom();
+        }
+        let is_focused = focus_handle.is_focused(window);
+        let mut output_text = String::new();
+        let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+        for (line_idx, line) in styled_lines.iter().enumerate() {
+            if line_idx > 0 {
+                output_text.push('\n');
+            }
+            for span in &line.spans {
+                if span.text.is_empty() {
+                    continue;
+                }
+                let start = output_text.len();
+                output_text.push_str(&span.text);
+                let end = output_text.len();
 
-        let pty_ctrl_c = Arc::clone(&session);
-        let pty_clear = Arc::clone(&session);
+                let st = span.style;
+                if st.fg.is_some()
+                    || st.bg.is_some()
+                    || st.bold
+                    || st.dim
+                    || st.italic
+                    || st.underline
+                    || st.inverse
+                {
+                    let (fg_color, bg_color) = if st.inverse {
+                        (
+                            Some(Hsla::from(rgb(st.bg.unwrap_or(0x111318)))),
+                            Some(Hsla::from(rgb(st.fg.unwrap_or(0xe5e7eb)))),
+                        )
+                    } else {
+                        (
+                            st.fg.map(|c| Hsla::from(rgb(c))),
+                            st.bg.map(|c| Hsla::from(rgb(c))),
+                        )
+                    };
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: fg_color,
+                            background_color: bg_color,
+                            font_weight: st.bold.then_some(FontWeight::BOLD),
+                            font_style: st.italic.then_some(FontStyle::Italic),
+                            underline: st.underline.then_some(UnderlineStyle {
+                                thickness: px(1.0),
+                                color: None,
+                                wavy: false,
+                            }),
+                            fade_out: st.dim.then_some(0.35),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+        }
+        let cursor_start = output_text.len();
+        output_text.push(' ');
+        let cursor_end = output_text.len();
+        highlights.push((
+            cursor_start..cursor_end,
+            HighlightStyle {
+                background_color: Some(if is_focused {
+                    Hsla::from(rgb(0xe5e7eb))
+                } else {
+                    hsla(0.0, 0.0, 0.9, 0.30)
+                }),
+                ..Default::default()
+            },
+        ));
+        let terminal_output = StyledText::new(output_text).with_highlights(highlights);
+
         let pty_key = Arc::clone(&session);
+        let pty_tab = Arc::clone(&session);
+        let pty_backtab = Arc::clone(&session);
         let pty_drop = Arc::clone(&session);
         let pty_ext_drop = Arc::clone(&session);
         let focus_click = focus_handle.clone();
+        let scroll_key = scroll_handle.clone();
+        let scroll_tab = scroll_handle.clone();
+        let scroll_backtab = scroll_handle.clone();
+        let hover_btn_color = theme.primary;
+        let hover_btn_bg = theme.background;
+        let pty_dots_group: SharedString = format!("pty-dots-btn-{pty_id}").into();
 
         let controls = div()
             .h_flex()
             .items_center()
             .justify_between()
+            .gap_2()
             .px_2()
             .py_1()
             .border_b_1()
@@ -1541,72 +2260,205 @@ impl TilingGridView {
                 div()
                     .h_flex()
                     .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .child(if alive { "PTY LIVE" } else { "PTY EXITED" })
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .child(
                         div()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("({})", self.state.workspace_root.display())),
-                    ),
+                            .h_flex()
+                            .items_center()
+                            .h(px(20.0))
+                            .px_2()
+                            .bg(os_bg)
+                            .flex_shrink_0()
+                            .child(
+                                svg()
+                                    .path(current_os_icon())
+                                    .size(px(13.0))
+                                    .flex_shrink_0()
+                                    .text_color(os_fg),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .h(px(20.0))
+                            .bg(path_bg)
+                            .flex_shrink_0()
+                            .child(
+                                svg()
+                                    .path(ICON_POWERLINE_ARROW)
+                                    .w(px(8.0))
+                                    .h(px(20.0))
+                                    .flex_shrink_0()
+                                    .text_color(os_bg),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .h(px(20.0))
+                            .px_2()
+                            .min_w_0()
+                            .bg(path_bg)
+                            .child(
+                                svg()
+                                    .path(ICON_FOLDER_OUTLINE)
+                                    .size(px(13.0))
+                                    .flex_shrink_0()
+                                    .text_color(path_fg),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(path_fg)
+                                    .truncate()
+                                    .child(current_cwd),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .h(px(20.0))
+                            .flex_shrink_0()
+                            .when_some(branch_bg, |el, bg_c| el.bg(bg_c))
+                            .child(
+                                svg()
+                                    .path(ICON_POWERLINE_ARROW)
+                                    .w(px(8.0))
+                                    .h(px(20.0))
+                                    .flex_shrink_0()
+                                    .text_color(path_bg),
+                            ),
+                    )
+                    .when_some(git_info, |el, git| {
+                        let b_bg = if git.dirty {
+                            rgb(0xca8a04)
+                        } else {
+                            rgb(0x16a34a)
+                        };
+                        el.child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .h(px(20.0))
+                                .px_2()
+                                .flex_shrink_0()
+                                .bg(b_bg)
+                                .child(
+                                    svg()
+                                        .path(ICON_SOURCE_BRANCH)
+                                        .size(px(13.0))
+                                        .flex_shrink_0()
+                                        .text_color(branch_fg),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(branch_fg)
+                                        .child(git.branch),
+                                ),
+                        )
+                        .child(
+                            svg()
+                                .path(ICON_POWERLINE_ARROW)
+                                .w(px(8.0))
+                                .h(px(20.0))
+                                .flex_shrink_0()
+                                .text_color(b_bg),
+                        )
+                    }),
             )
             .child(
                 div()
                     .h_flex()
                     .items_center()
                     .gap_1()
+                    .flex_shrink_0()
+                    .when(!alive, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .px_1()
+                                .child("EXITED"),
+                        )
+                    })
                     .child(
-                        Button::new(ElementId::Name(format!("pty-ctrlc-{pty_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label("Ctrl+C")
-                            .on_click(move |_, _, _| {
-                                let _ = pty_ctrl_c.write_bytes(&[0x03]);
-                            }),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("pty-clear-{pty_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label(t(self.state.locale, TextKey::BtnClear))
-                            .on_click(move |_, _, _| {
-                                pty_clear.clear();
-                            }),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("pty-restart-{pty_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label(t(self.state.locale, TextKey::BtnRestart))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let _ = this
-                                    .state
-                                    .pty_manager
-                                    .restart(pty_id, &this.state.workspace_root);
-                                this.status_message = "Terminal PTY reiniciada".into();
-                                cx.notify();
-                            })),
+                        div()
+                            .id(ElementId::Name(pty_dots_group.clone()))
+                            .group(pty_dots_group.clone())
+                            .px_1()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .hover(move |s| s.bg(hover_btn_bg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.file_manager_context_menu = None;
+                                    this.file_manager_options_menu = None;
+                                    this.terminal_options_menu = Some(TerminalOptionsMenu {
+                                        pty_id,
+                                        position: event.position,
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .path(ICON_DOTS_VERTICAL)
+                                    .size(px(15.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.muted_foreground)
+                                    .group_hover(pty_dots_group, move |s| {
+                                        s.text_color(hover_btn_color)
+                                    }),
+                            ),
                     ),
             );
 
         let screen = div()
             .id(ElementId::Name(format!("pty-screen-{pty_id}").into()))
+            .key_context("ForjaTerminal")
             .track_focus(&focus_handle)
-            .flex_1()
+            .track_scroll(&scroll_handle)
+            .restrict_scroll_to_axis()
+            .v_flex()
             .size_full()
+            .min_h_0()
             .p_3()
             .bg(rgb(0x111318))
             .text_color(rgb(0xe5e7eb))
             .font_family("Menlo")
             .text_xs()
-            .overflow_hidden()
+            .overflow_y_scroll()
             .cursor_text()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 window.focus(&focus_click, cx);
             })
-            .on_key_down(move |event, _, _| {
+            .on_action(move |_: &TerminalTabAction, _, cx| {
+                let _ = pty_tab.write_bytes(b"\t");
+                scroll_tab.scroll_to_bottom();
+                cx.stop_propagation();
+            })
+            .on_action(move |_: &TerminalBacktabAction, _, cx| {
+                let _ = pty_backtab.write_bytes(b"\x1b[Z");
+                scroll_backtab.scroll_to_bottom();
+                cx.stop_propagation();
+            })
+            .on_key_down(move |event, _, cx| {
                 if let Some(bytes) = keystroke_to_pty_bytes(&event.keystroke) {
                     let _ = pty_key.write_bytes(&bytes);
+                    scroll_key.scroll_to_bottom();
+                    cx.stop_propagation();
                 }
             })
             .on_drop(cx.listener(move |this, dragged: &DraggedFile, _, cx| {
@@ -1629,7 +2481,7 @@ impl TilingGridView {
                 this.status_message = "Ruta inyectada en terminal".into();
                 cx.notify();
             }))
-            .child(output_text);
+            .child(div().w_full().child(terminal_output));
 
         div()
             .v_flex()
@@ -1637,7 +2489,19 @@ impl TilingGridView {
             .size_full()
             .min_h_0()
             .child(controls)
-            .child(screen)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .size_full()
+                    .min_h_0()
+                    .child(screen)
+                    .child(
+                        gpui_kit::component::scroll::Scrollbar::vertical(&scroll_handle)
+                            .id(ElementId::Name(format!("pty-vbar-{pty_id}").into()))
+                            .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -2680,577 +3544,701 @@ impl TilingGridView {
                 .insert(cell_id, GitPanelState::new(window, cx));
         }
 
-        let snap = match inspect_repo(&self.state.workspace_root, 35) {
-            Ok(s) => s,
-            Err(err) => {
-                return div()
-                    .v_flex()
-                    .flex_1()
-                    .size_full()
-                    .p_4()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(theme.danger)
-                    .child(format!("Error Git: {err}"))
-                    .into_any_element();
-            }
-        };
-
-        let non_head_branches: Vec<String> = snap
-            .branches
+        let workspace_folders = self
+            .state
+            .workspace_folders
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut repos: Vec<(String, PathBuf, forja_tools::GitRepoSnapshot)> = workspace_folders
             .iter()
-            .filter(|b| !b.is_head)
-            .map(|b| b.name.clone())
+            .filter_map(|(label, path)| {
+                inspect_repo(path, 40)
+                    .ok()
+                    .map(|snap| (label.clone(), path.clone(), snap))
+            })
             .collect();
+        if repos.is_empty()
+            && let Ok(snap) = inspect_repo(&self.state.workspace_root, 40)
+        {
+            repos.push((
+                self.state.workspace_name.clone(),
+                self.state.workspace_root.clone(),
+                snap,
+            ));
+        }
+
+        if repos.is_empty() {
+            return div()
+                .v_flex()
+                .flex_1()
+                .size_full()
+                .p_4()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("No se encontraron repositorios Git en las carpetas del workspace.")
+                .into_any_element();
+        }
+
+        let active_idx = {
+            let sel_path = self
+                .git_panels
+                .get(&cell_id)
+                .and_then(|p| p.selected_repo_path.as_ref());
+            sel_path
+                .and_then(|p| repos.iter().position(|(_, rp, _)| rp == p))
+                .unwrap_or(0)
+        };
+        let (_, active_repo_path, snap) = repos[active_idx].clone();
+
+        let active_commit_id_pre = self
+            .git_panels
+            .get(&cell_id)
+            .and_then(|p| p.selected_commit_id.clone());
+        let commit_changed_files = active_commit_id_pre
+            .as_deref()
+            .and_then(|oid| commit_files(&active_repo_path, oid).ok())
+            .unwrap_or_default();
 
         if let Some(panel) = self.git_panels.get_mut(&cell_id) {
+            if panel.selected_repo_path.as_ref() != Some(&active_repo_path) {
+                panel.selected_repo_path = Some(active_repo_path.clone());
+            }
             if panel.selected_file.is_none() {
-                if let Some(first) = snap.staged.first() {
+                if active_commit_id_pre.is_some() {
+                    if let Some(first) = commit_changed_files.first() {
+                        panel.selected_file = Some((first.path.clone(), false));
+                    }
+                } else if let Some(first) = snap.staged.first() {
                     panel.selected_file = Some((first.path.clone(), true));
                 } else if let Some(first) = snap.unstaged.first() {
                     panel.selected_file = Some((first.path.clone(), false));
                 }
-            }
-            if panel
-                .selected_squash_branch
-                .as_ref()
-                .is_none_or(|b| !non_head_branches.contains(b))
-            {
-                panel.selected_squash_branch = non_head_branches.first().cloned();
             }
         }
 
         let Some(panel) = self.git_panels.get(&cell_id) else {
             return div().into_any_element();
         };
+        let selected_commit_id = panel.selected_commit_id.clone();
         let selected_file = panel.selected_file.clone();
-        let selected_squash = panel.selected_squash_branch.clone();
+        let creating_branch_repo = panel.creating_branch_repo.clone();
+        let branch_input = panel.branch_input.clone();
         let commit_input = panel.commit_input.clone();
         let commit_for_btn = commit_input.clone();
         let commit_for_squash = commit_input.clone();
         let last_error = panel.last_error.clone();
+        let board_scroll = panel.board_scroll.clone();
+        let repos_scroll = panel.repos_scroll.clone();
+        let commits_scroll = panel.commits_scroll.clone();
+        let files_scroll = panel.files_scroll.clone();
+        let diff_scroll = panel.diff_scroll.clone();
+        let repo_for_commit = active_repo_path.clone();
 
-        let squash_label = selected_squash
-            .clone()
-            .unwrap_or_else(|| "sin rama".to_string());
-        let non_head_for_cycle = non_head_branches.clone();
-        let squash_branch_for_merge = selected_squash.clone();
-
-        let top_bar = div()
-            .h_flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.secondary)
-            .child(
+        // Columna 1: Repositorios y sus ramas debajo
+        let mut repo_tree_items: Vec<AnyElement> = Vec::new();
+        for (r_idx, (r_label, r_path, r_snap)) in repos.iter().enumerate() {
+            let is_active_repo = r_idx == active_idx;
+            let r_path_click = r_path.clone();
+            repo_tree_items.push(
                 div()
+                    .id(ElementId::Name(format!("git-repo-{cell_id}-{r_idx}").into()))
                     .h_flex()
                     .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.primary)
-                            .child(format!("⎇ {}", snap.current_branch)),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("git-refresh-{cell_id}").into()))
-                            .xsmall()
-                            .outline()
-                            .label("↻ Refresh")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(p) = this.git_panels.get_mut(&cell_id) {
-                                    p.last_error = None;
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("git-stage-all-{cell_id}").into()))
-                            .xsmall()
-                            .outline()
-                            .label("+ Stage All")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                match stage_all(&this.state.workspace_root) {
-                                    Ok(()) => {
-                                        this.status_message = "Todos los cambios en staging".into();
-                                        if let Some(p) = this.git_panels.get_mut(&cell_id) {
-                                            p.last_error = None;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        if let Some(p) = this.git_panels.get_mut(&cell_id) {
-                                            p.last_error = Some(err.to_string());
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new(ElementId::Name(format!("git-squash-pick-{cell_id}").into()))
-                            .xsmall()
-                            .outline()
-                            .label(format!("Origen: {squash_label}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(p) = this.git_panels.get_mut(&cell_id)
-                                    && !non_head_for_cycle.is_empty()
-                                {
-                                    let cur_idx = p
-                                        .selected_squash_branch
-                                        .as_ref()
-                                        .and_then(|cur| {
-                                            non_head_for_cycle.iter().position(|b| b == cur)
-                                        })
-                                        .unwrap_or(0);
-                                    let next_idx = (cur_idx + 1) % non_head_for_cycle.len();
-                                    p.selected_squash_branch =
-                                        Some(non_head_for_cycle[next_idx].clone());
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("git-squash-go-{cell_id}").into()))
-                            .xsmall()
-                            .primary()
-                            .label("Squash & Merge")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let Some(src_branch) = squash_branch_for_merge.clone() else {
-                                    if let Some(p) = this.git_panels.get_mut(&cell_id) {
-                                        p.last_error =
-                                            Some("No hay rama origen seleccionada".into());
-                                    }
-                                    cx.notify();
-                                    return;
-                                };
-                                let raw_msg = commit_for_squash.read(cx).value().to_string();
-                                let msg = if raw_msg.trim().is_empty() {
-                                    format!("Squash & Merge {src_branch}")
-                                } else {
-                                    raw_msg
-                                };
-                                match squash_and_merge(&this.state.workspace_root, &src_branch, &msg)
-                                {
-                                    Ok(oid) => {
-                                        commit_for_squash.update(cx, |st, cx| {
-                                            st.set_value("", window, cx);
-                                        });
-                                        this.status_message = format!(
-                                            "Squash & Merge listo ({})",
-                                            &oid[..7.min(oid.len())]
-                                        );
-                                        if let Some(p) = this.git_panels.get_mut(&cell_id) {
-                                            p.last_error = None;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        if let Some(p) = this.git_panels.get_mut(&cell_id) {
-                                            p.last_error = Some(err.to_string());
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            );
-
-        let staged_rows: Vec<AnyElement> = snap
-            .staged
-            .iter()
-            .enumerate()
-            .map(|(idx, ch)| {
-                let path = ch.path.clone();
-                let path_unstage = ch.path.clone();
-                let is_sel = selected_file.as_ref() == Some(&(ch.path.clone(), true));
-                let bg = if is_sel {
-                    theme.secondary
-                } else {
-                    theme.transparent
-                };
-                div()
-                    .id(ElementId::Name(format!("git-staged-{cell_id}-{idx}").into()))
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
                     .gap_1()
                     .px_2()
                     .py_1()
                     .rounded(px(4.0))
-                    .bg(bg)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.git_panels.get_mut(&cell_id) {
-                            p.selected_file = Some((path.clone(), true));
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(Hsla::from(rgb(0x22c55e)))
-                                    .child(ch.status.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .truncate()
-                                    .child(ch.path.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(ElementId::Name(format!("git-unstage-btn-{cell_id}-{idx}").into()))
-                            .px_1()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Err(err) = unstage_file(&this.state.workspace_root, &path_unstage)
-                                    && let Some(p) = this.git_panels.get_mut(&cell_id)
-                                {
-                                    p.last_error = Some(err.to_string());
-                                }
-                                cx.notify();
-                            }))
-                            .child("-"),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        let unstaged_rows: Vec<AnyElement> = snap
-            .unstaged
-            .iter()
-            .enumerate()
-            .map(|(idx, ch)| {
-                let path = ch.path.clone();
-                let path_stage = ch.path.clone();
-                let is_sel = selected_file.as_ref() == Some(&(ch.path.clone(), false));
-                let bg = if is_sel {
-                    theme.secondary
-                } else {
-                    theme.transparent
-                };
-                div()
-                    .id(ElementId::Name(format!("git-unstaged-{cell_id}-{idx}").into()))
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(4.0))
-                    .bg(bg)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.git_panels.get_mut(&cell_id) {
-                            p.selected_file = Some((path.clone(), false));
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme.warning)
-                                    .child(ch.status.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .truncate()
-                                    .child(ch.path.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(ElementId::Name(format!("git-stage-btn-{cell_id}-{idx}").into()))
-                            .px_1()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Err(err) = stage_file(&this.state.workspace_root, &path_stage)
-                                    && let Some(p) = this.git_panels.get_mut(&cell_id)
-                                {
-                                    p.last_error = Some(err.to_string());
-                                }
-                                cx.notify();
-                            }))
-                            .child("+"),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        let left_panel = div()
-            .v_flex()
-            .w(px(260.0))
-            .min_w(px(220.0))
-            .h_full()
-            .border_r_1()
-            .border_color(theme.border)
-            .bg(theme.background)
-            .child(
-                div()
-                    .id(ElementId::Name(format!("git-changes-scroll-{cell_id}").into()))
-                    .v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Staged ({})", snap.staged.len())),
-                    )
-                    .children(staged_rows)
-                    .child(
-                        div()
-                            .pt_2()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Unstaged ({})", snap.unstaged.len())),
-                    )
-                    .children(unstaged_rows),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .gap_1()
-                    .p_2()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary)
-                    .when_some(last_error, |el, err| {
-                        el.child(div().text_xs().text_color(theme.danger).child(err))
-                    })
-                    .child(Input::new(&commit_input))
-                    .child(
-                        Button::new(ElementId::Name(format!("git-commit-{cell_id}").into()))
-                            .small()
-                            .primary()
-                            .label("Commit Staged")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let msg = commit_for_btn.read(cx).value().to_string();
-                                match commit_staged(&this.state.workspace_root, &msg) {
-                                    Ok(oid) => {
-                                        commit_for_btn.update(cx, |st, cx| {
-                                            st.set_value("", window, cx);
-                                        });
-                                        this.status_message = format!(
-                                            "Commit creado ({})",
-                                            &oid[..7.min(oid.len())]
-                                        );
-                                        if let Some(p) = this.git_panels.get_mut(&cell_id) {
-                                            p.last_error = None;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        if let Some(p) = this.git_panels.get_mut(&cell_id) {
-                                            p.last_error = Some(err.to_string());
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            );
-
-        let (diff_header, diff_text) = match &selected_file {
-            Some((path, is_staged)) => {
-                let text = file_diff(&self.state.workspace_root, path, *is_staged)
-                    .unwrap_or_else(|err| format!("Error leyendo diff: {err}"));
-                let label = if *is_staged {
-                    format!("{path} (staged)")
-                } else {
-                    format!("{path} (working tree)")
-                };
-                (label, text)
-            }
-            None => (
-                "Sin archivo seleccionado".into(),
-                "Selecciona un archivo en Staged o Unstaged para ver su diff.".into(),
-            ),
-        };
-
-        let diff_lines: Vec<AnyElement> = diff_text
-            .lines()
-            .map(|line| {
-                let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
-                    (Hsla::from(rgb(0x14532d)), Hsla::from(rgb(0xbbf7d0)))
-                } else if line.starts_with('-') && !line.starts_with("---") {
-                    (Hsla::from(rgb(0x7f1d1d)), Hsla::from(rgb(0xfecaca)))
-                } else if line.starts_with("@@") {
-                    (theme.transparent, Hsla::from(rgb(0x60a5fa)))
-                } else {
-                    (theme.transparent, Hsla::from(rgb(0xd1d5db)))
-                };
-                div()
-                    .w_full()
-                    .px_2()
-                    .bg(bg)
-                    .text_xs()
-                    .text_color(fg)
-                    .child(line.to_string())
-                    .into_any_element()
-            })
-            .collect();
-
-        let center_panel = div()
-            .v_flex()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(diff_header),
-            )
-            .child(
-                div()
-                    .id(ElementId::Name(format!("git-diff-scroll-{cell_id}").into()))
-                    .v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .bg(rgb(0x111318))
-                    .py_1()
-                    .children(diff_lines),
-            );
-
-        let branch_rows: Vec<AnyElement> = snap
-            .branches
-            .iter()
-            .enumerate()
-            .map(|(idx, br)| {
-                let b_checkout = br.name.clone();
-                let b_squash = br.name.clone();
-                let is_head = br.is_head;
-                div()
-                    .id(ElementId::Name(format!("git-branch-{cell_id}-{idx}").into()))
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(4.0))
-                    .bg(if is_head {
+                    .bg(if is_active_repo {
                         theme.secondary
                     } else {
                         theme.transparent
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !is_head {
-                            match checkout_branch(&this.state.workspace_root, &b_checkout) {
-                                Ok(()) => {
-                                    this.status_message = format!("Rama activa: {b_checkout}");
-                                    if let Some(p) = this.git_panels.get_mut(&cell_id) {
-                                        p.last_error = None;
+                        if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                            p.selected_repo_path = Some(r_path_click.clone());
+                            p.selected_commit_id = None;
+                            p.selected_file = None;
+                            p.last_error = None;
+                        }
+                        cx.notify();
+                    }))
+                    .child({
+                        let repo_color = if is_active_repo {
+                            theme.primary
+                        } else {
+                            theme.foreground
+                        };
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                svg()
+                                    .path(ICON_FOLDER_OUTLINE)
+                                    .size(px(14.0))
+                                    .flex_shrink_0()
+                                    .text_color(repo_color),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(repo_color)
+                                    .truncate()
+                                    .child(r_label.clone()),
+                            )
+                    })
+                    .into_any_element(),
+            );
+
+            let hover_action_color = theme.primary;
+            let hover_action_bg = theme.secondary;
+            let r_path_new_br = r_path.clone();
+            let r_path_pull = r_path.clone();
+            let r_path_push = r_path.clone();
+            let r_label_pull = r_label.clone();
+            let r_label_push = r_label.clone();
+            let branch_input_toggle = branch_input.clone();
+
+            repo_tree_items.push(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .pl_4()
+                    .pr_2()
+                    .py_0p5()
+                    .child({
+                        let new_br_group: SharedString =
+                            format!("git-repo-new-branch-{cell_id}-{r_idx}").into();
+                        div()
+                            .id(ElementId::Name(new_br_group.clone()))
+                            .group(new_br_group.clone())
+                            .px_1()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .hover(move |s| s.bg(hover_action_bg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                    p.selected_repo_path = Some(r_path_new_br.clone());
+                                    if p.creating_branch_repo.as_ref() == Some(&r_path_new_br) {
+                                        p.creating_branch_repo = None;
+                                    } else {
+                                        p.creating_branch_repo = Some(r_path_new_br.clone());
+                                        branch_input_toggle.update(cx, |st, cx| {
+                                            st.set_value("", window, cx);
+                                        });
                                     }
+                                    p.last_error = None;
                                 }
-                                Err(err) => {
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .path(ICON_SOURCE_BRANCH_PLUS)
+                                    .size(px(14.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.muted_foreground)
+                                    .group_hover(new_br_group, move |s| {
+                                        s.text_color(hover_action_color)
+                                    }),
+                            )
+                    })
+                    .child({
+                        let pull_group: SharedString =
+                            format!("git-repo-pull-{cell_id}-{r_idx}").into();
+                        div()
+                            .id(ElementId::Name(pull_group.clone()))
+                            .group(pull_group.clone())
+                            .px_1()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .hover(move |s| s.bg(hover_action_bg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.status_message = format!("Pull en {r_label_pull}...");
+                                if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                    p.selected_repo_path = Some(r_path_pull.clone());
+                                    p.last_error = None;
+                                }
+                                let repo_bg = r_path_pull.clone();
+                                let label_done = r_label_pull.clone();
+                                let task = cx
+                                    .background_executor()
+                                    .spawn(async move { pull_repo(&repo_bg) });
+                                cx.spawn_in(window, async move |view, cx| {
+                                    let res = task.await;
+                                    let _ = view.update_in(cx, |this, _, cx| {
+                                        match res {
+                                            Ok(msg) => {
+                                                this.status_message =
+                                                    format!("Pull ({label_done}): {msg}");
+                                                if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                                    p.last_error = None;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                                    p.last_error = Some(err.to_string());
+                                                }
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .path(ICON_TRAY_ARROW_DOWN)
+                                    .size(px(14.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.muted_foreground)
+                                    .group_hover(pull_group, move |s| {
+                                        s.text_color(hover_action_color)
+                                    }),
+                            )
+                    })
+                    .child({
+                        let push_group: SharedString =
+                            format!("git-repo-push-{cell_id}-{r_idx}").into();
+                        div()
+                            .id(ElementId::Name(push_group.clone()))
+                            .group(push_group.clone())
+                            .px_1()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .hover(move |s| s.bg(hover_action_bg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.status_message = format!("Push en {r_label_push}...");
+                                if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                    p.selected_repo_path = Some(r_path_push.clone());
+                                    p.last_error = None;
+                                }
+                                let repo_bg = r_path_push.clone();
+                                let label_done = r_label_push.clone();
+                                let task = cx
+                                    .background_executor()
+                                    .spawn(async move { push_repo(&repo_bg) });
+                                cx.spawn_in(window, async move |view, cx| {
+                                    let res = task.await;
+                                    let _ = view.update_in(cx, |this, _, cx| {
+                                        match res {
+                                            Ok(msg) => {
+                                                this.status_message =
+                                                    format!("Push ({label_done}): {msg}");
+                                                if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                                    p.last_error = None;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                                    p.last_error = Some(err.to_string());
+                                                }
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .path(ICON_TRAY_ARROW_UP)
+                                    .size(px(14.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.muted_foreground)
+                                    .group_hover(push_group, move |s| {
+                                        s.text_color(hover_action_color)
+                                    }),
+                            )
+                    })
+                    .into_any_element(),
+            );
+
+            if creating_branch_repo.as_ref() == Some(r_path) {
+                let r_path_create = r_path.clone();
+                let branch_input_confirm = branch_input.clone();
+                repo_tree_items.push(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .pl_4()
+                        .pr_2()
+                        .py_1()
+                        .child(div().flex_1().min_w_0().child(Input::new(&branch_input)))
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("git-repo-create-br-ok-{cell_id}-{r_idx}").into(),
+                                ))
+                                .px_1()
+                                .py_0p5()
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .text_color(theme.primary)
+                                .hover(move |s| s.bg(hover_action_bg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let name = branch_input_confirm.read(cx).value().to_string();
+                                    match create_branch(&r_path_create, &name) {
+                                        Ok(()) => {
+                                            let trimmed = name.trim().to_string();
+                                            branch_input_confirm.update(cx, |st, cx| {
+                                                st.set_value("", window, cx);
+                                            });
+                                            this.status_message =
+                                                format!("Rama creada: {trimmed}");
+                                            if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                                p.creating_branch_repo = None;
+                                                p.selected_commit_id = None;
+                                                p.selected_file = None;
+                                                p.last_error = None;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                                p.last_error = Some(err.to_string());
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("✓"),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("git-repo-create-br-cancel-{cell_id}-{r_idx}").into(),
+                                ))
+                                .px_1()
+                                .py_0p5()
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .hover(move |s| s.bg(hover_action_bg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(p) = this.git_panels.get_mut(&cell_id) {
-                                        p.last_error = Some(err.to_string());
+                                        p.creating_branch_repo = None;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        )
+                        .into_any_element(),
+                );
+            }
+
+            for (b_idx, br) in r_snap.branches.iter().enumerate() {
+                let r_path_br = r_path.clone();
+                let r_path_sq = r_path.clone();
+                let b_checkout = br.name.clone();
+                let b_squash = br.name.clone();
+                let is_head = br.is_head;
+                repo_tree_items.push(
+                    div()
+                        .id(ElementId::Name(
+                            format!("git-br-{cell_id}-{r_idx}-{b_idx}").into(),
+                        ))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .pl_4()
+                        .pr_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                p.selected_repo_path = Some(r_path_br.clone());
+                                p.selected_commit_id = None;
+                                p.selected_file = None;
+                            }
+                            if !is_head {
+                                match checkout_branch(&r_path_br, &b_checkout) {
+                                    Ok(()) => {
+                                        this.status_message = format!("Rama activa: {b_checkout}");
+                                        if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                            p.last_error = None;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                            p.last_error = Some(err.to_string());
+                                        }
                                     }
                                 }
                             }
                             cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if is_head {
+                        }))
+                        .child({
+                            let branch_color = if is_head && is_active_repo {
                                 theme.primary
                             } else {
-                                theme.foreground
-                            })
-                            .truncate()
-                            .child(if is_head {
-                                format!("* {}", br.name)
-                            } else {
-                                br.name.clone()
-                            }),
-                    )
-                    .when(!is_head, |el| {
-                        el.child(
+                                theme.muted_foreground
+                            };
                             div()
-                                .id(ElementId::Name(
-                                    format!("git-branch-sq-{cell_id}-{idx}").into(),
-                                ))
-                                .px_1()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(p) = this.git_panels.get_mut(&cell_id) {
-                                        p.selected_squash_branch = Some(b_squash.clone());
-                                    }
-                                    cx.notify();
-                                }))
-                                .child("S"),
-                        )
-                    })
-                    .into_any_element()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .flex_1()
+                                .when(is_head, |el| {
+                                    el.child(
+                                        svg()
+                                            .path(ICON_CHEVRON_RIGHT)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(branch_color),
+                                    )
+                                })
+                                .when(!is_head, |el| {
+                                    el.child(div().w(px(14.0)).flex_shrink_0())
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(branch_color)
+                                        .truncate()
+                                        .child(br.name.clone()),
+                                )
+                        })
+                        .when(!is_head, |el| {
+                            let hover_color = theme.primary;
+                            let hover_bg = theme.secondary;
+                            let target_branch = r_snap.current_branch.clone();
+                            let repo_name_sq = r_label.clone();
+                            let commit_sq = commit_for_squash.clone();
+                            let sq_group: SharedString =
+                                format!("git-br-sq-{cell_id}-{r_idx}-{b_idx}").into();
+                            el.child(
+                                div()
+                                    .id(ElementId::Name(sq_group.clone()))
+                                    .group(sq_group.clone())
+                                    .px_1()
+                                    .py_0p5()
+                                    .rounded(px(4.0))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        let yes_label = if this.state.locale == Locale::Es {
+                                            "Sí"
+                                        } else {
+                                            "Yes"
+                                        };
+                                        let title = format!(
+                                            "Squash & Merge '{b_squash}' → '{target_branch}'?"
+                                        );
+                                        let detail = format!(
+                                            "Todos los commits de '{b_squash}' se combinarán en un único commit sobre '{target_branch}' en {repo_name_sq}."
+                                        );
+                                        let answer_rx = window.prompt(
+                                            PromptLevel::Info,
+                                            &title,
+                                            Some(&detail),
+                                            &[PromptButton::ok(yes_label), PromptButton::cancel("No")],
+                                            cx,
+                                        );
+                                        let repo_exec = r_path_sq.clone();
+                                        let branch_exec = b_squash.clone();
+                                        let commit_exec = commit_sq.clone();
+                                        cx.spawn_in(window, async move |view, cx| {
+                                            if let Ok(0) = answer_rx.await {
+                                                let _ = view.update_in(cx, |this, window, cx| {
+                                                    let raw_msg =
+                                                        commit_exec.read(cx).value().to_string();
+                                                    let msg = if raw_msg.trim().is_empty() {
+                                                        format!("Squash & Merge {branch_exec}")
+                                                    } else {
+                                                        raw_msg
+                                                    };
+                                                    match squash_and_merge(
+                                                        &repo_exec,
+                                                        &branch_exec,
+                                                        &msg,
+                                                    ) {
+                                                        Ok(oid) => {
+                                                            commit_exec.update(cx, |st, cx| {
+                                                                st.set_value("", window, cx);
+                                                            });
+                                                            this.status_message = format!(
+                                                                "Squash & Merge listo ({})",
+                                                                &oid[..7.min(oid.len())]
+                                                            );
+                                                            if let Some(p) =
+                                                                this.git_panels.get_mut(&cell_id)
+                                                            {
+                                                                p.selected_repo_path =
+                                                                    Some(repo_exec.clone());
+                                                                p.selected_commit_id = None;
+                                                                p.selected_file = None;
+                                                                p.last_error = None;
+                                                            }
+                                                        }
+                                                        Err(err) => {
+                                                            if let Some(p) =
+                                                                this.git_panels.get_mut(&cell_id)
+                                                            {
+                                                                p.last_error =
+                                                                    Some(err.to_string());
+                                                            }
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_SOURCE_MERGE)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme.muted_foreground)
+                                            .group_hover(sq_group, move |s| {
+                                                s.text_color(hover_color)
+                                            }),
+                                    ),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let col1_repos = div()
+            .v_flex()
+            .w(px(210.0))
+            .min_w(px(170.0))
+            .flex_shrink_0()
+            .h_full()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Repositorios ({})", repos.len())),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .size_full()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("git-repos-scroll-{cell_id}").into()))
+                            .track_scroll(&repos_scroll)
+                            .restrict_scroll_to_axis()
+                            .v_flex()
+                            .size_full()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_1()
+                            .gap_1()
+                            .children(repo_tree_items),
+                    )
+                    .child(
+                        gpui_kit::component::scroll::Scrollbar::vertical(&repos_scroll)
+                            .id(ElementId::Name(format!("git-repos-vbar-{cell_id}").into()))
+                            .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                    ),
+            );
+
+        // Columna 2: Historial de commits (con fila inicial de cambios sin confirmar)
+        let working_selected = selected_commit_id.is_none();
+        let total_working = snap.staged.len() + snap.unstaged.len();
+        let working_row = div()
+            .id(ElementId::Name(format!("git-working-{cell_id}").into()))
+            .v_flex()
+            .px_2()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(if working_selected {
+                theme.secondary
+            } else {
+                theme.transparent
             })
-            .collect();
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                    p.selected_commit_id = None;
+                    p.selected_file = None;
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.primary)
+                    .child(format!("Cambios locales ({total_working})")),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "{} staged · {} unstaged",
+                        snap.staged.len(),
+                        snap.unstaged.len()
+                    )),
+            );
 
         let commit_rows: Vec<AnyElement> = snap
             .commits
             .iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(idx, c)| {
+                let cid = c.id.clone();
+                let repo_for_commit_files = active_repo_path.clone();
+                let is_sel = selected_commit_id.as_deref() == Some(c.id.as_str());
                 div()
+                    .id(ElementId::Name(format!("git-commit-row-{cell_id}-{idx}").into()))
                     .v_flex()
                     .px_2()
                     .py_1()
                     .border_b_1()
                     .border_color(theme.border)
+                    .bg(if is_sel {
+                        theme.secondary
+                    } else {
+                        theme.transparent
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let first_file = commit_files(&repo_for_commit_files, &cid)
+                            .ok()
+                            .and_then(|files| files.into_iter().next())
+                            .map(|f| (f.path, false));
+                        if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                            p.selected_commit_id = Some(cid.clone());
+                            p.selected_file = first_file;
+                        }
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .h_flex()
@@ -3283,63 +4271,580 @@ impl TilingGridView {
             })
             .collect();
 
-        let right_panel = div()
+        let col2_commits = div()
             .v_flex()
-            .w(px(250.0))
-            .min_w(px(210.0))
+            .w(px(240.0))
+            .min_w(px(200.0))
+            .flex_shrink_0()
             .h_full()
-            .border_l_1()
+            .border_r_1()
             .border_color(theme.border)
             .bg(theme.background)
             .child(
                 div()
-                    .v_flex()
-                    .p_2()
-                    .gap_1()
+                    .px_2()
+                    .py_1()
                     .border_b_1()
                     .border_color(theme.border)
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Commits ({})", snap.commits.len())),
+            )
+            .child(working_row)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .size_full()
+                    .min_h_0()
                     .child(
                         div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Ramas ({})", snap.branches.len())),
+                            .id(ElementId::Name(format!("git-commits-scroll-{cell_id}").into()))
+                            .track_scroll(&commits_scroll)
+                            .restrict_scroll_to_axis()
+                            .v_flex()
+                            .size_full()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(commit_rows),
                     )
-                    .children(branch_rows),
+                    .child(
+                        gpui_kit::component::scroll::Scrollbar::vertical(&commits_scroll)
+                            .id(ElementId::Name(format!("git-commits-vbar-{cell_id}").into()))
+                            .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                    ),
+            );
+
+        // Columna 3: Staged / Unstaged (o archivos del commit seleccionado)
+        let col3_files: AnyElement = if let Some(commit_oid) = &selected_commit_id {
+            let short_oid: String = commit_oid.chars().take(7).collect();
+            let file_rows: Vec<AnyElement> = commit_changed_files
+                .iter()
+                .enumerate()
+                .map(|(idx, ch)| {
+                    let path = ch.path.clone();
+                    let is_sel = selected_file.as_ref().is_some_and(|(p, _)| p == &ch.path);
+                    div()
+                        .id(ElementId::Name(format!("git-cfile-{cell_id}-{idx}").into()))
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .bg(if is_sel {
+                            theme.secondary
+                        } else {
+                            theme.transparent
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                p.selected_file = Some((path.clone(), false));
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            svg()
+                                .path(git_status_icon_path(&ch.status))
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(git_status_color(&ch.status)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(ch.path.clone()),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .v_flex()
+                .w(px(240.0))
+                .min_w(px(200.0))
+                .flex_shrink_0()
+                .h_full()
+                .border_r_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "Cambios {short_oid} ({})",
+                            commit_changed_files.len()
+                        )),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .size_full()
+                        .min_h_0()
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("git-cfiles-scroll-{cell_id}").into()))
+                                .track_scroll(&files_scroll)
+                                .restrict_scroll_to_axis()
+                                .v_flex()
+                                .size_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p_2()
+                                .gap_1()
+                                .children(file_rows),
+                        )
+                        .child(
+                            gpui_kit::component::scroll::Scrollbar::vertical(&files_scroll)
+                                .id(ElementId::Name(
+                                    format!("git-cfiles-vbar-{cell_id}").into(),
+                                ))
+                                .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let staged_rows: Vec<AnyElement> = snap
+                .staged
+                .iter()
+                .enumerate()
+                .map(|(idx, ch)| {
+                    let path = ch.path.clone();
+                    let path_unstage = ch.path.clone();
+                    let repo_unstage = active_repo_path.clone();
+                    let is_sel = selected_file.as_ref() == Some(&(ch.path.clone(), true));
+                    div()
+                        .id(ElementId::Name(format!("git-staged-{cell_id}-{idx}").into()))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .bg(if is_sel {
+                            theme.secondary
+                        } else {
+                            theme.transparent
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                p.selected_file = Some((path.clone(), true));
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    svg()
+                                        .path(git_status_icon_path(&ch.status))
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(git_status_color(&ch.status)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(ch.path.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("git-unstage-btn-{cell_id}-{idx}").into(),
+                                ))
+                                .px_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Err(err) = unstage_file(&repo_unstage, &path_unstage)
+                                        && let Some(p) = this.git_panels.get_mut(&cell_id)
+                                    {
+                                        p.last_error = Some(err.to_string());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("-"),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            let unstaged_rows: Vec<AnyElement> = snap
+                .unstaged
+                .iter()
+                .enumerate()
+                .map(|(idx, ch)| {
+                    let path = ch.path.clone();
+                    let path_stage = ch.path.clone();
+                    let repo_stage = active_repo_path.clone();
+                    let is_sel = selected_file.as_ref() == Some(&(ch.path.clone(), false));
+                    div()
+                        .id(ElementId::Name(format!("git-unstaged-{cell_id}-{idx}").into()))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .bg(if is_sel {
+                            theme.secondary
+                        } else {
+                            theme.transparent
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                p.selected_file = Some((path.clone(), false));
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    svg()
+                                        .path(git_status_icon_path(&ch.status))
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(git_status_color(&ch.status)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(ch.path.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("git-stage-btn-{cell_id}-{idx}").into(),
+                                ))
+                                .px_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Err(err) = stage_file(&repo_stage, &path_stage)
+                                        && let Some(p) = this.git_panels.get_mut(&cell_id)
+                                    {
+                                        p.last_error = Some(err.to_string());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("+"),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .v_flex()
+                .w(px(240.0))
+                .min_w(px(200.0))
+                .flex_shrink_0()
+                .h_full()
+                .border_r_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .size_full()
+                        .min_h_0()
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("git-changes-scroll-{cell_id}").into()))
+                                .track_scroll(&files_scroll)
+                                .restrict_scroll_to_axis()
+                                .v_flex()
+                                .size_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p_2()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("Staged ({})", snap.staged.len())),
+                                )
+                                .children(staged_rows)
+                                .child(
+                                    div()
+                                        .pt_2()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("Unstaged ({})", snap.unstaged.len())),
+                                )
+                                .children(unstaged_rows),
+                        )
+                        .child(
+                            gpui_kit::component::scroll::Scrollbar::vertical(&files_scroll)
+                                .id(ElementId::Name(
+                                    format!("git-changes-vbar-{cell_id}").into(),
+                                ))
+                                .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                        ),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .p_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .when_some(last_error, |el, err| {
+                            el.child(div().text_xs().text_color(theme.danger).child(err))
+                        })
+                        .child(Input::new(&commit_input))
+                        .child(
+                            Button::new(ElementId::Name(format!("git-commit-{cell_id}").into()))
+                                .small()
+                                .primary()
+                                .label("Commit Staged")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let msg = commit_for_btn.read(cx).value().to_string();
+                                    match commit_staged(&repo_for_commit, &msg) {
+                                        Ok(oid) => {
+                                            commit_for_btn.update(cx, |st, cx| {
+                                                st.set_value("", window, cx);
+                                            });
+                                            this.status_message = format!(
+                                                "Commit creado ({})",
+                                                &oid[..7.min(oid.len())]
+                                            );
+                                            if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                                p.last_error = None;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                                p.last_error = Some(err.to_string());
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        // Columna 4: Diff del archivo seleccionado
+        let (diff_header, diff_text) = match (&selected_commit_id, &selected_file) {
+            (Some(oid), Some((path, _))) => {
+                let text = commit_file_diff(&active_repo_path, oid, path)
+                    .unwrap_or_else(|err| format!("Error leyendo diff del commit: {err}"));
+                let short_oid: String = oid.chars().take(7).collect();
+                (format!("{path} ({short_oid})"), text)
+            }
+            (None, Some((path, is_staged))) => {
+                let text = file_diff(&active_repo_path, path, *is_staged)
+                    .unwrap_or_else(|err| format!("Error leyendo diff: {err}"));
+                let label = if *is_staged {
+                    format!("{path} (staged)")
+                } else {
+                    format!("{path} (working tree)")
+                };
+                (label, text)
+            }
+            _ => (
+                "Sin archivo seleccionado".into(),
+                "Selecciona un archivo para ver su diff.".into(),
+            ),
+        };
+
+        let diff_lines: Vec<AnyElement> = parse_unified_diff(&diff_text)
+            .into_iter()
+            .map(|row| match row.kind {
+                UnifiedDiffLineKind::Hunk => div()
+                    .h_flex()
+                    .w_full()
+                    .items_start()
+                    .px_2()
+                    .py_0p5()
+                    .bg(rgb(0x1e293b))
+                    .text_xs()
+                    .text_color(rgb(0x60a5fa))
+                    .child(row.content)
+                    .into_any_element(),
+                UnifiedDiffLineKind::Header => div()
+                    .h_flex()
+                    .w_full()
+                    .items_start()
+                    .px_2()
+                    .text_xs()
+                    .text_color(rgb(0x9ca3af))
+                    .child(row.content)
+                    .into_any_element(),
+                UnifiedDiffLineKind::Context
+                | UnifiedDiffLineKind::Added
+                | UnifiedDiffLineKind::Removed => {
+                    let (bg, fg) = match row.kind {
+                        UnifiedDiffLineKind::Added => {
+                            (Hsla::from(rgb(0x14532d)), Hsla::from(rgb(0xbbf7d0)))
+                        }
+                        UnifiedDiffLineKind::Removed => {
+                            (Hsla::from(rgb(0x7f1d1d)), Hsla::from(rgb(0xfecaca)))
+                        }
+                        _ => (theme.transparent, Hsla::from(rgb(0xd1d5db))),
+                    };
+                    let old_str = row
+                        .old_line
+                        .map(|n| n.to_string())
+                        .unwrap_or_default();
+                    let new_str = row
+                        .new_line
+                        .map(|n| n.to_string())
+                        .unwrap_or_default();
+                    div()
+                        .h_flex()
+                        .w_full()
+                        .items_start()
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(38.))
+                                .px_1()
+                                .text_right()
+                                .text_color(rgb(0x6b7280))
+                                .child(old_str),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(38.))
+                                .px_1()
+                                .border_r_1()
+                                .border_color(rgb(0x27272a))
+                                .text_right()
+                                .text_color(rgb(0x6b7280))
+                                .child(new_str),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .px_2()
+                                .bg(bg)
+                                .text_color(fg)
+                                .child(row.content),
+                        )
+                        .into_any_element()
+                }
+            })
+            .collect();
+
+        let col4_diff = div()
+            .v_flex()
+            .flex_1()
+            .h_full()
+            .justify_start()
+            .min_w(px(360.0))
+            .min_h_0()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(diff_header),
             )
             .child(
                 div()
-                    .id(ElementId::Name(format!("git-commits-scroll-{cell_id}").into()))
-                    .v_flex()
+                    .relative()
                     .flex_1()
+                    .size_full()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .child(
                         div()
-                            .px_2()
+                            .id(ElementId::Name(format!("git-diff-scroll-{cell_id}").into()))
+                            .track_scroll(&diff_scroll)
+                            .restrict_scroll_to_axis()
+                            .v_flex()
+                            .size_full()
+                            .min_h_0()
+                            .overflow_scroll()
+                            .bg(rgb(0x111318))
                             .py_1()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Historial ({})", snap.commits.len())),
+                            .children(diff_lines),
                     )
-                    .children(commit_rows),
+                    .child(
+                        gpui_kit::component::scroll::Scrollbar::vertical(&diff_scroll)
+                            .id(ElementId::Name(format!("git-diff-vbar-{cell_id}").into()))
+                            .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                    )
+                    .child(
+                        gpui_kit::component::scroll::Scrollbar::horizontal(&diff_scroll)
+                            .id(ElementId::Name(format!("git-diff-hbar-{cell_id}").into()))
+                            .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                    ),
             );
 
         div()
-            .v_flex()
+            .relative()
             .flex_1()
             .size_full()
+            .min_w_0()
             .min_h_0()
-            .child(top_bar)
             .child(
                 div()
+                    .id(ElementId::Name(format!("git-board-scroll-{cell_id}").into()))
+                    .track_scroll(&board_scroll)
+                    .restrict_scroll_to_axis()
                     .h_flex()
-                    .flex_1()
+                    .items_start()
+                    .size_full()
+                    .min_w_0()
                     .min_h_0()
-                    .child(left_panel)
-                    .child(center_panel)
-                    .child(right_panel),
+                    .overflow_x_scroll()
+                    .child(col1_repos)
+                    .child(col2_commits)
+                    .child(col3_files)
+                    .child(col4_diff),
+            )
+            .child(
+                gpui_kit::component::scroll::Scrollbar::horizontal(&board_scroll)
+                    .id(ElementId::Name(format!("git-board-hbar-{cell_id}").into()))
+                    .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
             )
             .into_any_element()
     }
@@ -5982,7 +7487,7 @@ impl TilingGridView {
                 self.render_file_manager_body(cell_id, active_idx, current_path, cx)
             }
             Some(ToolTab::Terminal { pty_id, .. }) => {
-                self.render_terminal_body(cell_id, pty_id, cx)
+                self.render_terminal_body(cell_id, pty_id, window, cx)
             }
             Some(ToolTab::ProcessOrchestrator { .. }) => self.render_process_orchestrator_body(cx),
             Some(ToolTab::RestClient { .. }) => self.render_rest_client_body(cell_id, window, cx),
@@ -6322,6 +7827,7 @@ impl Render for TilingGridView {
 
             div()
                 .id("palette-backdrop")
+                .occlude()
                 .absolute()
                 .top_0()
                 .left_0()
@@ -6330,6 +7836,9 @@ impl Render for TilingGridView {
                 .items_start()
                 .justify_center()
                 .pt(px(56.0))
+                .on_scroll(|_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
@@ -6341,6 +7850,7 @@ impl Render for TilingGridView {
                 .child(
                     div()
                         .id("palette-card")
+                        .occlude()
                         .v_flex()
                         .w(px(540.0))
                         .max_h(px(440.0))
@@ -6349,6 +7859,9 @@ impl Render for TilingGridView {
                         .border_color(theme.primary)
                         .bg(theme.background)
                         .shadow_lg()
+                        .on_scroll(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
@@ -6442,6 +7955,7 @@ impl Render for TilingGridView {
                                 .v_flex()
                                 .flex_1()
                                 .min_h_0()
+                                .max_h(px(330.0))
                                 .overflow_y_scroll()
                                 .p_1()
                                 .gap_1()
@@ -6450,6 +7964,673 @@ impl Render for TilingGridView {
                 )
                 .into_any_element()
         });
+
+        let fm_context_overlay: Option<AnyElement> =
+            self.file_manager_context_menu.as_ref().map(|menu| {
+                let menu_cell_id = menu.cell_id;
+                let menu_tab_index = menu.tab_index;
+                let target_dir_folder = menu.target_dir.clone();
+                let target_dir_file = menu.target_dir.clone();
+                let target_dir_delete = menu.target_dir.clone();
+                let target_file = menu.target_file.clone();
+                let pos = menu.position;
+                let hover_item_bg = theme.secondary;
+                let menu_x = f32::from(pos.x).max(8.0);
+                let menu_y = f32::from(pos.y).max(8.0);
+                let is_es = self.state.locale == Locale::Es;
+                let lbl_folder = if is_es { "Crear carpeta" } else { "New Folder" };
+                let lbl_file = if is_es { "Crear archivo" } else { "New File" };
+                let lbl_delete = if is_es {
+                    "Eliminar archivo"
+                } else {
+                    "Delete File"
+                };
+
+                div()
+                    .id("fm-ctx-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.file_manager_context_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.file_manager_context_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("fm-ctx-menu")
+                            .occlude()
+                            .v_flex()
+                            .absolute()
+                            .left(px(menu_x))
+                            .top(px(menu_y))
+                            .w(px(190.0))
+                            .p_1()
+                            .gap_0p5()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_md()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .id("fm-ctx-new-folder")
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let input = cx.new(|cx| {
+                                            InputState::new(window, cx)
+                                                .placeholder("Nombre de carpeta...")
+                                        });
+                                        this.file_manager_context_menu = None;
+                                        this.file_manager_create_prompt =
+                                            Some(FileManagerCreatePrompt {
+                                                cell_id: menu_cell_id,
+                                                target_dir: target_dir_folder.clone(),
+                                                is_dir: true,
+                                                input,
+                                                error: None,
+                                            });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_FOLDER_PLUS_OUTLINE)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme.foreground),
+                                    )
+                                    .child(lbl_folder),
+                            )
+                            .child(
+                                div()
+                                    .id("fm-ctx-new-file")
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let input = cx.new(|cx| {
+                                            InputState::new(window, cx)
+                                                .placeholder("Nombre de archivo...")
+                                        });
+                                        this.file_manager_context_menu = None;
+                                        this.file_manager_create_prompt =
+                                            Some(FileManagerCreatePrompt {
+                                                cell_id: menu_cell_id,
+                                                target_dir: target_dir_file.clone(),
+                                                is_dir: false,
+                                                input,
+                                                error: None,
+                                            });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_FILE_PLUS_OUTLINE)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme.foreground),
+                                    )
+                                    .child(lbl_file),
+                            )
+                            .when_some(target_file, |el, file_path| {
+                                el.child(div().h(px(1.0)).my_0p5().bg(theme.border))
+                                    .child(
+                                        div()
+                                            .id("fm-ctx-delete-file")
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(4.0))
+                                            .text_xs()
+                                            .text_color(theme.danger)
+                                            .hover(move |s| s.bg(hover_item_bg))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.file_manager_context_menu = None;
+                                                this.file_manager_delete_confirm =
+                                                    Some(FileManagerDeleteConfirm {
+                                                        cell_id: menu_cell_id,
+                                                        tab_index: menu_tab_index,
+                                                        file_path: file_path.clone(),
+                                                        parent_dir: target_dir_delete.clone(),
+                                                        error: None,
+                                                    });
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path(ICON_FILE_MINUS)
+                                                    .size(px(14.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme.danger),
+                                            )
+                                            .child(lbl_delete),
+                                    )
+                            }),
+                    )
+                    .into_any_element()
+            });
+
+        let fm_options_overlay: Option<AnyElement> =
+            self.file_manager_options_menu.as_ref().map(|menu| {
+                let pos = menu.position;
+                let hover_item_bg = theme.secondary;
+                let menu_w = 240.0_f32;
+                let menu_x = (f32::from(pos.x) - menu_w + 16.0).max(8.0);
+                let menu_y = f32::from(pos.y) + 12.0;
+                let is_es = self.state.locale == Locale::Es;
+                let show_hidden = self.file_manager_show_hidden;
+                let lbl_add_dir = if is_es {
+                    "Agregar directorio al workspace"
+                } else {
+                    "Add directory to workspace"
+                };
+                let lbl_hidden = if is_es {
+                    if show_hidden {
+                        "Ocultar archivos con punto"
+                    } else {
+                        "Mostrar archivos con punto"
+                    }
+                } else if show_hidden {
+                    "Hide dot files"
+                } else {
+                    "Show dot files"
+                };
+
+                div()
+                    .id("fm-opts-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.file_manager_options_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.file_manager_options_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("fm-opts-menu")
+                            .occlude()
+                            .v_flex()
+                            .absolute()
+                            .left(px(menu_x))
+                            .top(px(menu_y))
+                            .w(px(menu_w))
+                            .p_1()
+                            .gap_0p5()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_md()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .id("fm-opts-add-dir")
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.file_manager_options_menu = None;
+                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                            files: false,
+                                            directories: true,
+                                            multiple: true,
+                                            prompt: Some("Añadir".into()),
+                                        });
+                                        cx.spawn_in(window, async move |view, cx| {
+                                            if let Ok(Ok(Some(paths))) = rx.await {
+                                                let _ = view.update_in(cx, |this, _, cx| {
+                                                    let mut added = 0usize;
+                                                    let mut new_entries = Vec::new();
+                                                    if let Ok(mut folders) =
+                                                        this.state.workspace_folders.lock()
+                                                    {
+                                                        for dir in paths {
+                                                            let canon = std::fs::canonicalize(&dir)
+                                                                .unwrap_or(dir);
+                                                            if folders.iter().any(|(_, p)| {
+                                                                std::fs::canonicalize(p)
+                                                                    .unwrap_or_else(|_| p.clone())
+                                                                    == canon
+                                                            }) {
+                                                                continue;
+                                                            }
+                                                            let base_label = canon
+                                                                .file_name()
+                                                                .and_then(|n| n.to_str())
+                                                                .unwrap_or("repo")
+                                                                .to_string();
+                                                            let mut label = base_label.clone();
+                                                            let mut suffix = 2usize;
+                                                            while folders
+                                                                .iter()
+                                                                .any(|(l, _)| l == &label)
+                                                            {
+                                                                label = format!(
+                                                                    "{base_label}-{suffix}"
+                                                                );
+                                                                suffix += 1;
+                                                            }
+                                                            folders.push((
+                                                                label.clone(),
+                                                                canon.clone(),
+                                                            ));
+                                                            new_entries.push((label, canon));
+                                                            added += 1;
+                                                        }
+                                                    }
+                                                    if added > 0 {
+                                                        if let Some(cfg_path) =
+                                                            &this.state.workspace_config_path
+                                                            && let Ok(mut cfg) =
+                                                                WorkspaceConfig::load_from_file(
+                                                                    cfg_path,
+                                                                )
+                                                        {
+                                                            for (id, path) in new_entries {
+                                                                cfg.repositories.push(
+                                                                    RepositoryConfig {
+                                                                        id,
+                                                                        path: path
+                                                                            .to_string_lossy()
+                                                                            .into_owned(),
+                                                                        base_branch: "main".into(),
+                                                                        pr_target_branch: None,
+                                                                    },
+                                                                );
+                                                            }
+                                                            let _ = cfg.save_to_file(cfg_path);
+                                                        }
+                                                        this.state
+                                                            .layout_revision
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                        this.status_message = format!(
+                                                            "Directorios agregados: {added}"
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_FOLDER_PLUS_OUTLINE)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme.foreground),
+                                    )
+                                    .child(lbl_add_dir),
+                            )
+                            .child(
+                                div()
+                                    .id("fm-opts-toggle-hidden")
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.file_manager_show_hidden =
+                                            !this.file_manager_show_hidden;
+                                        this.file_manager_options_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_FILE_CODE_OUTLINE)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(if show_hidden {
+                                                theme.primary
+                                            } else {
+                                                theme.muted_foreground
+                                            }),
+                                    )
+                                    .child(lbl_hidden),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let terminal_options_overlay: Option<AnyElement> =
+            self.terminal_options_menu.as_ref().map(|menu| {
+                let menu_pty_id = menu.pty_id;
+                let pos = menu.position;
+                let hover_item_bg = theme.secondary;
+                let menu_w = 160.0_f32;
+                let menu_x = (f32::from(pos.x) - menu_w + 16.0).max(8.0);
+                let menu_y = f32::from(pos.y) + 12.0;
+                let lbl_clear = t(self.state.locale, TextKey::BtnClear);
+                let lbl_restart = t(self.state.locale, TextKey::BtnRestart);
+
+                div()
+                    .id("pty-opts-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.terminal_options_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.terminal_options_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("pty-opts-menu")
+                            .occlude()
+                            .v_flex()
+                            .absolute()
+                            .left(px(menu_x))
+                            .top(px(menu_y))
+                            .w(px(menu_w))
+                            .p_1()
+                            .gap_0p5()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_md()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .id("pty-opts-ctrlc")
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(session) = this.state.pty_manager.get(menu_pty_id)
+                                        {
+                                            let _ = session.write_bytes(&[0x03]);
+                                        }
+                                        this.terminal_options_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Ctrl+C"),
+                            )
+                            .child(
+                                div()
+                                    .id("pty-opts-clear")
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(session) = this.state.pty_manager.get(menu_pty_id)
+                                        {
+                                            session.clear();
+                                        }
+                                        this.terminal_last_revisions.remove(&menu_pty_id);
+                                        this.terminal_options_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child(lbl_clear),
+                            )
+                            .child(
+                                div()
+                                    .id("pty-opts-restart")
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this
+                                            .state
+                                            .pty_manager
+                                            .restart(menu_pty_id, &this.state.workspace_root);
+                                        this.terminal_last_revisions.remove(&menu_pty_id);
+                                        this.terminal_options_menu = None;
+                                        this.status_message = "Terminal reiniciada".into();
+                                        cx.notify();
+                                    }))
+                                    .child(lbl_restart),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let fm_delete_confirm_overlay: Option<AnyElement> =
+            self.file_manager_delete_confirm.as_ref().map(|confirm| {
+                let cell_id = confirm.cell_id;
+                let tab_index = confirm.tab_index;
+                let file_path = confirm.file_path.clone();
+                let parent_dir = confirm.parent_dir.clone();
+                let err_msg = confirm.error.clone();
+                let file_name = file_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("archivo")
+                    .to_string();
+                let is_es = self.state.locale == Locale::Es;
+                let title = if is_es {
+                    "Eliminar archivo"
+                } else {
+                    "Delete File"
+                };
+                let prompt_text = if is_es {
+                    format!("¿Deseas eliminar \"{file_name}\"?")
+                } else {
+                    format!("Are you sure you want to delete \"{file_name}\"?")
+                };
+                let lbl_no = "No";
+                let lbl_yes = if is_es { "Sí" } else { "Yes" };
+
+                div()
+                    .id("fm-delete-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.file_manager_delete_confirm = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.file_manager_delete_confirm = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("fm-delete-modal")
+                            .occlude()
+                            .v_flex()
+                            .w(px(380.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(prompt_text),
+                            )
+                            .when_some(err_msg, |el, err| {
+                                el.child(div().text_xs().text_color(theme.danger).child(err))
+                            })
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("fm-delete-no")
+                                            .small()
+                                            .outline()
+                                            .label(lbl_no)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.file_manager_delete_confirm = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("fm-delete-yes")
+                                            .small()
+                                            .danger()
+                                            .label(lbl_yes)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                match delete_file(&file_path) {
+                                                    Ok(()) => {
+                                                        let folders = this
+                                                            .state
+                                                            .workspace_folders
+                                                            .lock()
+                                                            .map(|g| g.clone())
+                                                            .unwrap_or_default();
+                                                        let parent_vpath = to_virtual_miller_path(
+                                                            &folders,
+                                                            &parent_dir,
+                                                        );
+                                                        this.file_manager_delete_confirm = None;
+                                                        this.mutate_layout(
+                                                            format!(
+                                                                "Archivo eliminado: {file_name}"
+                                                            ),
+                                                            cx,
+                                                            |layout| {
+                                                                layout.set_file_manager_path(
+                                                                    cell_id,
+                                                                    tab_index,
+                                                                    parent_vpath,
+                                                                )
+                                                            },
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        if let Some(c) = this
+                                                            .file_manager_delete_confirm
+                                                            .as_mut()
+                                                        {
+                                                            c.error = Some(err.to_string());
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
 
         div()
             .id(ElementId::Name(
@@ -6466,8 +8647,27 @@ impl Render for TilingGridView {
                 this.open_palette(PaletteMode::QuickOpen, window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlayAction, window, cx| {
+                let mut changed = false;
                 if this.palette.take().is_some() {
                     window.focus(&this.root_focus_handle, cx);
+                    changed = true;
+                }
+                if this.file_manager_context_menu.take().is_some() {
+                    changed = true;
+                }
+                if this.file_manager_options_menu.take().is_some() {
+                    changed = true;
+                }
+                if this.file_manager_create_prompt.take().is_some() {
+                    changed = true;
+                }
+                if this.file_manager_delete_confirm.take().is_some() {
+                    changed = true;
+                }
+                if this.terminal_options_menu.take().is_some() {
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             }))
@@ -6565,6 +8765,10 @@ impl Render for TilingGridView {
             .child(grid_body)
             .child(bottom_bar)
             .when_some(palette_overlay, |el, overlay| el.child(overlay))
+            .when_some(fm_context_overlay, |el, overlay| el.child(overlay))
+            .when_some(fm_options_overlay, |el, overlay| el.child(overlay))
+            .when_some(fm_delete_confirm_overlay, |el, overlay| el.child(overlay))
+            .when_some(terminal_options_overlay, |el, overlay| el.child(overlay))
     }
 }
 
@@ -6646,6 +8850,9 @@ fn tool_tab_for_dropped_path(workspace_root: &Path, dragged: &DraggedFile) -> To
 }
 
 fn keystroke_to_pty_bytes(keystroke: &Keystroke) -> Option<Vec<u8>> {
+    if keystroke.modifiers.platform {
+        return None;
+    }
     if keystroke.modifiers.control {
         match keystroke.key.as_str() {
             "c" => return Some(vec![0x03]),

@@ -2,7 +2,7 @@ use crate::error::{ForjaError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Configuración declarativa del workspace (`.forja/workspace.json`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -126,6 +126,119 @@ pub struct DockerPermissions {
 }
 
 impl WorkspaceConfig {
+    /// Crea una configuración predeterminada de workspace a partir de una lista de directorios.
+    pub fn from_directories(name: impl Into<String>, directories: &[PathBuf]) -> Self {
+        let mut used_ids = HashSet::new();
+        let mut repositories = Vec::with_capacity(directories.len());
+        for (idx, dir) in directories.iter().enumerate() {
+            let base_id = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| {
+                    let clean: String = s
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c.to_ascii_lowercase()
+                            } else {
+                                '-'
+                            }
+                        })
+                        .collect();
+                    clean.trim_matches('-').to_string()
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("repo-{}", idx + 1));
+
+            let mut id = base_id.clone();
+            let mut suffix = 2usize;
+            while !used_ids.insert(id.clone()) {
+                id = format!("{base_id}-{suffix}");
+                suffix += 1;
+            }
+            repositories.push(RepositoryConfig {
+                id,
+                path: dir.to_string_lossy().into_owned(),
+                base_branch: "main".into(),
+                pr_target_branch: None,
+            });
+        }
+        Self {
+            schema: None,
+            name: name.into(),
+            repositories,
+            services: ServicesConfig::default(),
+            agents: None,
+            permissions: None,
+        }
+    }
+
+    /// Carga un archivo JSON de workspace arbitrario (aplicando `*.local.json` si existe junto a él).
+    pub fn load_from_file(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Err(ForjaError::ConfigNotFound(path.to_path_buf()));
+        }
+        let base_raw = std::fs::read_to_string(path)?;
+        let mut merged: Value = serde_json::from_str(&base_raw)?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if !file_name.ends_with(".local.json")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            let local_path = path.with_file_name(format!("{stem}.local.json"));
+            if local_path.exists() {
+                let local_raw = std::fs::read_to_string(&local_path)?;
+                let local_val: Value = serde_json::from_str(&local_raw)?;
+                deep_merge_json(&mut merged, local_val);
+            }
+        }
+
+        let cfg: WorkspaceConfig = serde_json::from_value(merged)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Guarda la configuración del workspace en `path` como JSON formateado.
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+
+    /// Resuelve el directorio raíz efectivo del workspace a partir de la ruta de `config_file`.
+    pub fn resolve_root_dir(&self, config_file: &Path) -> PathBuf {
+        let parent = config_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let base_dir = if parent.file_name().and_then(|n| n.to_str()) == Some(".forja") {
+            parent
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or(parent)
+        } else {
+            parent
+        };
+        if let Some(first_repo) = self.repositories.first() {
+            let repo_path = Path::new(&first_repo.path);
+            if repo_path.is_absolute() {
+                return repo_path.to_path_buf();
+            }
+            return base_dir.join(repo_path);
+        }
+        base_dir
+    }
+
     /// Carga `.forja/workspace.json` y aplica overrides profundos de `.forja/workspace.local.json` si existe.
     pub fn load_from_dir(workspace_dir: &Path) -> Result<Self> {
         let base_path = workspace_dir.join(".forja").join("workspace.json");
@@ -364,5 +477,25 @@ mod tests {
         };
 
         assert!(matches!(cfg.validate(), Err(ForjaError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn workspace_config_from_directories_save_and_load_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("backend");
+        let repo_b = dir.path().join("frontend");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        let cfg = WorkspaceConfig::from_directories("Demo", &[repo_a.clone(), repo_b]);
+        assert_eq!(cfg.repositories.len(), 2);
+        assert_eq!(cfg.repositories[0].id, "backend");
+        assert_eq!(cfg.repositories[1].id, "frontend");
+
+        let save_path = dir.path().join("demo.workspace.json");
+        cfg.save_to_file(&save_path).unwrap();
+        let loaded = WorkspaceConfig::load_from_file(&save_path).unwrap();
+        assert_eq!(loaded, cfg);
+        assert_eq!(loaded.resolve_root_dir(&save_path), repo_a);
     }
 }
