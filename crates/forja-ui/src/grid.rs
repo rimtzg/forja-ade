@@ -8,7 +8,7 @@ use crate::docker::{DockerPanelState, DockerPanelTab};
 use crate::editor::{CodeEditorBuffer, build_minimap_bars};
 use crate::git::{GitPanelState, UnifiedDiffLineKind, parse_unified_diff};
 use crate::icons::{
-    ICON_CHEVRON_RIGHT, ICON_DOTS_VERTICAL, ICON_FILE_CODE_OUTLINE, ICON_FILE_MINUS,
+    ICON_CHEVRON_RIGHT, ICON_CONSOLE, ICON_DOTS_VERTICAL, ICON_FILE_CODE_OUTLINE, ICON_FILE_MINUS,
     ICON_FILE_PLUS_OUTLINE, ICON_FILE_TREE, ICON_FOLDER_HOME_OUTLINE, ICON_FOLDER_OUTLINE,
     ICON_FOLDER_PLUS_OUTLINE, ICON_POWERLINE_ARROW, ICON_SOURCE_BRANCH,
     ICON_SOURCE_BRANCH_PLUS, ICON_SOURCE_MERGE, ICON_TRAY_ARROW_DOWN, ICON_TRAY_ARROW_UP,
@@ -21,8 +21,9 @@ use crate::palette::{PaletteCommandAction, PaletteMode, PaletteOverlayState};
 use crate::rest::{RestClientState, RestRequestTab, RestResponseTab};
 use forja_agents::ExecutionMode;
 use forja_core::{
-    ColumnInsertEdge, GridCellNode, Locale, MarkdownViewMode, TextKey, ToolTab,
-    WindowBounds as CoreWindowBounds, WindowPlacementState, WorkspaceConfig, WorkspaceLayout, t,
+    ColumnInsertEdge, FileManagerViewMode, GridCellNode, Locale, MarkdownViewMode, TextKey,
+    ToolTab, WindowBounds as CoreWindowBounds, WindowPlacementState, WorkspaceConfig,
+    WorkspaceLayout, t,
 };
 use forja_core::config::RepositoryConfig;
 use forja_storage::{SavedRestRequestRecord, Storage};
@@ -334,10 +335,13 @@ impl ToolKind {
             },
             Self::FileManager => ToolTab::FileManager {
                 current_path: ".".into(),
+                view_mode: FileManagerViewMode::Columns,
+                expanded_dirs: Vec::new(),
             },
             Self::Terminal => ToolTab::Terminal {
                 pty_id: Uuid::new_v4(),
                 title: "zsh".into(),
+                cwd: None,
             },
             Self::ProcessOrchestrator => ToolTab::ProcessOrchestrator {
                 workspace_id: workspace_id.to_string(),
@@ -560,18 +564,13 @@ pub fn open_window_for_state(
     .detach_and_log_err(cx);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FileManagerViewMode {
-    Columns,
-    Tree,
-}
-
 #[derive(Clone)]
 struct FileManagerContextMenu {
     cell_id: Uuid,
     tab_index: usize,
     target_dir: PathBuf,
     target_file: Option<PathBuf>,
+    target_folder: Option<PathBuf>,
     position: Point<Pixels>,
 }
 
@@ -617,8 +616,6 @@ pub struct TilingGridView {
     file_manager_scroll_handles: HashMap<Uuid, ScrollHandle>,
     file_manager_col_scroll_handles: HashMap<(Uuid, usize), ScrollHandle>,
     file_manager_tree_scroll_handles: HashMap<Uuid, ScrollHandle>,
-    file_manager_view_modes: HashMap<Uuid, FileManagerViewMode>,
-    file_manager_expanded_dirs: HashMap<Uuid, HashSet<PathBuf>>,
     pending_scroll_to_right: HashSet<Uuid>,
     file_manager_show_hidden: bool,
     file_manager_context_menu: Option<FileManagerContextMenu>,
@@ -734,8 +731,6 @@ impl TilingGridView {
             file_manager_scroll_handles: HashMap::new(),
             file_manager_col_scroll_handles: HashMap::new(),
             file_manager_tree_scroll_handles: HashMap::new(),
-            file_manager_view_modes: HashMap::new(),
-            file_manager_expanded_dirs: HashMap::new(),
             pending_scroll_to_right: HashSet::new(),
             file_manager_show_hidden: false,
             file_manager_context_menu: None,
@@ -906,6 +901,7 @@ impl TilingGridView {
                     ToolTab::Terminal {
                         pty_id: Uuid::new_v4(),
                         title: "zsh".into(),
+                        cwd: None,
                     },
                 );
             }
@@ -1372,6 +1368,8 @@ impl TilingGridView {
         cell_id: Uuid,
         tab_index: usize,
         current_path: String,
+        view_mode: FileManagerViewMode,
+        expanded_dirs: Vec<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
@@ -1383,11 +1381,6 @@ impl TilingGridView {
             .unwrap_or_default();
         let active_current_path = current_path.clone();
         let active_path = PathBuf::from(&current_path);
-        let view_mode = self
-            .file_manager_view_modes
-            .get(&cell_id)
-            .copied()
-            .unwrap_or(FileManagerViewMode::Columns);
 
         let hover_btn_color = theme.primary;
         let hover_btn_bg = theme.background;
@@ -1469,15 +1462,11 @@ impl TilingGridView {
                             .hover(move |s| s.bg(hover_btn_bg))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let entry = this
-                                    .file_manager_view_modes
-                                    .entry(cell_id)
-                                    .or_insert(FileManagerViewMode::Columns);
-                                *entry = match *entry {
-                                    FileManagerViewMode::Columns => FileManagerViewMode::Tree,
-                                    FileManagerViewMode::Tree => FileManagerViewMode::Columns,
-                                };
-                                cx.notify();
+                                this.mutate_layout("Modo de vista actualizado", cx, |layout| {
+                                    layout
+                                        .toggle_file_manager_view_mode(cell_id, tab_index)
+                                        .map(|_| ())
+                                });
                             }))
                             .child(
                                 svg()
@@ -1728,23 +1717,33 @@ impl TilingGridView {
                             layout.set_file_manager_path(cell_id, tab_index, target)
                         });
                     }))
-                    .when(!is_dir, |el| {
-                        el.on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.file_manager_options_menu = None;
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.file_manager_options_menu = None;
+                            if is_dir {
+                                this.file_manager_context_menu = Some(FileManagerContextMenu {
+                                    cell_id,
+                                    tab_index,
+                                    target_dir: entry_path_for_menu.clone(),
+                                    target_file: None,
+                                    target_folder: Some(entry_path_for_menu.clone()),
+                                    position: event.position,
+                                });
+                            } else {
                                 this.file_manager_context_menu = Some(FileManagerContextMenu {
                                     cell_id,
                                     tab_index,
                                     target_dir: col_dir_for_row.clone(),
                                     target_file: Some(entry_path_for_menu.clone()),
+                                    target_folder: None,
                                     position: event.position,
                                 });
-                                cx.notify();
-                            }),
-                        )
-                    })
+                            }
+                            cx.notify();
+                        }),
+                    )
                     .on_drag(drag_payload, |dragged, _, _, cx| {
                         cx.new(|_| DraggedFilePreview {
                             label: dragged.name.clone(),
@@ -1832,6 +1831,7 @@ impl TilingGridView {
                                         tab_index,
                                         target_dir: target_dir_for_menu.clone(),
                                         target_file: None,
+                                        target_folder: None,
                                         position: event.position,
                                     });
                                     cx.notify();
@@ -1877,11 +1877,8 @@ impl TilingGridView {
                     .into_any_element()
             }
             FileManagerViewMode::Tree => {
-                let expanded = self
-                    .file_manager_expanded_dirs
-                    .get(&cell_id)
-                    .cloned()
-                    .unwrap_or_default();
+                let expanded: HashSet<PathBuf> =
+                    expanded_dirs.iter().map(PathBuf::from).collect();
                 let tree_rows = build_multi_root_file_tree(
                     &workspace_folders,
                     &expanded,
@@ -1959,21 +1956,26 @@ impl TilingGridView {
                                 );
                                 return;
                             }
-                            if is_dir {
-                                let expanded_set = this
-                                    .file_manager_expanded_dirs
-                                    .entry(cell_id)
-                                    .or_default();
-                                if !expanded_set.remove(&entry_path) {
-                                    expanded_set.insert(entry_path.clone());
-                                }
-                            }
                             let target = rel_path.clone();
-                            this.mutate_layout(
-                                format!("Seleccionado: {target}"),
-                                cx,
-                                |layout| layout.set_file_manager_path(cell_id, tab_index, target),
-                            );
+                            if is_dir {
+                                let dir_key = entry_path.to_string_lossy().into_owned();
+                                this.mutate_layout(
+                                    format!("Seleccionado: {target}"),
+                                    cx,
+                                    |layout| {
+                                        layout.toggle_file_manager_expanded_dir(
+                                            cell_id, tab_index, dir_key,
+                                        )?;
+                                        layout.set_file_manager_path(cell_id, tab_index, target)
+                                    },
+                                );
+                            } else {
+                                this.mutate_layout(
+                                    format!("Seleccionado: {target}"),
+                                    cx,
+                                    |layout| layout.set_file_manager_path(cell_id, tab_index, target),
+                                );
+                            }
                         }))
                         .on_mouse_down(
                             MouseButton::Right,
@@ -1987,6 +1989,7 @@ impl TilingGridView {
                                             tab_index,
                                             target_dir: entry_path_for_menu.clone(),
                                             target_file: None,
+                                            target_folder: Some(entry_path_for_menu.clone()),
                                             position: event.position,
                                         });
                                 } else {
@@ -1996,6 +1999,7 @@ impl TilingGridView {
                                             tab_index,
                                             target_dir: parent_dir_for_menu.clone(),
                                             target_file: Some(entry_path_for_menu.clone()),
+                                            target_folder: None,
                                             position: event.position,
                                         });
                                 }
@@ -2081,6 +2085,7 @@ impl TilingGridView {
                                                 tab_index,
                                                 target_dir: root_dir.clone(),
                                                 target_file: None,
+                                                target_folder: None,
                                                 position: event.position,
                                             });
                                         cx.notify();
@@ -2114,6 +2119,7 @@ impl TilingGridView {
         &mut self,
         cell_id: Uuid,
         pty_id: Uuid,
+        saved_cwd: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2124,11 +2130,13 @@ impl TilingGridView {
             .or_insert_with(|| cx.focus_handle())
             .clone();
 
-        let session = match self
-            .state
-            .pty_manager
-            .get_or_spawn(pty_id, &self.state.workspace_root)
-        {
+        let initial_cwd = saved_cwd
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.state.workspace_root.clone());
+
+        let session = match self.state.pty_manager.get_or_spawn(pty_id, &initial_cwd) {
             Ok(s) => s,
             Err(err) => {
                 return div()
@@ -2143,6 +2151,24 @@ impl TilingGridView {
 
         let alive = session.is_alive();
         let current_cwd = session.current_cwd().display().to_string();
+        if saved_cwd.as_deref() != Some(current_cwd.as_str()) {
+            let changed_snap = {
+                let mut guard = self.state.layout.lock().expect("mutex layout envenenado");
+                if guard.set_terminal_cwd(pty_id, current_cwd.clone()) {
+                    Some(guard.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(snap) = changed_snap {
+                self.state.layout_revision.fetch_add(1, Ordering::Relaxed);
+                let storage = self.state.storage.clone();
+                let workspace_id = self.state.workspace_id.clone();
+                self.state.runtime.spawn(async move {
+                    let _ = storage.save_workspace_layout(&workspace_id, &snap).await;
+                });
+            }
+        }
         let git_info = session.git_info();
         let os_bg = rgb(0xd4d4d8);
         let os_fg = rgb(0x111318);
@@ -2152,7 +2178,7 @@ impl TilingGridView {
             .as_ref()
             .map(|g| if g.dirty { rgb(0xca8a04) } else { rgb(0x16a34a) });
         let branch_fg = rgb(0x111318);
-        let styled_lines = session.snapshot_styled_lines(2000);
+        let term_view = session.snapshot_styled_view(2000);
         let scroll_handle = self
             .terminal_scroll_handles
             .entry(pty_id)
@@ -2164,73 +2190,151 @@ impl TilingGridView {
             scroll_handle.scroll_to_bottom();
         }
         let is_focused = focus_handle.is_focused(window);
+        let cursor_bg = if is_focused {
+            Hsla::from(rgb(0xe5e7eb))
+        } else {
+            hsla(0.0, 0.0, 0.9, 0.30)
+        };
+        let (cursor_row, cursor_col) = term_view.cursor;
         let mut output_text = String::new();
         let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
-        for (line_idx, line) in styled_lines.iter().enumerate() {
+        let push_styled = |slice: &str,
+                           st: forja_tools::AnsiStyle,
+                           as_cursor: bool,
+                           out: &mut String,
+                           hl: &mut Vec<(std::ops::Range<usize>, HighlightStyle)>| {
+            if slice.is_empty() {
+                return;
+            }
+            let start = out.len();
+            out.push_str(slice);
+            let end = out.len();
+            let has_style = st.fg.is_some()
+                || st.bg.is_some()
+                || st.bold
+                || st.dim
+                || st.italic
+                || st.underline
+                || st.inverse;
+            if as_cursor {
+                hl.push((
+                    start..end,
+                    HighlightStyle {
+                        color: if is_focused {
+                            Some(Hsla::from(rgb(0x111318)))
+                        } else {
+                            st.fg.map(|c| Hsla::from(rgb(c)))
+                        },
+                        background_color: Some(cursor_bg),
+                        font_weight: st.bold.then_some(FontWeight::BOLD),
+                        font_style: st.italic.then_some(FontStyle::Italic),
+                        ..Default::default()
+                    },
+                ));
+            } else if has_style {
+                let (fg_color, bg_color) = if st.inverse {
+                    (
+                        Some(Hsla::from(rgb(st.bg.unwrap_or(0x111318)))),
+                        Some(Hsla::from(rgb(st.fg.unwrap_or(0xe5e7eb)))),
+                    )
+                } else {
+                    (
+                        st.fg.map(|c| Hsla::from(rgb(c))),
+                        st.bg.map(|c| Hsla::from(rgb(c))),
+                    )
+                };
+                hl.push((
+                    start..end,
+                    HighlightStyle {
+                        color: fg_color,
+                        background_color: bg_color,
+                        font_weight: st.bold.then_some(FontWeight::BOLD),
+                        font_style: st.italic.then_some(FontStyle::Italic),
+                        underline: st.underline.then_some(UnderlineStyle {
+                            thickness: px(1.0),
+                            color: None,
+                            wavy: false,
+                        }),
+                        fade_out: st.dim.then_some(0.35),
+                        ..Default::default()
+                    },
+                ));
+            }
+        };
+
+        for (line_idx, line) in term_view.lines.iter().enumerate() {
             if line_idx > 0 {
                 output_text.push('\n');
             }
+            if line_idx != cursor_row {
+                for span in &line.spans {
+                    push_styled(&span.text, span.style, false, &mut output_text, &mut highlights);
+                }
+                continue;
+            }
+            let mut col = 0usize;
+            let mut cursor_drawn = false;
             for span in &line.spans {
                 if span.text.is_empty() {
                     continue;
                 }
-                let start = output_text.len();
-                output_text.push_str(&span.text);
-                let end = output_text.len();
-
-                let st = span.style;
-                if st.fg.is_some()
-                    || st.bg.is_some()
-                    || st.bold
-                    || st.dim
-                    || st.italic
-                    || st.underline
-                    || st.inverse
-                {
-                    let (fg_color, bg_color) = if st.inverse {
-                        (
-                            Some(Hsla::from(rgb(st.bg.unwrap_or(0x111318)))),
-                            Some(Hsla::from(rgb(st.fg.unwrap_or(0xe5e7eb)))),
-                        )
-                    } else {
-                        (
-                            st.fg.map(|c| Hsla::from(rgb(c))),
-                            st.bg.map(|c| Hsla::from(rgb(c))),
-                        )
-                    };
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
-                            color: fg_color,
-                            background_color: bg_color,
-                            font_weight: st.bold.then_some(FontWeight::BOLD),
-                            font_style: st.italic.then_some(FontStyle::Italic),
-                            underline: st.underline.then_some(UnderlineStyle {
-                                thickness: px(1.0),
-                                color: None,
-                                wavy: false,
-                            }),
-                            fade_out: st.dim.then_some(0.35),
-                            ..Default::default()
-                        },
-                    ));
+                let span_chars = span.text.chars().count();
+                if !cursor_drawn && cursor_col >= col && cursor_col < col + span_chars {
+                    let local_idx = cursor_col - col;
+                    let mut byte_split_start = 0;
+                    let mut byte_split_end = span.text.len();
+                    for (idx, (b_idx, ch)) in span.text.char_indices().enumerate() {
+                        if idx == local_idx {
+                            byte_split_start = b_idx;
+                            byte_split_end = b_idx + ch.len_utf8();
+                            break;
+                        }
+                    }
+                    push_styled(
+                        &span.text[..byte_split_start],
+                        span.style,
+                        false,
+                        &mut output_text,
+                        &mut highlights,
+                    );
+                    push_styled(
+                        &span.text[byte_split_start..byte_split_end],
+                        span.style,
+                        true,
+                        &mut output_text,
+                        &mut highlights,
+                    );
+                    push_styled(
+                        &span.text[byte_split_end..],
+                        span.style,
+                        false,
+                        &mut output_text,
+                        &mut highlights,
+                    );
+                    cursor_drawn = true;
+                } else {
+                    push_styled(&span.text, span.style, false, &mut output_text, &mut highlights);
                 }
+                col += span_chars;
+            }
+            if !cursor_drawn {
+                if cursor_col > col {
+                    for _ in 0..(cursor_col - col) {
+                        output_text.push(' ');
+                    }
+                }
+                push_styled(
+                    " ",
+                    forja_tools::AnsiStyle::default(),
+                    true,
+                    &mut output_text,
+                    &mut highlights,
+                );
             }
         }
-        let cursor_start = output_text.len();
-        output_text.push(' ');
-        let cursor_end = output_text.len();
-        highlights.push((
-            cursor_start..cursor_end,
-            HighlightStyle {
-                background_color: Some(if is_focused {
-                    Hsla::from(rgb(0xe5e7eb))
-                } else {
-                    hsla(0.0, 0.0, 0.9, 0.30)
-                }),
-                ..Default::default()
-            },
-        ));
+        if output_text.is_empty() {
+            output_text.push(' ');
+        }
         let terminal_output = StyledText::new(output_text).with_highlights(highlights);
 
         let pty_key = Arc::clone(&session);
@@ -7483,11 +7587,20 @@ impl TilingGridView {
             Some(ToolTab::MarkdownEditor { path, mode }) => {
                 self.render_markdown_editor_body(cell_id, active_idx, path, mode, window, cx)
             }
-            Some(ToolTab::FileManager { current_path }) => {
-                self.render_file_manager_body(cell_id, active_idx, current_path, cx)
-            }
-            Some(ToolTab::Terminal { pty_id, .. }) => {
-                self.render_terminal_body(cell_id, pty_id, window, cx)
+            Some(ToolTab::FileManager {
+                current_path,
+                view_mode,
+                expanded_dirs,
+            }) => self.render_file_manager_body(
+                cell_id,
+                active_idx,
+                current_path,
+                view_mode,
+                expanded_dirs,
+                cx,
+            ),
+            Some(ToolTab::Terminal { pty_id, cwd, .. }) => {
+                self.render_terminal_body(cell_id, pty_id, cwd, window, cx)
             }
             Some(ToolTab::ProcessOrchestrator { .. }) => self.render_process_orchestrator_body(cx),
             Some(ToolTab::RestClient { .. }) => self.render_rest_client_body(cell_id, window, cx),
@@ -7973,6 +8086,7 @@ impl Render for TilingGridView {
                 let target_dir_file = menu.target_dir.clone();
                 let target_dir_delete = menu.target_dir.clone();
                 let target_file = menu.target_file.clone();
+                let target_folder = menu.target_folder.clone();
                 let pos = menu.position;
                 let hover_item_bg = theme.secondary;
                 let menu_x = f32::from(pos.x).max(8.0);
@@ -7980,6 +8094,11 @@ impl Render for TilingGridView {
                 let is_es = self.state.locale == Locale::Es;
                 let lbl_folder = if is_es { "Crear carpeta" } else { "New Folder" };
                 let lbl_file = if is_es { "Crear archivo" } else { "New File" };
+                let lbl_open_terminal = if is_es {
+                    "Abrir terminal"
+                } else {
+                    "Open Terminal"
+                };
                 let lbl_delete = if is_es {
                     "Eliminar archivo"
                 } else {
@@ -8137,6 +8256,53 @@ impl Render for TilingGridView {
                                                     .text_color(theme.danger),
                                             )
                                             .child(lbl_delete),
+                                    )
+                            })
+                            .when_some(target_folder, |el, folder_path| {
+                                el.child(div().h(px(1.0)).my_0p5().bg(theme.border))
+                                    .child(
+                                        div()
+                                            .id("fm-ctx-open-terminal")
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(4.0))
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .hover(move |s| s.bg(hover_item_bg))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let pty_id = Uuid::new_v4();
+                                                let _ = this
+                                                    .state
+                                                    .pty_manager
+                                                    .get_or_spawn(pty_id, &folder_path);
+                                                let tab = ToolTab::Terminal {
+                                                    pty_id,
+                                                    title: "Terminal".into(),
+                                                    cwd: Some(
+                                                        folder_path.to_string_lossy().into_owned(),
+                                                    ),
+                                                };
+                                                let folder_display =
+                                                    folder_path.display().to_string();
+                                                this.file_manager_context_menu = None;
+                                                this.mutate_layout(
+                                                    format!("Terminal abierta en: {folder_display}"),
+                                                    cx,
+                                                    |layout| layout.add_tab(menu_cell_id, tab),
+                                                );
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path(ICON_CONSOLE)
+                                                    .size(px(14.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme.foreground),
+                                            )
+                                            .child(lbl_open_terminal),
                                     )
                             }),
                     )
@@ -8361,7 +8527,6 @@ impl Render for TilingGridView {
                 let menu_w = 160.0_f32;
                 let menu_x = (f32::from(pos.x) - menu_w + 16.0).max(8.0);
                 let menu_y = f32::from(pos.y) + 12.0;
-                let lbl_clear = t(self.state.locale, TextKey::BtnClear);
                 let lbl_restart = t(self.state.locale, TextKey::BtnRestart);
 
                 div()
@@ -8429,30 +8594,6 @@ impl Render for TilingGridView {
                             )
                             .child(
                                 div()
-                                    .id("pty-opts-clear")
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(4.0))
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .hover(move |s| s.bg(hover_item_bg))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(session) = this.state.pty_manager.get(menu_pty_id)
-                                        {
-                                            session.clear();
-                                        }
-                                        this.terminal_last_revisions.remove(&menu_pty_id);
-                                        this.terminal_options_menu = None;
-                                        cx.notify();
-                                    }))
-                                    .child(lbl_clear),
-                            )
-                            .child(
-                                div()
                                     .id("pty-opts-restart")
                                     .h_flex()
                                     .items_center()
@@ -8465,10 +8606,36 @@ impl Render for TilingGridView {
                                     .hover(move |s| s.bg(hover_item_bg))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this
+                                        let cwd = this
                                             .state
                                             .pty_manager
-                                            .restart(menu_pty_id, &this.state.workspace_root);
+                                            .get(menu_pty_id)
+                                            .map(|s| s.current_cwd())
+                                            .filter(|p| p.is_dir())
+                                            .or_else(|| {
+                                                let guard = this
+                                                    .state
+                                                    .layout
+                                                    .lock()
+                                                    .expect("mutex layout envenenado");
+                                                std::iter::once(&guard.main_window)
+                                                    .chain(guard.detached_windows.iter())
+                                                    .flat_map(|w| w.columns.iter())
+                                                    .flat_map(|c| c.cells.iter())
+                                                    .flat_map(|cell| cell.tabs.iter())
+                                                    .find_map(|tab| match tab {
+                                                        ToolTab::Terminal { pty_id, cwd, .. }
+                                                            if *pty_id == menu_pty_id =>
+                                                        {
+                                                            cwd.as_deref()
+                                                                .map(PathBuf::from)
+                                                                .filter(|p| p.is_dir())
+                                                        }
+                                                        _ => None,
+                                                    })
+                                            })
+                                            .unwrap_or_else(|| this.state.workspace_root.clone());
+                                        let _ = this.state.pty_manager.restart(menu_pty_id, &cwd);
                                         this.terminal_last_revisions.remove(&menu_pty_id);
                                         this.terminal_options_menu = None;
                                         this.status_message = "Terminal reiniciada".into();
@@ -8824,7 +8991,11 @@ fn tool_tab_for_dropped_path(workspace_root: &Path, dragged: &DraggedFile) -> To
         .into_owned();
 
     if dragged.is_dir {
-        return ToolTab::FileManager { current_path: rel };
+        return ToolTab::FileManager {
+            current_path: rel,
+            view_mode: FileManagerViewMode::Columns,
+            expanded_dirs: Vec::new(),
+        };
     }
 
     let ext = dragged

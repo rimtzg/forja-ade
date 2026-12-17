@@ -20,6 +20,7 @@ pub const ICON_WINDOWS: &str = "icons/mdi/microsoft-windows.svg";
 pub const ICON_LINUX: &str = "icons/mdi/linux.svg";
 pub const ICON_SOURCE_BRANCH: &str = "icons/mdi/source-branch.svg";
 pub const ICON_POWERLINE_ARROW: &str = "icons/mdi/powerline-arrow.svg";
+pub const ICON_CONSOLE: &str = "icons/mdi/console.svg";
 
 const MDI_ICONS: &[(&str, &[u8])] = &[
     (
@@ -113,6 +114,10 @@ const MDI_ICONS: &[(&str, &[u8])] = &[
     (
         ICON_POWERLINE_ARROW,
         include_bytes!("../assets/icons/mdi/powerline-arrow.svg"),
+    ),
+    (
+        ICON_CONSOLE,
+        include_bytes!("../assets/icons/mdi/console.svg"),
     ),
 ];
 
@@ -218,6 +223,7 @@ mod tests {
             ICON_LINUX,
             ICON_SOURCE_BRANCH,
             ICON_POWERLINE_ARROW,
+            ICON_CONSOLE,
         ] {
             let bytes = ForjaAssets
                 .load(path)

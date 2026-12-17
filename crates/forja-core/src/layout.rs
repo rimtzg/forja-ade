@@ -73,6 +73,15 @@ pub enum MarkdownViewMode {
     Preview,
 }
 
+/// Modo de visualización del explorador de archivos.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileManagerViewMode {
+    #[default]
+    Columns,
+    Tree,
+}
+
 /// Herramientas nativas alojables dentro de cada celda del *Tiling Grid*.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", content = "data")]
@@ -81,12 +90,23 @@ pub enum ToolTab {
     MarkdownEditor { path: String, mode: MarkdownViewMode },
     CodeEditor { path: String, cursor_line: Option<usize> },
     GitVisual { repository_id: String },
-    Terminal { pty_id: Uuid, title: String },
+    Terminal {
+        pty_id: Uuid,
+        title: String,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
     ProcessOrchestrator { workspace_id: String },
     /// Panel de control, navegación, consola JS y red conectado al Chromium standalone.
     ChromiumBrowser { url: String, debug_port: u16 },
     MobileEmulator { device_id: String, platform: String },
-    FileManager { current_path: String },
+    FileManager {
+        current_path: String,
+        #[serde(default)]
+        view_mode: FileManagerViewMode,
+        #[serde(default)]
+        expanded_dirs: Vec<String>,
+    },
     DatabaseClient { connection_id: String },
     DockerManager,
     MediaPdfViewer { path: String },
@@ -110,6 +130,8 @@ impl WorkspaceLayout {
                         active_tab_index: 0,
                         tabs: vec![ToolTab::FileManager {
                             current_path: root_path.into(),
+                            view_mode: FileManagerViewMode::Columns,
+                            expanded_dirs: Vec::new(),
                         }],
                     }],
                 }],
@@ -459,7 +481,8 @@ impl WorkspaceLayout {
         for window in self.windows_mut() {
             for col in &mut window.columns {
                 if let Some(cell) = col.cells.iter_mut().find(|c| c.id == cell_id) {
-                    if let Some(ToolTab::FileManager { current_path }) = cell.tabs.get_mut(tab_index)
+                    if let Some(ToolTab::FileManager { current_path, .. }) =
+                        cell.tabs.get_mut(tab_index)
                     {
                         *current_path = new_path;
                     }
@@ -468,6 +491,82 @@ impl WorkspaceLayout {
             }
         }
         Err(ForjaError::LayoutNodeNotFound(cell_id))
+    }
+
+    /// Alterna el modo de vista (`Columns` / `Tree`) de una pestaña `ToolTab::FileManager`.
+    pub fn toggle_file_manager_view_mode(
+        &mut self,
+        cell_id: Uuid,
+        tab_index: usize,
+    ) -> Result<FileManagerViewMode> {
+        for window in self.windows_mut() {
+            for col in &mut window.columns {
+                if let Some(cell) = col.cells.iter_mut().find(|c| c.id == cell_id) {
+                    if let Some(ToolTab::FileManager { view_mode, .. }) =
+                        cell.tabs.get_mut(tab_index)
+                    {
+                        *view_mode = match *view_mode {
+                            FileManagerViewMode::Columns => FileManagerViewMode::Tree,
+                            FileManagerViewMode::Tree => FileManagerViewMode::Columns,
+                        };
+                        return Ok(*view_mode);
+                    }
+                    return Ok(FileManagerViewMode::Columns);
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(cell_id))
+    }
+
+    /// Alterna si una carpeta está expandida en la vista de árbol de una pestaña `ToolTab::FileManager`.
+    pub fn toggle_file_manager_expanded_dir(
+        &mut self,
+        cell_id: Uuid,
+        tab_index: usize,
+        dir_path: String,
+    ) -> Result<bool> {
+        for window in self.windows_mut() {
+            for col in &mut window.columns {
+                if let Some(cell) = col.cells.iter_mut().find(|c| c.id == cell_id) {
+                    if let Some(ToolTab::FileManager { expanded_dirs, .. }) =
+                        cell.tabs.get_mut(tab_index)
+                    {
+                        if let Some(pos) = expanded_dirs.iter().position(|p| p == &dir_path) {
+                            expanded_dirs.remove(pos);
+                            return Ok(false);
+                        }
+                        expanded_dirs.push(dir_path);
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(cell_id))
+    }
+
+    /// Actualiza el directorio de trabajo guardado (`cwd`) de una pestaña `ToolTab::Terminal`.
+    pub fn set_terminal_cwd(&mut self, pty_id: Uuid, new_cwd: String) -> bool {
+        for window in self.windows_mut() {
+            for col in &mut window.columns {
+                for cell in &mut col.cells {
+                    for tab in &mut cell.tabs {
+                        if let ToolTab::Terminal {
+                            pty_id: id, cwd, ..
+                        } = tab
+                            && *id == pty_id
+                        {
+                            if cwd.as_deref() == Some(new_cwd.as_str()) {
+                                return false;
+                            }
+                            *cwd = Some(new_cwd);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Actualiza el modo de vista (`Raw`, `Split`, `Preview`) de una pestaña `ToolTab::MarkdownEditor`.
@@ -977,7 +1076,7 @@ impl ToolTab {
                 None => format!("Archivo: {path}"),
             },
             Self::GitVisual { repository_id } => format!("Repositorio Git: {repository_id}"),
-            Self::Terminal { pty_id, title } => format!("Terminal PTY '{title}' ({pty_id})"),
+            Self::Terminal { pty_id, title, .. } => format!("Terminal PTY '{title}' ({pty_id})"),
             Self::ProcessOrchestrator { workspace_id } => {
                 format!("Orquestador de procesos del workspace '{workspace_id}'")
             }
@@ -987,7 +1086,7 @@ impl ToolTab {
             Self::MobileEmulator { device_id, platform } => {
                 format!("Emulador {platform}: {device_id}")
             }
-            Self::FileManager { current_path } => format!("Directorio activo: {current_path}"),
+            Self::FileManager { current_path, .. } => format!("Directorio activo: {current_path}"),
             Self::DatabaseClient { connection_id } => format!("Conexión de BD: {connection_id}"),
             Self::DockerManager => "Orquestador de contenedores Docker/Compose".into(),
             Self::MediaPdfViewer { path } => format!("Visualizador multimedia/PDF: {path}"),
@@ -1023,6 +1122,7 @@ mod tests {
                 ToolTab::Terminal {
                     pty_id: Uuid::new_v4(),
                     title: "zsh".into(),
+                    cwd: None,
                 },
             )
             .unwrap();
@@ -1328,5 +1428,97 @@ mod tests {
         });
         assert!(layout.prune_empty_detached_windows());
         assert_eq!(layout.detached_windows.len(), 1);
+    }
+
+    #[test]
+    fn persists_file_manager_view_mode_and_expanded_dirs_per_tab() {
+        let legacy_json = r#"{"type":"FileManager","data":{"current_path":"src"}}"#;
+        let legacy_tab: ToolTab = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            legacy_tab,
+            ToolTab::FileManager {
+                current_path: "src".into(),
+                view_mode: FileManagerViewMode::Columns,
+                expanded_dirs: Vec::new(),
+            }
+        );
+
+        let mut layout = WorkspaceLayout::default_for_workspace("test", ".");
+        let cell_id = layout.main_window.columns[0].cells[0].id;
+        layout
+            .add_tab(
+                cell_id,
+                ToolTab::FileManager {
+                    current_path: "crates".into(),
+                    view_mode: FileManagerViewMode::Columns,
+                    expanded_dirs: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            layout.toggle_file_manager_view_mode(cell_id, 0).unwrap(),
+            FileManagerViewMode::Tree
+        );
+        assert!(
+            layout
+                .toggle_file_manager_expanded_dir(cell_id, 0, "/tmp/src".into())
+                .unwrap()
+        );
+
+        let serialized = serde_json::to_string(&layout).unwrap();
+        let restored: WorkspaceLayout = serde_json::from_str(&serialized).unwrap();
+        let tabs = &restored.main_window.columns[0].cells[0].tabs;
+        assert_eq!(
+            tabs[0],
+            ToolTab::FileManager {
+                current_path: ".".into(),
+                view_mode: FileManagerViewMode::Tree,
+                expanded_dirs: vec!["/tmp/src".into()],
+            }
+        );
+        assert_eq!(
+            tabs[1],
+            ToolTab::FileManager {
+                current_path: "crates".into(),
+                view_mode: FileManagerViewMode::Columns,
+                expanded_dirs: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn persists_terminal_cwd_and_supports_legacy_json() {
+        let pty_id = Uuid::new_v4();
+        let legacy_json = format!(
+            r#"{{"type":"Terminal","data":{{"pty_id":"{pty_id}","title":"zsh"}}}}"#
+        );
+        let legacy_tab: ToolTab = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(
+            legacy_tab,
+            ToolTab::Terminal {
+                pty_id,
+                title: "zsh".into(),
+                cwd: None,
+            }
+        );
+
+        let mut layout = WorkspaceLayout::default_for_workspace("test", ".");
+        let cell_id = layout.main_window.columns[0].cells[0].id;
+        layout.add_tab(cell_id, legacy_tab).unwrap();
+
+        assert!(layout.set_terminal_cwd(pty_id, "/tmp/demo".into()));
+        assert!(!layout.set_terminal_cwd(pty_id, "/tmp/demo".into()));
+
+        let serialized = serde_json::to_string(&layout).unwrap();
+        let restored: WorkspaceLayout = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(
+            restored.main_window.columns[0].cells[0].tabs[1],
+            ToolTab::Terminal {
+                pty_id,
+                title: "zsh".into(),
+                cwd: Some("/tmp/demo".into()),
+            }
+        );
     }
 }

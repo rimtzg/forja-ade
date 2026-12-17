@@ -34,6 +34,13 @@ pub struct StyledLine {
     pub spans: Vec<StyledSpan>,
 }
 
+/// Instantánea de líneas estilizadas junto con la posición actual del cursor `(fila, columna)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StyledTerminalView {
+    pub lines: Vec<StyledLine>,
+    pub cursor: (usize, usize),
+}
+
 impl StyledLine {
     pub fn plain_text(&self) -> String {
         let mut out = String::new();
@@ -105,7 +112,7 @@ pub struct PtySession {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
-    lines: Arc<Mutex<VecDeque<StyledLine>>>,
+    buffer: Arc<Mutex<TerminalBuffer>>,
     current_cwd: Arc<Mutex<PathBuf>>,
     git_info: Arc<Mutex<Option<TerminalGitInfo>>>,
     revision: Arc<AtomicU64>,
@@ -143,13 +150,13 @@ impl PtySession {
         let initial_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let initial_git = detect_git_info(&initial_cwd);
 
-        let lines = Arc::new(Mutex::new(VecDeque::from([StyledLine::default()])));
+        let buffer = Arc::new(Mutex::new(TerminalBuffer::new(24, 100)));
         let current_cwd = Arc::new(Mutex::new(initial_cwd));
         let git_info = Arc::new(Mutex::new(initial_git));
         let revision = Arc::new(AtomicU64::new(1));
         let alive = Arc::new(AtomicBool::new(true));
 
-        let lines_bg = Arc::clone(&lines);
+        let buffer_bg = Arc::clone(&buffer);
         let cwd_bg = Arc::clone(&current_cwd);
         let git_bg = Arc::clone(&git_info);
         let rev_bg = Arc::clone(&revision);
@@ -158,17 +165,16 @@ impl PtySession {
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             let mut ansi = AnsiParser::default();
-            let mut pending_cr = false;
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
                         let chunk = String::from_utf8_lossy(&buf[..n]);
-                        let (styled_chars, cwd_updates) = ansi.feed(&chunk);
+                        let (events, cwd_updates) = ansi.feed(&chunk);
                         let mut updated = false;
-                        if !styled_chars.is_empty() {
-                            let mut guard = lines_bg.lock().expect("mutex de líneas PTY envenenado");
-                            apply_terminal_text(&mut guard, &styled_chars, &mut pending_cr);
+                        if !events.is_empty() {
+                            let mut guard = buffer_bg.lock().expect("mutex de líneas PTY envenenado");
+                            guard.apply_events(&events);
                             updated = true;
                         }
                         if let Some(new_cwd) = cwd_updates.into_iter().last() {
@@ -196,7 +202,7 @@ impl PtySession {
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
             child: Mutex::new(child),
-            lines,
+            buffer,
             current_cwd,
             git_info,
             revision,
@@ -218,26 +224,35 @@ impl PtySession {
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> anyhow::Result<()> {
+        let rows = rows.max(4);
+        let cols = cols.max(20);
         let master = self.master.lock().expect("mutex master PTY envenenado");
         master.resize(PtySize {
-            rows: rows.max(4),
-            cols: cols.max(20),
+            rows,
+            cols,
             pixel_width: 0,
             pixel_height: 0,
         })?;
+        if let Ok(mut guard) = self.buffer.lock() {
+            guard.set_viewport(rows as usize, cols as usize);
+        }
         Ok(())
     }
 
     pub fn snapshot_lines(&self, max_lines: usize) -> Vec<String> {
-        let guard = self.lines.lock().expect("mutex líneas PTY envenenado");
-        let start = guard.len().saturating_sub(max_lines);
-        guard.iter().skip(start).map(StyledLine::plain_text).collect()
+        self.snapshot_styled_lines(max_lines)
+            .iter()
+            .map(StyledLine::plain_text)
+            .collect()
     }
 
     pub fn snapshot_styled_lines(&self, max_lines: usize) -> Vec<StyledLine> {
-        let guard = self.lines.lock().expect("mutex líneas PTY envenenado");
-        let start = guard.len().saturating_sub(max_lines);
-        guard.iter().skip(start).cloned().collect()
+        self.snapshot_styled_view(max_lines).lines
+    }
+
+    pub fn snapshot_styled_view(&self, max_lines: usize) -> StyledTerminalView {
+        let guard = self.buffer.lock().expect("mutex líneas PTY envenenado");
+        guard.snapshot_view(max_lines)
     }
 
     pub fn current_cwd(&self) -> PathBuf {
@@ -255,9 +270,8 @@ impl PtySession {
     }
 
     pub fn clear(&self) {
-        let mut guard = self.lines.lock().expect("mutex líneas PTY envenenado");
+        let mut guard = self.buffer.lock().expect("mutex líneas PTY envenenado");
         guard.clear();
-        guard.push_back(StyledLine::default());
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -346,44 +360,311 @@ fn default_shell() -> String {
     }
 }
 
-fn apply_terminal_text(
-    lines: &mut VecDeque<StyledLine>,
-    chars: &[(char, AnsiStyle)],
-    pending_cr: &mut bool,
-) {
-    if lines.is_empty() {
-        lines.push_back(StyledLine::default());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TermCell {
+    ch: char,
+    style: AnsiStyle,
+}
+
+impl Default for TermCell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            style: AnsiStyle::default(),
+        }
     }
-    for &(ch, style) in chars {
-        match ch {
-            '\n' => {
-                *pending_cr = false;
-                lines.push_back(StyledLine::default());
-                while lines.len() > MAX_PTY_LINES {
-                    lines.pop_front();
-                }
+}
+
+struct TerminalBuffer {
+    rows: VecDeque<Vec<TermCell>>,
+    cursor_row: usize,
+    cursor_col: usize,
+    saved_cursor: Option<(usize, usize)>,
+    viewport_rows: usize,
+    viewport_cols: usize,
+}
+
+impl TerminalBuffer {
+    fn new(viewport_rows: usize, viewport_cols: usize) -> Self {
+        Self {
+            rows: VecDeque::from([Vec::new()]),
+            cursor_row: 0,
+            cursor_col: 0,
+            saved_cursor: None,
+            viewport_rows: viewport_rows.max(4),
+            viewport_cols: viewport_cols.max(20),
+        }
+    }
+
+    fn set_viewport(&mut self, rows: usize, cols: usize) {
+        self.viewport_rows = rows.max(4);
+        self.viewport_cols = cols.max(20);
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.rows.push_back(Vec::new());
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.saved_cursor = None;
+    }
+
+    fn ensure_row(&mut self, row: usize) {
+        while self.rows.len() <= row {
+            self.rows.push_back(Vec::new());
+        }
+        while self.rows.len() > MAX_PTY_LINES {
+            self.rows.pop_front();
+            self.cursor_row = self.cursor_row.saturating_sub(1);
+            if let Some((sr, sc)) = self.saved_cursor {
+                self.saved_cursor = Some((sr.saturating_sub(1), sc));
             }
-            '\r' => {
-                *pending_cr = true;
-            }
-            '\x08' => {
-                *pending_cr = false;
-                if let Some(last) = lines.back_mut() {
-                    last.pop_char();
-                }
-            }
-            c if c.is_control() && c != '\t' => {}
-            c => {
-                if let Some(last) = lines.back_mut() {
-                    if *pending_cr {
-                        last.clear();
-                        *pending_cr = false;
+        }
+    }
+
+    fn write_char(&mut self, ch: char, style: AnsiStyle) {
+        if self.cursor_col >= self.viewport_cols {
+            self.cursor_row += 1;
+            self.cursor_col = 0;
+        }
+        self.ensure_row(self.cursor_row);
+        let row_idx = self.cursor_row.min(self.rows.len().saturating_sub(1));
+        let row = &mut self.rows[row_idx];
+        if row.len() <= self.cursor_col {
+            row.resize(self.cursor_col + 1, TermCell::default());
+        }
+        row[self.cursor_col] = TermCell { ch, style };
+        self.cursor_col += 1;
+    }
+
+    fn apply_events(&mut self, events: &[AnsiEvent]) {
+        for ev in events {
+            match ev {
+                AnsiEvent::Char(ch, style) => match *ch {
+                    '\r' => self.cursor_col = 0,
+                    '\n' => {
+                        self.cursor_row += 1;
+                        self.ensure_row(self.cursor_row);
                     }
-                    last.push_char(c, style);
+                    '\x08' => {
+                        self.cursor_col = self.cursor_col.saturating_sub(1);
+                    }
+                    '\t' => {
+                        let next_tab = ((self.cursor_col / 8) + 1) * 8;
+                        self.cursor_col = next_tab.min(self.viewport_cols.saturating_sub(1));
+                    }
+                    c if c.is_control() => {}
+                    c => self.write_char(c, *style),
+                },
+                AnsiEvent::SaveCursor => {
+                    self.saved_cursor = Some((self.cursor_row, self.cursor_col));
+                }
+                AnsiEvent::RestoreCursor => {
+                    if let Some((r, c)) = self.saved_cursor {
+                        self.cursor_row = r.min(self.rows.len().saturating_sub(1));
+                        self.cursor_col = c;
+                    }
+                }
+                AnsiEvent::ReverseIndex => {
+                    self.cursor_row = self.cursor_row.saturating_sub(1);
+                }
+                AnsiEvent::Csi { final_byte, params } => {
+                    self.apply_csi(*final_byte, params);
                 }
             }
         }
     }
+
+    fn apply_csi(&mut self, final_byte: char, params: &str) {
+        if params.starts_with('?') || params.starts_with('>') {
+            return;
+        }
+        let p = |idx: usize, default: usize| -> usize {
+            params
+                .split(';')
+                .nth(idx)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(default)
+        };
+
+        match final_byte {
+            'A' => {
+                let n = p(0, 1).max(1);
+                self.cursor_row = self.cursor_row.saturating_sub(n);
+            }
+            'B' => {
+                let n = p(0, 1).max(1);
+                self.cursor_row += n;
+                self.ensure_row(self.cursor_row);
+            }
+            'C' => {
+                let n = p(0, 1).max(1);
+                self.cursor_col = (self.cursor_col + n).min(self.viewport_cols);
+            }
+            'D' => {
+                let n = p(0, 1).max(1);
+                self.cursor_col = self.cursor_col.saturating_sub(n);
+            }
+            'E' => {
+                let n = p(0, 1).max(1);
+                self.cursor_row += n;
+                self.cursor_col = 0;
+                self.ensure_row(self.cursor_row);
+            }
+            'F' => {
+                let n = p(0, 1).max(1);
+                self.cursor_row = self.cursor_row.saturating_sub(n);
+                self.cursor_col = 0;
+            }
+            'G' => {
+                let col = p(0, 1).max(1) - 1;
+                self.cursor_col = col.min(self.viewport_cols);
+            }
+            'H' | 'f' => {
+                let origin = self.rows.len().saturating_sub(self.viewport_rows);
+                let row = p(0, 1).max(1) - 1;
+                let col = p(1, 1).max(1) - 1;
+                self.cursor_row = origin + row;
+                self.cursor_col = col.min(self.viewport_cols);
+                self.ensure_row(self.cursor_row);
+            }
+            'K' => {
+                let mode = p(0, 0);
+                self.ensure_row(self.cursor_row);
+                let row_idx = self.cursor_row.min(self.rows.len().saturating_sub(1));
+                let row = &mut self.rows[row_idx];
+                match mode {
+                    0 => {
+                        if self.cursor_col < row.len() {
+                            row.truncate(self.cursor_col);
+                        }
+                    }
+                    1 => {
+                        let end = (self.cursor_col + 1).min(row.len());
+                        for cell in &mut row[..end] {
+                            *cell = TermCell::default();
+                        }
+                    }
+                    2 => row.clear(),
+                    _ => {}
+                }
+            }
+            'J' => {
+                let mode = p(0, 0);
+                self.ensure_row(self.cursor_row);
+                let row_idx = self.cursor_row.min(self.rows.len().saturating_sub(1));
+                match mode {
+                    0 => {
+                        if self.cursor_col < self.rows[row_idx].len() {
+                            self.rows[row_idx].truncate(self.cursor_col);
+                        }
+                        self.rows.truncate(row_idx + 1);
+                    }
+                    1 => {
+                        let origin = self.rows.len().saturating_sub(self.viewport_rows);
+                        for r in origin..row_idx {
+                            self.rows[r].clear();
+                        }
+                        let end = (self.cursor_col + 1).min(self.rows[row_idx].len());
+                        for cell in &mut self.rows[row_idx][..end] {
+                            *cell = TermCell::default();
+                        }
+                    }
+                    2 | 3 => self.clear(),
+                    _ => {}
+                }
+            }
+            'P' => {
+                let n = p(0, 1).max(1);
+                self.ensure_row(self.cursor_row);
+                let row_idx = self.cursor_row.min(self.rows.len().saturating_sub(1));
+                let row = &mut self.rows[row_idx];
+                if self.cursor_col < row.len() {
+                    let end = (self.cursor_col + n).min(row.len());
+                    row.drain(self.cursor_col..end);
+                }
+            }
+            '@' => {
+                let n = p(0, 1).max(1);
+                self.ensure_row(self.cursor_row);
+                let row_idx = self.cursor_row.min(self.rows.len().saturating_sub(1));
+                let row = &mut self.rows[row_idx];
+                if row.len() < self.cursor_col {
+                    row.resize(self.cursor_col, TermCell::default());
+                }
+                for _ in 0..n {
+                    row.insert(self.cursor_col, TermCell::default());
+                }
+                if row.len() > self.viewport_cols {
+                    row.truncate(self.viewport_cols);
+                }
+            }
+            'X' => {
+                let n = p(0, 1).max(1);
+                self.ensure_row(self.cursor_row);
+                let row_idx = self.cursor_row.min(self.rows.len().saturating_sub(1));
+                let row = &mut self.rows[row_idx];
+                let end = (self.cursor_col + n).min(row.len());
+                for cell in &mut row[self.cursor_col..end] {
+                    *cell = TermCell::default();
+                }
+            }
+            's' => {
+                self.saved_cursor = Some((self.cursor_row, self.cursor_col));
+            }
+            'u' => {
+                if let Some((r, c)) = self.saved_cursor {
+                    self.cursor_row = r.min(self.rows.len().saturating_sub(1));
+                    self.cursor_col = c;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn snapshot_view(&self, max_lines: usize) -> StyledTerminalView {
+        if self.rows.is_empty() {
+            return StyledTerminalView {
+                lines: vec![StyledLine::default()],
+                cursor: (0, 0),
+            };
+        }
+        let last_non_empty = self
+            .rows
+            .iter()
+            .rposition(|r| !r.is_empty())
+            .unwrap_or(0)
+            .max(self.cursor_row)
+            .min(self.rows.len() - 1);
+        let total = last_non_empty + 1;
+        let start = total.saturating_sub(max_lines);
+        let lines = self
+            .rows
+            .iter()
+            .skip(start)
+            .take(total - start)
+            .map(|row| {
+                let mut line = StyledLine::default();
+                for cell in row {
+                    line.push_char(cell.ch, cell.style);
+                }
+                line
+            })
+            .collect();
+        StyledTerminalView {
+            lines,
+            cursor: (self.cursor_row.saturating_sub(start), self.cursor_col),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum AnsiEvent {
+    Char(char, AnsiStyle),
+    Csi { final_byte: char, params: String },
+    SaveCursor,
+    RestoreCursor,
+    ReverseIndex,
 }
 
 #[derive(Default)]
@@ -405,14 +686,14 @@ enum AnsiState {
 }
 
 impl AnsiParser {
-    fn feed(&mut self, input: &str) -> (Vec<(char, AnsiStyle)>, Vec<PathBuf>) {
+    fn feed(&mut self, input: &str) -> (Vec<AnsiEvent>, Vec<PathBuf>) {
         let mut out = Vec::with_capacity(input.len());
         let mut cwd_updates = Vec::new();
         for ch in input.chars() {
             match self.state {
                 AnsiState::Normal => match ch {
                     '\x1b' => self.state = AnsiState::Esc,
-                    _ => out.push((ch, self.current_style)),
+                    _ => out.push(AnsiEvent::Char(ch, self.current_style)),
                 },
                 AnsiState::Esc => match ch {
                     '[' => {
@@ -423,12 +704,29 @@ impl AnsiParser {
                         self.osc_buf.clear();
                         self.state = AnsiState::Osc;
                     }
+                    '7' => {
+                        out.push(AnsiEvent::SaveCursor);
+                        self.state = AnsiState::Normal;
+                    }
+                    '8' => {
+                        out.push(AnsiEvent::RestoreCursor);
+                        self.state = AnsiState::Normal;
+                    }
+                    'M' => {
+                        out.push(AnsiEvent::ReverseIndex);
+                        self.state = AnsiState::Normal;
+                    }
                     _ => self.state = AnsiState::Normal,
                 },
                 AnsiState::Csi => {
                     if ('@'..='~').contains(&ch) {
                         if ch == 'm' {
                             apply_sgr(&mut self.current_style, &self.csi_buf);
+                        } else {
+                            out.push(AnsiEvent::Csi {
+                                final_byte: ch,
+                                params: std::mem::take(&mut self.csi_buf),
+                            });
                         }
                         self.csi_buf.clear();
                         self.state = AnsiState::Normal;
@@ -536,7 +834,7 @@ fn configure_shell_prompt(cmd: &mut CommandBuilder, shell: &str) {
                 "  printf '\\033]7;file://%s%s\\007' \"${HOST:-localhost}\" \"${PWD}\"\n",
                 "}\n",
                 "precmd_functions+=(_forja_precmd)\n",
-                "PROMPT=$'\\e[1;36m>\\e[0m '\n",
+                "PROMPT='%B%F{cyan}>%f%b '\n",
                 "RPROMPT=''\n",
                 "RPS1=''\n",
             );
@@ -786,16 +1084,16 @@ mod tests {
     #[test]
     fn ansi_parser_tracks_colors_styles_and_resets() {
         let mut parser = AnsiParser::default();
-        let mut lines = VecDeque::from([StyledLine::default()]);
-        let mut pending_cr = false;
+        let mut term = TerminalBuffer::new(24, 100);
 
         let input = "\x1b[1;31mERR\x1b[0m \x1b[38;5;196m256\x1b[0m \x1b[38;2;10;20;30;48:2::40:50:60mRGB\x1b[7mINV\x1b[0m";
-        let (chars, cwds) = parser.feed(input);
+        let (events, cwds) = parser.feed(input);
         assert!(cwds.is_empty());
-        apply_terminal_text(&mut lines, &chars, &mut pending_cr);
+        term.apply_events(&events);
+        let view = term.snapshot_view(100);
 
-        assert_eq!(lines[0].plain_text(), "ERR 256 RGBINV");
-        let spans = &lines[0].spans;
+        assert_eq!(view.lines[0].plain_text(), "ERR 256 RGBINV");
+        let spans = &view.lines[0].spans;
         assert_eq!(spans[0].text, "ERR");
         assert!(spans[0].style.bold);
         assert_eq!(spans[0].style.fg, Some(ansi_16_color(1)));
@@ -832,5 +1130,29 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let git = detect_git_info(&cwd);
         assert!(git.is_some());
+    }
+
+    #[test]
+    fn zsh_tab_completion_keeps_prompt_and_clears_on_enter() {
+        let mut parser = AnsiParser::default();
+        let mut term = TerminalBuffer::new(24, 100);
+
+        // Prompt "> cd super", then zsh prints completion list below and moves cursor back up
+        let (ev1, _) = parser.feed("> cd super\r\nsuper-a/  super-b/\r\n\x1b[2A\x1b[10C");
+        term.apply_events(&ev1);
+        let v1 = term.snapshot_view(100);
+        assert_eq!(v1.cursor, (0, 10));
+        assert_eq!(v1.lines.len(), 2);
+        assert_eq!(v1.lines[0].plain_text(), "> cd super");
+        assert_eq!(v1.lines[1].plain_text(), "super-a/  super-b/");
+
+        // User completes "-a/" on the same prompt line, then presses Enter which emits CSI J
+        let (ev2, _) = parser.feed("-a/\x1b[J\r\n");
+        term.apply_events(&ev2);
+        let v2 = term.snapshot_view(100);
+        assert_eq!(v2.lines.len(), 2);
+        assert_eq!(v2.lines[0].plain_text(), "> cd super-a/");
+        assert_eq!(v2.lines[1].plain_text(), "");
+        assert_eq!(v2.cursor, (1, 0));
     }
 }

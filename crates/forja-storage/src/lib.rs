@@ -461,6 +461,7 @@ mod tests {
                 ToolTab::Terminal {
                     pty_id: Uuid::new_v4(),
                     title: "zsh".into(),
+                    cwd: None,
                 },
             )
             .unwrap();
