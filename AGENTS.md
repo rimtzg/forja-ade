@@ -4,16 +4,16 @@
 
 - **Rama activa de desarrollo:** `develop`.
 - **Política de CI/CD Diferido:** `.github/workflows/` permanece vacío durante las Fases 1 a 5; los pipelines de GitHub Actions se implementan exclusivamente en la Fase 6.
-- **Documentación viva:** En cada commit que cierre un punto o hito, actualizar `README.md` y `AGENTS.md` con el estado actual de crates, módulos y comandos.
+- **Documentación viva:** En cada commit que cierre un punto o hito, actualizar `ROADMAP.md` con el estado de desarrollo, `README.md` con presentación/requisitos/comandos cuando corresponda y `AGENTS.md` con el estado actual de crates, módulos y convenciones.
 
 ## Estructura de Crates
 
 - `crates/forja-core`: Modelos de dominio sin dependencias de UI (`layout`, `i18n`, `config`, `ports`, `worktree`, `permissions`, `error`).
 - `crates/forja-storage`: SQLite embebido (`sqlx`, ruta resuelta con `directories::ProjectDirs`) y migraciones en `migrations/`.
-- `crates/forja-agents`: Contratos `AgentProvider` / `ExecutionMode` / `AgentEvent`, `CliAgentAdapter` y `OrchestratorDispatcher`.
+- `crates/forja-agents`: Contratos `AgentProvider` / `ExecutionMode` / `AgentEvent` (`provider`), `CliAgentAdapter` (`cli_adapter`) y `OrchestratorDispatcher` (`orchestrator`).
 - `crates/forja-tools`: Utilidades locales (`pty`, `process`, `files` Miller Columns, `rest` cliente HTTP, `cdp` controlador Chromium CDP, `git` motor Git con Squash & Merge, `docker` gestor Docker, `database` cliente SQLite, `mobile` simuladores iOS/Android, `media` visor multimedia/PDF).
 - `crates/forja-mcp`: Servidor MCP interno (`protocol`, `server`, `ipc`), IPC TCP loopback autenticado y binario `forja-mcp-bridge`.
-- `crates/forja-ui`: Aplicación GPUI + `gpui-kit 1.0` (binario `Forja-ADE`) con gramáticas `tree-sitter`, menús nativos del sistema, detección automática de idioma y modo claro/oscuro (`main.rs`, `grid.rs`, `chat.rs`, `editor.rs`, `markdown.rs`, `diff.rs`, `rest.rs`, `cdp.rs`, `git.rs`, `docker.rs`, `database.rs`, `mobile.rs`, `media.rs`, `palette.rs`).
+- `crates/forja-ui`: Aplicación GPUI + `gpui-kit 1.0` (binario `Forja-ADE`) con gramáticas `tree-sitter`, menús nativos del sistema, detección automática de idioma y modo claro/oscuro (`main.rs`, `launcher.rs`, `icons.rs`, `grid.rs`, `chat.rs`, `editor.rs`, `markdown.rs`, `diff.rs`, `rest.rs`, `cdp.rs`, `git.rs`, `docker.rs`, `database.rs`, `mobile.rs`, `media.rs`, `palette.rs`).
 
 ## Convenciones y Verificación Obligatoria
 
