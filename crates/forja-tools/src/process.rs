@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
-const MAX_PROCESS_LOGS: usize = 1000;
+const MAX_PROCESS_LOGS: usize = 5000;
 
 /// Estado de ejecución de un proceso gestionado por el orquestador.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +31,7 @@ pub struct ProcessSnapshot {
     pub depends_on: Vec<String>,
     pub status: ProcessStatus,
     pub logs: Vec<String>,
+    pub log_revision: u64,
 }
 
 struct ManagedProcess {
@@ -38,14 +39,19 @@ struct ManagedProcess {
     cwd: PathBuf,
     status: ProcessStatus,
     logs: VecDeque<String>,
+    log_revision: u64,
     stop_tx: Option<oneshot::Sender<()>>,
     assigned_port: Option<u16>,
 }
 
+struct OrchestratorInner {
+    order: Vec<String>,
+    processes: HashMap<String, ManagedProcess>,
+}
+
 /// Orquestador de procesos por workspace estilo `mprocs`.
 pub struct ProcessOrchestrator {
-    order: Vec<String>,
-    processes: Arc<RwLock<HashMap<String, ManagedProcess>>>,
+    inner: Arc<RwLock<OrchestratorInner>>,
     port_allocator: Arc<PortAllocator>,
     revision: Arc<AtomicU64>,
 }
@@ -81,6 +87,7 @@ impl ProcessOrchestrator {
                     cwd,
                     status: ProcessStatus::Stopped,
                     logs: VecDeque::new(),
+                    log_revision: 0,
                     stop_tx: None,
                     assigned_port: None,
                 },
@@ -88,61 +95,59 @@ impl ProcessOrchestrator {
         }
 
         Self {
-            order,
-            processes: Arc::new(RwLock::new(processes)),
+            inner: Arc::new(RwLock::new(OrchestratorInner { order, processes })),
             port_allocator,
             revision: Arc::new(AtomicU64::new(1)),
         }
     }
 
-    /// Crea un orquestador con procesos de demostración cuando el workspace aún no tiene `.forja/workspace.json`.
-    pub fn with_default_demo_processes(
-        workspace_root: PathBuf,
-        port_allocator: Arc<PortAllocator>,
-    ) -> Self {
-        let demo_processes = vec![
-            ProcessConfig {
-                id: "dev-heartbeat".into(),
-                repository: None,
-                command: "while true; do echo \"[forja] heartbeat on port $FORJA_PORT\"; sleep 2; done"
-                    .into(),
-                auto_start: false,
-                dynamic_port: true,
-                depends_on: vec![],
-            },
-            ProcessConfig {
-                id: "workspace-check".into(),
-                repository: None,
-                command: "cargo check --workspace".into(),
-                auto_start: false,
-                dynamic_port: false,
-                depends_on: vec![],
-            },
-        ];
-
-        let mut order = Vec::with_capacity(demo_processes.len());
-        let mut processes = HashMap::new();
-        for proc_cfg in demo_processes {
-            order.push(proc_cfg.id.clone());
-            processes.insert(
-                proc_cfg.id.clone(),
-                ManagedProcess {
-                    config: proc_cfg,
-                    cwd: workspace_root.clone(),
-                    status: ProcessStatus::Stopped,
-                    logs: VecDeque::new(),
-                    stop_tx: None,
-                    assigned_port: None,
-                },
-            );
-        }
-
+    /// Crea un orquestador vacío sin procesos configurados.
+    pub fn empty(_workspace_root: PathBuf, port_allocator: Arc<PortAllocator>) -> Self {
         Self {
-            order,
-            processes: Arc::new(RwLock::new(processes)),
+            inner: Arc::new(RwLock::new(OrchestratorInner {
+                order: Vec::new(),
+                processes: HashMap::new(),
+            })),
             port_allocator,
             revision: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    /// Agrega dinámicamente un proceso al orquestador.
+    pub fn add_process(&self, mut config: ProcessConfig, cwd: PathBuf) -> anyhow::Result<()> {
+        config.id = config.id.trim().to_string();
+        config.command = config.command.trim().to_string();
+        if config.id.is_empty() {
+            anyhow::bail!("El nombre del proceso no puede estar vacío");
+        }
+        if config.command.is_empty() {
+            anyhow::bail!("El comando del proceso no puede estar vacío");
+        }
+
+        let mut guard = self
+            .inner
+            .write()
+            .expect("mutex ProcessOrchestrator envenenado");
+        if guard.processes.contains_key(&config.id) {
+            anyhow::bail!("Ya existe un proceso con el nombre '{}'", config.id);
+        }
+
+        let id = config.id.clone();
+        guard.order.push(id.clone());
+        guard.processes.insert(
+            id,
+            ManagedProcess {
+                config,
+                cwd,
+                status: ProcessStatus::Stopped,
+                logs: VecDeque::new(),
+                log_revision: 0,
+                stop_tx: None,
+                assigned_port: None,
+            },
+        );
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn revision(&self) -> u64 {
@@ -152,8 +157,12 @@ impl ProcessOrchestrator {
     /// Inicia el proceso indicado, asignando `$FORJA_PORT` si `dynamic_port` está activo.
     pub async fn start(&self, id: &str) -> anyhow::Result<()> {
         let (command_str, cwd, dynamic_port) = {
-            let mut guard = self.processes.write().expect("mutex ProcessOrchestrator envenenado");
+            let mut guard = self
+                .inner
+                .write()
+                .expect("mutex ProcessOrchestrator envenenado");
             let proc = guard
+                .processes
                 .get_mut(id)
                 .ok_or_else(|| anyhow::anyhow!("Proceso '{}' no encontrado", id))?;
 
@@ -162,6 +171,7 @@ impl ProcessOrchestrator {
             }
 
             proc.logs.clear();
+            proc.log_revision += 1;
             (
                 proc.config.command.clone(),
                 proc.cwd.clone(),
@@ -177,6 +187,9 @@ impl ProcessOrchestrator {
 
         let mut cmd = shell_command(&command_str);
         cmd.current_dir(&cwd)
+            .env("FORCE_COLOR", "1")
+            .env("CLICOLOR_FORCE", "1")
+            .env("TERM", "xterm-256color")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -190,8 +203,11 @@ impl ProcessOrchestrator {
                 if let Some(port) = assigned_port {
                     self.port_allocator.release(port);
                 }
-                let mut guard = self.processes.write().expect("mutex ProcessOrchestrator envenenado");
-                if let Some(proc) = guard.get_mut(id) {
+                let mut guard = self
+                    .inner
+                    .write()
+                    .expect("mutex ProcessOrchestrator envenenado");
+                if let Some(proc) = guard.processes.get_mut(id) {
                     proc.status = ProcessStatus::Failed {
                         error: e.to_string(),
                     };
@@ -207,8 +223,11 @@ impl ProcessOrchestrator {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
         {
-            let mut guard = self.processes.write().expect("mutex ProcessOrchestrator envenenado");
-            if let Some(proc) = guard.get_mut(id) {
+            let mut guard = self
+                .inner
+                .write()
+                .expect("mutex ProcessOrchestrator envenenado");
+            if let Some(proc) = guard.processes.get_mut(id) {
                 proc.assigned_port = assigned_port;
                 proc.stop_tx = Some(stop_tx);
                 proc.status = ProcessStatus::Running {
@@ -217,6 +236,7 @@ impl ProcessOrchestrator {
                 };
                 push_log(
                     &mut proc.logs,
+                    &mut proc.log_revision,
                     format!(
                         "[forja] iniciado '{}' (pid={:?}, port={:?})",
                         id, pid, assigned_port
@@ -227,15 +247,15 @@ impl ProcessOrchestrator {
         }
 
         if let Some(out) = stdout {
-            let procs = Arc::clone(&self.processes);
+            let inner = Arc::clone(&self.inner);
             let rev = Arc::clone(&self.revision);
             let proc_id = id.to_string();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(out).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let mut guard = procs.write().expect("mutex ProcessOrchestrator envenenado");
-                    if let Some(proc) = guard.get_mut(&proc_id) {
-                        push_log(&mut proc.logs, line);
+                    let mut guard = inner.write().expect("mutex ProcessOrchestrator envenenado");
+                    if let Some(proc) = guard.processes.get_mut(&proc_id) {
+                        push_log(&mut proc.logs, &mut proc.log_revision, line);
                         rev.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -243,22 +263,22 @@ impl ProcessOrchestrator {
         }
 
         if let Some(err) = stderr {
-            let procs = Arc::clone(&self.processes);
+            let inner = Arc::clone(&self.inner);
             let rev = Arc::clone(&self.revision);
             let proc_id = id.to_string();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(err).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let mut guard = procs.write().expect("mutex ProcessOrchestrator envenenado");
-                    if let Some(proc) = guard.get_mut(&proc_id) {
-                        push_log(&mut proc.logs, format!("[stderr] {line}"));
+                    let mut guard = inner.write().expect("mutex ProcessOrchestrator envenenado");
+                    if let Some(proc) = guard.processes.get_mut(&proc_id) {
+                        push_log(&mut proc.logs, &mut proc.log_revision, format!("[stderr] {line}"));
                         rev.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             });
         }
 
-        let procs = Arc::clone(&self.processes);
+        let inner = Arc::clone(&self.inner);
         let rev = Arc::clone(&self.revision);
         let allocator = Arc::clone(&self.port_allocator);
         let proc_id = id.to_string();
@@ -266,12 +286,22 @@ impl ProcessOrchestrator {
         tokio::spawn(async move {
             let final_status = tokio::select! {
                 _ = &mut stop_rx => {
+                    if let Some(pid) = pid {
+                        terminate_process_tree_graceful(pid);
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            child.wait(),
+                        )
+                        .await;
+                        kill_process_tree_force(pid);
+                    }
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     ProcessStatus::Stopped
                 }
                 status = child.wait() => {
                     match status {
+                        Ok(s) if s.code() == Some(0) => ProcessStatus::Stopped,
                         Ok(s) => ProcessStatus::Exited { code: s.code() },
                         Err(e) => ProcessStatus::Failed { error: e.to_string() },
                     }
@@ -282,12 +312,12 @@ impl ProcessOrchestrator {
                 allocator.release(port);
             }
 
-            let mut guard = procs.write().expect("mutex ProcessOrchestrator envenenado");
-            if let Some(proc) = guard.get_mut(&proc_id) {
+            let mut guard = inner.write().expect("mutex ProcessOrchestrator envenenado");
+            if let Some(proc) = guard.processes.get_mut(&proc_id) {
                 proc.stop_tx = None;
                 proc.assigned_port = None;
                 proc.status = final_status.clone();
-                push_log(&mut proc.logs, format!("[forja] estado: {final_status:?}"));
+                push_log(&mut proc.logs, &mut proc.log_revision, format!("[forja] estado: {final_status:?}"));
                 rev.fetch_add(1, Ordering::Relaxed);
             }
         });
@@ -298,8 +328,12 @@ impl ProcessOrchestrator {
     /// Detiene un proceso en ejecución y libera su puerto asignado.
     pub async fn stop(&self, id: &str) -> anyhow::Result<()> {
         let tx = {
-            let mut guard = self.processes.write().expect("mutex ProcessOrchestrator envenenado");
+            let mut guard = self
+                .inner
+                .write()
+                .expect("mutex ProcessOrchestrator envenenado");
             let proc = guard
+                .processes
                 .get_mut(id)
                 .ok_or_else(|| anyhow::anyhow!("Proceso '{}' no encontrado", id))?;
             if let Some(port) = proc.assigned_port.take() {
@@ -312,6 +346,53 @@ impl ProcessOrchestrator {
             let _ = tx.send(());
         }
         Ok(())
+    }
+
+    /// Detiene de forma síncrona todos los procesos en ejecución y sus árboles de hijos.
+    pub fn stop_all_sync(&self) {
+        let mut pids = Vec::new();
+        let mut txs = Vec::new();
+        {
+            let mut guard = self
+                .inner
+                .write()
+                .expect("mutex ProcessOrchestrator envenenado");
+            for proc in guard.processes.values_mut() {
+                if let ProcessStatus::Running { pid: Some(pid), .. } = proc.status {
+                    pids.push(pid);
+                }
+                if let Some(port) = proc.assigned_port.take() {
+                    self.port_allocator.release(port);
+                }
+                if let Some(tx) = proc.stop_tx.take() {
+                    txs.push(tx);
+                }
+                if matches!(proc.status, ProcessStatus::Running { .. }) {
+                    proc.status = ProcessStatus::Stopped;
+                    push_log(
+                        &mut proc.logs,
+                        &mut proc.log_revision,
+                        "[forja] detenido al cerrar".into(),
+                    );
+                }
+            }
+            if !pids.is_empty() || !txs.is_empty() {
+                self.revision.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for tx in txs {
+            let _ = tx.send(());
+        }
+        for &pid in &pids {
+            terminate_process_tree_graceful(pid);
+        }
+        if !pids.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            for &pid in &pids {
+                kill_process_tree_force(pid);
+            }
+        }
     }
 
     /// Reinicia el proceso indicado.
@@ -332,10 +413,14 @@ impl ProcessOrchestrator {
 
     /// Devuelve una instantánea no bloqueante de todos los procesos y sus logs recientes.
     pub fn snapshot(&self) -> Vec<ProcessSnapshot> {
-        let guard = self.processes.read().expect("mutex ProcessOrchestrator envenenado");
-        self.order
+        let guard = self
+            .inner
+            .read()
+            .expect("mutex ProcessOrchestrator envenenado");
+        guard
+            .order
             .iter()
-            .filter_map(|id| guard.get(id))
+            .filter_map(|id| guard.processes.get(id))
             .map(|proc| ProcessSnapshot {
                 id: proc.config.id.clone(),
                 command: proc.config.command.clone(),
@@ -344,18 +429,22 @@ impl ProcessOrchestrator {
                 depends_on: proc.config.depends_on.clone(),
                 status: proc.status.clone(),
                 logs: proc.logs.iter().cloned().collect(),
+                log_revision: proc.log_revision,
             })
             .collect()
     }
 
     fn topological_auto_order(&self) -> Vec<String> {
-        let guard = self.processes.read().expect("mutex ProcessOrchestrator envenenado");
+        let guard = self
+            .inner
+            .read()
+            .expect("mutex ProcessOrchestrator envenenado");
         let mut visited = HashSet::new();
         let mut result = Vec::new();
 
         fn visit(
             id: &str,
-            guard: &HashMap<String, ManagedProcess>,
+            processes: &HashMap<String, ManagedProcess>,
             visited: &mut HashSet<String>,
             result: &mut Vec<String>,
         ) {
@@ -363,10 +452,10 @@ impl ProcessOrchestrator {
                 return;
             }
             visited.insert(id.to_string());
-            if let Some(proc) = guard.get(id) {
+            if let Some(proc) = processes.get(id) {
                 for dep in &proc.config.depends_on {
-                    if guard.contains_key(dep) {
-                        visit(dep, guard, visited, result);
+                    if processes.contains_key(dep) {
+                        visit(dep, processes, visited, result);
                     }
                 }
                 if proc.config.auto_start {
@@ -375,22 +464,29 @@ impl ProcessOrchestrator {
             }
         }
 
-        for id in &self.order {
-            if let Some(proc) = guard.get(id)
+        for id in &guard.order {
+            if let Some(proc) = guard.processes.get(id)
                 && proc.config.auto_start
             {
-                visit(id, &guard, &mut visited, &mut result);
+                visit(id, &guard.processes, &mut visited, &mut result);
             }
         }
         result
     }
 }
 
-fn push_log(logs: &mut VecDeque<String>, line: String) {
+impl Drop for ProcessOrchestrator {
+    fn drop(&mut self) {
+        self.stop_all_sync();
+    }
+}
+
+fn push_log(logs: &mut VecDeque<String>, log_revision: &mut u64, line: String) {
     logs.push_back(line);
     while logs.len() > MAX_PROCESS_LOGS {
         logs.pop_front();
     }
+    *log_revision += 1;
 }
 
 fn shell_command(command: &str) -> Command {
@@ -404,7 +500,42 @@ fn shell_command(command: &str) -> Command {
     {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", command]);
+        cmd.process_group(0);
         cmd
+    }
+}
+
+fn terminate_process_tree_graceful(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn kill_process_tree_force(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        terminate_process_tree_graceful(pid);
     }
 }
 
@@ -543,5 +674,82 @@ mod tests {
         let snaps = orchestrator.snapshot();
         let manual = snaps.iter().find(|s| s.id == "manual").unwrap();
         assert_eq!(manual.status, ProcessStatus::Stopped);
+    }
+
+    #[test]
+    fn empty_orchestrator_supports_adding_processes_and_rejects_duplicates() {
+        let cwd = std::env::current_dir().unwrap();
+        let orchestrator = ProcessOrchestrator::empty(cwd.clone(), Arc::new(PortAllocator::default()));
+        assert!(orchestrator.snapshot().is_empty());
+
+        let proc_cfg = ProcessConfig {
+            id: "api-server".into(),
+            repository: None,
+            command: "cargo run".into(),
+            auto_start: true,
+            dynamic_port: false,
+            depends_on: vec![],
+        };
+        orchestrator.add_process(proc_cfg.clone(), cwd.clone()).unwrap();
+
+        let snaps = orchestrator.snapshot();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].id, "api-server");
+        assert_eq!(snaps[0].command, "cargo run");
+        assert!(snaps[0].auto_start);
+
+        let dup_err = orchestrator.add_process(proc_cfg, cwd);
+        assert!(dup_err.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_kills_grandchild_process_in_process_group() {
+        let cwd = std::env::current_dir().unwrap();
+        let orchestrator = ProcessOrchestrator::empty(cwd.clone(), Arc::new(PortAllocator::default()));
+        let proc_cfg = ProcessConfig {
+            id: "tree-test".into(),
+            repository: None,
+            command: "sleep 30 & echo GRANDCHILD:$!; wait".into(),
+            auto_start: false,
+            dynamic_port: false,
+            depends_on: vec![],
+        };
+        orchestrator.add_process(proc_cfg, cwd).unwrap();
+        orchestrator.start("tree-test").await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut grandchild_pid: Option<u32> = None;
+        while Instant::now() < deadline {
+            let snaps = orchestrator.snapshot();
+            if let Some(line) = snaps[0].logs.iter().find(|l| l.starts_with("GRANDCHILD:"))
+                && let Ok(pid) = line.trim_start_matches("GRANDCHILD:").trim().parse::<u32>()
+            {
+                grandchild_pid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let child_pid = grandchild_pid.expect("no se capturó PID del proceso hijo");
+
+        orchestrator.stop("tree-test").await.unwrap();
+
+        let stop_deadline = Instant::now() + Duration::from_secs(3);
+        let mut child_dead = false;
+        while Instant::now() < stop_deadline {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &child_pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                child_dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(child_dead, "el proceso hijo {child_pid} siguió vivo tras stop()");
     }
 }

@@ -25,3 +25,5 @@
 - **UI con `gpui-kit 1.0`:**
   - Usar `cx.theme().clone()` o clonar valores antes de closures `cx.listener(...)` para evitar conflictos de préstamo con `cx`.
   - Los estados largos compartidos entre ventanas (`SharedAppState`) se sincronizan mediante revisión atómica y `Arc<Mutex<...>>`.
+  - **Iconos:** Todos los iconos de la interfaz deben ser archivos SVG de Pictogrammers Material Design Icons (`https://pictogrammers.com/library/mdi/`), guardados en `crates/forja-ui/assets/icons/mdi/` y registrados en `crates/forja-ui/src/icons.rs`.
+  - **Idioma oficial:** El idioma oficial y por defecto de la aplicación es el inglés (`Locale::En`), con soporte completo en español (`Locale::Es`) mediante `forja-core::i18n`.

@@ -30,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
             &cfg,
             port_allocator,
         )),
-        Err(_) => Arc::new(ProcessOrchestrator::with_default_demo_processes(
+        Err(_) => Arc::new(ProcessOrchestrator::empty(
             workspace_root.clone(),
             port_allocator,
         )),

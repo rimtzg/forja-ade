@@ -208,7 +208,7 @@ mod tests {
             "IPC Test",
             dir.path().to_string_lossy().into_owned(),
         );
-        let orchestrator = Arc::new(ProcessOrchestrator::with_default_demo_processes(
+        let orchestrator = Arc::new(ProcessOrchestrator::empty(
             dir.path().to_path_buf(),
             Arc::new(PortAllocator::default()),
         ));

@@ -154,14 +154,24 @@ fn launch_workspace_session(
     let chat_hub = Arc::new(ChatHub::new());
     let cdp = Arc::new(CdpController::new(9222));
     let orchestrator = match &config_opt {
-        Some(cfg) if !cfg.services.processes.is_empty() => Arc::new(
-            ProcessOrchestrator::from_config(workspace_root.clone(), cfg, Arc::clone(&port_allocator)),
-        ),
-        _ => Arc::new(ProcessOrchestrator::with_default_demo_processes(
+        Some(cfg) => Arc::new(ProcessOrchestrator::from_config(
+            workspace_root.clone(),
+            cfg,
+            Arc::clone(&port_allocator),
+        )),
+        None => Arc::new(ProcessOrchestrator::empty(
             workspace_root.clone(),
             Arc::clone(&port_allocator),
         )),
     };
+    let prev_orch = ctx
+        .active_orchestrator
+        .lock()
+        .expect("mutex active_orchestrator envenenado")
+        .replace(Arc::clone(&orchestrator));
+    if let Some(prev) = prev_orch {
+        prev.stop_all_sync();
+    }
     let orch_start = Arc::clone(&orchestrator);
     ctx.runtime.spawn(async move {
         let _ = orch_start.start_auto_processes().await;
@@ -271,6 +281,7 @@ fn main() -> anyhow::Result<()> {
         appearance_preference: Arc::new(Mutex::new(initial_appearance)),
         is_quitting: Arc::new(AtomicBool::new(false)),
         is_switching_workspace: Arc::new(AtomicBool::new(false)),
+        active_orchestrator: Arc::new(Mutex::new(None)),
     };
 
     gpui_kit::application()
@@ -293,10 +304,32 @@ fn main() -> anyhow::Result<()> {
             ]);
 
             let is_quitting_for_action = Arc::clone(&launcher_ctx.is_quitting);
+            let orch_for_quit_action = Arc::clone(&launcher_ctx.active_orchestrator);
             cx.on_action(move |_: &QuitApp, cx| {
                 is_quitting_for_action.store(true, Ordering::SeqCst);
+                if let Some(orch) = orch_for_quit_action
+                    .lock()
+                    .expect("mutex active_orchestrator envenenado")
+                    .take()
+                {
+                    orch.stop_all_sync();
+                }
                 cx.quit();
             });
+
+            let orch_for_app_quit = Arc::clone(&launcher_ctx.active_orchestrator);
+            cx.on_app_quit(move |_cx| {
+                let orch = orch_for_app_quit
+                    .lock()
+                    .expect("mutex active_orchestrator envenenado")
+                    .take();
+                async move {
+                    if let Some(orch) = orch {
+                        orch.stop_all_sync();
+                    }
+                }
+            })
+            .detach();
 
             let appearance_for_action = Arc::clone(&launcher_ctx.appearance_preference);
             let storage_for_appearance = launcher_ctx.storage.clone();
@@ -333,8 +366,16 @@ fn main() -> anyhow::Result<()> {
 
             cx.set_menus(build_app_menus(locale, initial_appearance));
             let is_switching_for_close = Arc::clone(&launcher_ctx.is_switching_workspace);
+            let orch_for_close = Arc::clone(&launcher_ctx.active_orchestrator);
             cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() && !is_switching_for_close.load(Ordering::SeqCst) {
+                    if let Some(orch) = orch_for_close
+                        .lock()
+                        .expect("mutex active_orchestrator envenenado")
+                        .take()
+                    {
+                        orch.stop_all_sync();
+                    }
                     cx.quit();
                 }
             })

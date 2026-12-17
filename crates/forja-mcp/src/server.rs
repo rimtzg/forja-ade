@@ -786,10 +786,23 @@ mod tests {
             "Forja Test",
             root.to_string_lossy().into_owned(),
         );
-        let orchestrator = Arc::new(ProcessOrchestrator::with_default_demo_processes(
+        let orchestrator = Arc::new(ProcessOrchestrator::empty(
             root.to_path_buf(),
             Arc::new(PortAllocator::default()),
         ));
+        orchestrator
+            .add_process(
+                forja_core::config::ProcessConfig {
+                    id: "dev-heartbeat".into(),
+                    repository: None,
+                    command: "echo ok".into(),
+                    auto_start: false,
+                    dynamic_port: false,
+                    depends_on: vec![],
+                },
+                root.to_path_buf(),
+            )
+            .unwrap();
         let backend = Arc::new(ForjaWorkspaceBackend {
             workspace_id: "default".into(),
             workspace_name: "Forja Test".into(),

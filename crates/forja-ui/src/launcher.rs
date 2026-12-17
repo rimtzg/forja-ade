@@ -36,6 +36,7 @@ pub struct LauncherContext {
     pub appearance_preference: Arc<Mutex<AppearancePreference>>,
     pub is_quitting: Arc<AtomicBool>,
     pub is_switching_workspace: Arc<AtomicBool>,
+    pub active_orchestrator: Arc<Mutex<Option<Arc<forja_tools::ProcessOrchestrator>>>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]

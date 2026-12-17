@@ -43,7 +43,7 @@ pub use mobile::{
 pub use process::{ProcessOrchestrator, ProcessSnapshot, ProcessStatus};
 pub use pty::{
     AnsiStyle, PtyManager, PtySession, StyledLine, StyledSpan, StyledTerminalView,
-    TerminalGitInfo, detect_git_info,
+    TerminalGitInfo, detect_git_info, parse_ansi_lines,
 };
 pub use rest::{
     HttpMethod, RestRequestSpec, RestResponse, execute_rest_request, format_headers_text,

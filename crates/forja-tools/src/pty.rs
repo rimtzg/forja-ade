@@ -1055,6 +1055,77 @@ fn ansi_256_color(idx: u8) -> u32 {
     }
 }
 
+/// Convierte líneas de texto con secuencias ANSI SGR en `StyledLine` reutilizable por la UI.
+pub fn parse_ansi_lines(lines: &[String]) -> Vec<StyledLine> {
+    let mut current_style = AnsiStyle::default();
+    let mut result = Vec::with_capacity(lines.len());
+
+    for line in lines {
+        let mut styled_line = StyledLine::default();
+        let bytes = line.as_bytes();
+        let mut i = 0;
+
+        while i < bytes.len() {
+            if bytes[i] == b'\x1b' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                    let mut j = i + 2;
+                    while j < bytes.len() && !(0x40..=0x7E).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    if j < bytes.len() {
+                        if bytes[j] == b'm'
+                            && let Ok(params) = std::str::from_utf8(&bytes[i + 2..j])
+                        {
+                            apply_sgr(&mut current_style, params);
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                    let mut j = i + 2;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\x07' {
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == b'\x1b' && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+
+            if bytes[i] == b'\r' {
+                i += 1;
+                continue;
+            }
+
+            if let Ok(rest) = std::str::from_utf8(&bytes[i..])
+                && let Some(ch) = rest.chars().next()
+            {
+                if ch == '\t' || !ch.is_control() {
+                    styled_line.push_char(ch, current_style);
+                }
+                i += ch.len_utf8();
+            } else {
+                i += 1;
+            }
+        }
+
+        result.push(styled_line);
+    }
+
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1154,5 +1225,24 @@ mod tests {
         assert_eq!(v2.lines[0].plain_text(), "> cd super-a/");
         assert_eq!(v2.lines[1].plain_text(), "");
         assert_eq!(v2.cursor, (1, 0));
+    }
+
+    #[test]
+    fn parse_ansi_lines_extracts_sgr_colors_and_strips_escapes() {
+        let lines = vec![
+            "\x1b[32m[ESLint]\x1b[39m Found 0 error".to_string(),
+            "\x1b[1;31mERR\x1b[0m plain".to_string(),
+        ];
+        let parsed = parse_ansi_lines(&lines);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].plain_text(), "[ESLint] Found 0 error");
+        assert_eq!(parsed[0].spans[0].text, "[ESLint]");
+        assert_eq!(parsed[0].spans[0].style.fg, Some(ansi_16_color(2)));
+        assert_eq!(parsed[0].spans[1].style.fg, None);
+        assert_eq!(parsed[1].spans[0].text, "ERR");
+        assert!(parsed[1].spans[0].style.bold);
+        assert_eq!(parsed[1].spans[0].style.fg, Some(ansi_16_color(1)));
+        assert_eq!(parsed[1].spans[1].text, " plain");
+        assert_eq!(parsed[1].spans[1].style, AnsiStyle::default());
     }
 }

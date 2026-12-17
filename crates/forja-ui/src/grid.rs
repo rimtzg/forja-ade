@@ -10,9 +10,10 @@ use crate::git::{GitPanelState, UnifiedDiffLineKind, parse_unified_diff};
 use crate::icons::{
     ICON_CHEVRON_RIGHT, ICON_CONSOLE, ICON_DOTS_VERTICAL, ICON_FILE_CODE_OUTLINE, ICON_FILE_MINUS,
     ICON_FILE_PLUS_OUTLINE, ICON_FILE_TREE, ICON_FOLDER_HOME_OUTLINE, ICON_FOLDER_OUTLINE,
-    ICON_FOLDER_PLUS_OUTLINE, ICON_POWERLINE_ARROW, ICON_SOURCE_BRANCH,
-    ICON_SOURCE_BRANCH_PLUS, ICON_SOURCE_MERGE, ICON_TRAY_ARROW_DOWN, ICON_TRAY_ARROW_UP,
-    ICON_VIEW_COLUMN_OUTLINE, current_os_icon, git_status_color, git_status_icon_path,
+    ICON_FOLDER_PLUS_OUTLINE, ICON_PLAY, ICON_POWERLINE_ARROW, ICON_RESTART, ICON_SOURCE_BRANCH,
+    ICON_SOURCE_BRANCH_PLUS, ICON_SOURCE_MERGE, ICON_STOP, ICON_TRAY_ARROW_DOWN,
+    ICON_TRAY_ARROW_UP, ICON_VIEW_COLUMN_OUTLINE, current_os_icon, git_status_color,
+    git_status_icon_path,
 };
 use crate::markdown::MarkdownBuffer;
 use crate::media::MediaViewerState;
@@ -25,7 +26,7 @@ use forja_core::{
     ToolTab, WindowBounds as CoreWindowBounds, WindowPlacementState, WorkspaceConfig,
     WorkspaceLayout, t,
 };
-use forja_core::config::RepositoryConfig;
+use forja_core::config::{ProcessConfig, RepositoryConfig};
 use forja_storage::{SavedRestRequestRecord, Storage};
 use forja_tools::{
     CdpController, HttpMethod, MediaKind, MobilePlatform, ProcessOrchestrator, ProcessStatus,
@@ -34,10 +35,11 @@ use forja_tools::{
     checkout_branch, commit_file_diff, commit_files, commit_staged, container_action,
     container_logs, create_branch, create_directory_in, create_file_in, delete_file,
     execute_rest_request, file_diff, format_byte_size, inspect_repo, list_tables,
-    open_in_system_viewer, pull_repo, push_repo, quote_shell_path, run_query, shutdown_device,
-    squash_and_merge, stage_file, to_virtual_miller_path, unstage_file,
+    open_in_system_viewer, parse_ansi_lines, pull_repo, push_repo, quote_shell_path, run_query,
+    shutdown_device, squash_and_merge, stage_file, to_virtual_miller_path, unstage_file,
 };
 use gpui_kit::component::button::*;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Editor, Input, InputState};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::*;
@@ -601,6 +603,23 @@ struct FileManagerDeleteConfirm {
     error: Option<String>,
 }
 
+struct ProcessCreateModal {
+    name_input: Entity<InputState>,
+    command_input: Entity<InputState>,
+    directories: Vec<(String, PathBuf)>,
+    selected_dir_index: usize,
+    dir_dropdown_open: bool,
+    auto_start: bool,
+    error: Option<String>,
+}
+
+struct ProcessLogSelection {
+    process_id: String,
+    anchor: usize,
+    head: usize,
+    dragging: bool,
+}
+
 /// Vista del sistema *Tiling Grid* para una ventana específica (principal o desacoplada).
 pub struct TilingGridView {
     state: SharedAppState,
@@ -635,6 +654,11 @@ pub struct TilingGridView {
     media_viewers: HashMap<Uuid, MediaViewerState>,
     palette: Option<PaletteOverlayState>,
     selected_process_id: Option<String>,
+    process_log_scroll_handles: HashMap<String, ScrollHandle>,
+    process_log_last_revisions: HashMap<String, u64>,
+    process_log_focus_handles: HashMap<String, FocusHandle>,
+    process_log_selection: Option<ProcessLogSelection>,
+    process_create_modal: Option<ProcessCreateModal>,
     active_resize: Option<ActiveResize>,
     status_message: String,
 }
@@ -750,6 +774,11 @@ impl TilingGridView {
             media_viewers: HashMap::new(),
             palette: None,
             selected_process_id,
+            process_log_scroll_handles: HashMap::new(),
+            process_log_last_revisions: HashMap::new(),
+            process_log_focus_handles: HashMap::new(),
+            process_log_selection: None,
+            process_create_modal: None,
             active_resize: None,
             status_message: initial_status.into(),
         }
@@ -2616,18 +2645,36 @@ impl TilingGridView {
             self.selected_process_id = snapshots.first().map(|p| p.id.clone());
         }
         let selected_id = self.selected_process_id.clone();
+        let is_es = self.state.locale == Locale::Es;
 
         let mut list_items: Vec<AnyElement> = Vec::with_capacity(snapshots.len());
         for snap in &snapshots {
             let is_selected = selected_id.as_deref() == Some(snap.id.as_str());
             let (badge_label, badge_color) = match &snap.status {
-                ProcessStatus::Running { port: Some(p), .. } => {
-                    (format!("UP :{p}"), Hsla::from(rgb(0x22c55e)))
-                }
-                ProcessStatus::Running { port: None, .. } => {
-                    ("UP".into(), Hsla::from(rgb(0x22c55e)))
-                }
-                ProcessStatus::Stopped => ("DOWN".into(), theme.muted_foreground),
+                ProcessStatus::Running { port: Some(p), .. } => (
+                    if is_es {
+                        format!("Ejecutándose :{p}")
+                    } else {
+                        format!("Running :{p}")
+                    },
+                    Hsla::from(rgb(0x22c55e)),
+                ),
+                ProcessStatus::Running { port: None, .. } => (
+                    if is_es {
+                        "Ejecutándose".into()
+                    } else {
+                        "Running".into()
+                    },
+                    Hsla::from(rgb(0x22c55e)),
+                ),
+                ProcessStatus::Stopped => (
+                    if is_es {
+                        "Detenido".into()
+                    } else {
+                        "Stopped".into()
+                    },
+                    theme.muted_foreground,
+                ),
                 ProcessStatus::Exited { code } => {
                     (format!("EXIT({})", code.unwrap_or(-1)), theme.warning)
                 }
@@ -2683,13 +2730,23 @@ impl TilingGridView {
                             Button::new(ElementId::Name(
                                 format!("proc-toggle-{}", snap.id).into(),
                             ))
-                            .xsmall()
+                            .small()
                             .ghost()
-                            .label(if is_running {
-                                t(self.state.locale, TextKey::BtnStop)
-                            } else {
-                                t(self.state.locale, TextKey::BtnStart)
-                            })
+                            .child(
+                                svg()
+                                    .path(if is_running {
+                                        ICON_STOP
+                                    } else {
+                                        ICON_PLAY
+                                    })
+                                    .size(px(18.0))
+                                    .flex_shrink_0()
+                                    .text_color(if is_running {
+                                        Hsla::from(rgb(0xef4444))
+                                    } else {
+                                        Hsla::from(rgb(0x22c55e))
+                                    }),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 let orch = Arc::clone(&this.state.orchestrator);
@@ -2709,9 +2766,15 @@ impl TilingGridView {
                             Button::new(ElementId::Name(
                                 format!("proc-restart-{}", snap.id).into(),
                             ))
-                            .xsmall()
+                            .small()
                             .ghost()
-                            .label("↻")
+                            .child(
+                                svg()
+                                    .path(ICON_RESTART)
+                                    .size(px(18.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.foreground),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 let orch = Arc::clone(&this.state.orchestrator);
@@ -2735,20 +2798,203 @@ impl TilingGridView {
 
         let logs_panel = match selected_proc {
             Some(proc) => {
-                let tail_start = proc.logs.len().saturating_sub(60);
-                let log_text = if proc.logs.is_empty() {
-                    format!(
+                let mut output_text = String::new();
+                let mut ansi_spans: Vec<(std::ops::Range<usize>, forja_tools::AnsiStyle)> =
+                    Vec::new();
+
+                if proc.logs.is_empty() {
+                    output_text = format!(
                         "$ {}\n{}",
                         proc.command,
                         t(self.state.locale, TextKey::ProcessEmptyHint)
-                    )
+                    );
                 } else {
-                    proc.logs[tail_start..].join("\n")
-                };
+                    let styled_lines = parse_ansi_lines(&proc.logs);
+                    for (line_idx, line) in styled_lines.iter().enumerate() {
+                        if line_idx > 0 {
+                            output_text.push('\n');
+                        }
+                        for span in &line.spans {
+                            if span.text.is_empty() {
+                                continue;
+                            }
+                            let start = output_text.len();
+                            output_text.push_str(&span.text);
+                            let end = output_text.len();
+                            ansi_spans.push((start..end, span.style));
+                        }
+                    }
+                }
+
+                let url_ranges = find_urls_in_text(&output_text);
+                let active_sel = self
+                    .process_log_selection
+                    .as_ref()
+                    .filter(|s| s.process_id == proc.id)
+                    .and_then(|s| {
+                        let a = snap_to_char_boundary(&output_text, s.anchor);
+                        let b = snap_to_char_boundary(&output_text, s.head);
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        (lo < hi).then_some(lo..hi)
+                    });
+
+                let highlights = build_process_log_highlights(
+                    output_text.len(),
+                    &ansi_spans,
+                    &url_ranges,
+                    active_sel,
+                );
+                let styled_text = StyledText::new(output_text.clone()).with_highlights(highlights);
+                let text_layout = styled_text.layout().clone();
+
+                let scroll_handle = self
+                    .process_log_scroll_handles
+                    .entry(proc.id.clone())
+                    .or_insert_with(ScrollHandle::new)
+                    .clone();
+                let prev_rev = self
+                    .process_log_last_revisions
+                    .insert(proc.id.clone(), proc.log_revision);
+                if prev_rev != Some(proc.log_revision) {
+                    scroll_handle.scroll_to_bottom();
+                }
+
+                let log_focus_handle = self
+                    .process_log_focus_handles
+                    .entry(proc.id.clone())
+                    .or_insert_with(|| cx.focus_handle())
+                    .clone();
+
+                let proc_id_down = proc.id.clone();
+                let proc_id_move = proc.id.clone();
+                let proc_id_up = proc.id.clone();
+                let proc_id_key = proc.id.clone();
+                let focus_for_down = log_focus_handle.clone();
+                let layout_for_down = text_layout.clone();
+                let layout_for_move = text_layout.clone();
+                let text_for_down = output_text.clone();
+                let text_for_move = output_text.clone();
+                let text_for_key = output_text.clone();
+                let urls_for_down = url_ranges.clone();
+
+                let log_scroll_view = div()
+                    .id(ElementId::Name(format!("proc-log-scroll-{}", proc.id).into()))
+                    .track_focus(&log_focus_handle)
+                    .track_scroll(&scroll_handle)
+                    .flex_1()
+                    .size_full()
+                    .min_h_0()
+                    .p_3()
+                    .bg(rgb(0x111318))
+                    .text_color(rgb(0xd1d5db))
+                    .font_family("Menlo")
+                    .text_xs()
+                    .overflow_y_scroll()
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&focus_for_down, cx);
+                            let idx = match layout_for_down.index_for_position(event.position) {
+                                Ok(i) | Err(i) => i,
+                            };
+                            let idx = snap_to_char_boundary(&text_for_down, idx);
+
+                            if event.modifiers.secondary(cx)
+                                && let Some((_, url)) = urls_for_down
+                                    .iter()
+                                    .find(|(range, _)| range.start <= idx && idx < range.end)
+                            {
+                                cx.open_url(url);
+                                return;
+                            }
+
+                            this.process_log_selection = Some(ProcessLogSelection {
+                                process_id: proc_id_down.clone(),
+                                anchor: idx,
+                                head: idx,
+                                dragging: true,
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                        let Some(sel) = this.process_log_selection.as_mut() else {
+                            return;
+                        };
+                        if sel.process_id != proc_id_move || !sel.dragging {
+                            return;
+                        }
+                        if !event.dragging() {
+                            sel.dragging = false;
+                            return;
+                        }
+                        let idx = match layout_for_move.index_for_position(event.position) {
+                            Ok(i) | Err(i) => i,
+                        };
+                        let idx = snap_to_char_boundary(&text_for_move, idx);
+                        if sel.head != idx {
+                            sel.head = idx;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, _| {
+                            if let Some(sel) = this.process_log_selection.as_mut()
+                                && sel.process_id == proc_id_up
+                            {
+                                sel.dragging = false;
+                            }
+                        }),
+                    )
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if !event.keystroke.modifiers.secondary(cx) {
+                            return;
+                        }
+                        match event.keystroke.key.as_str() {
+                            "c" => {
+                                if let Some(sel) = this
+                                    .process_log_selection
+                                    .as_ref()
+                                    .filter(|s| s.process_id == proc_id_key)
+                                {
+                                    let a = snap_to_char_boundary(&text_for_key, sel.anchor);
+                                    let b = snap_to_char_boundary(&text_for_key, sel.head);
+                                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                                    if lo < hi {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            text_for_key[lo..hi].to_string(),
+                                        ));
+                                        this.status_message = if is_es {
+                                            "Texto copiado al portapapeles".into()
+                                        } else {
+                                            "Copied to clipboard".into()
+                                        };
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                            "a" => {
+                                this.process_log_selection = Some(ProcessLogSelection {
+                                    process_id: proc_id_key.clone(),
+                                    anchor: 0,
+                                    head: text_for_key.len(),
+                                    dragging: false,
+                                });
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(div().w_full().child(styled_text));
 
                 div()
                     .v_flex()
                     .flex_1()
+                    .h_full()
                     .min_w_0()
                     .min_h_0()
                     .child(
@@ -2764,25 +3010,74 @@ impl TilingGridView {
                     )
                     .child(
                         div()
+                            .relative()
                             .flex_1()
                             .size_full()
-                            .p_3()
-                            .bg(rgb(0x111318))
-                            .text_color(rgb(0xd1d5db))
-                            .font_family("Menlo")
-                            .text_xs()
-                            .overflow_hidden()
-                            .child(log_text),
+                            .min_h_0()
+                            .child(log_scroll_view)
+                            .child(
+                                gpui_kit::component::scroll::Scrollbar::vertical(&scroll_handle)
+                                    .id(ElementId::Name(
+                                        format!("proc-log-vbar-{}", proc.id).into(),
+                                    ))
+                                    .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                            ),
                     )
             }
             None => div()
                 .flex_1()
+                .h_full()
                 .p_4()
                 .child(t(self.state.locale, TextKey::ProcessNoneConfigured)),
         };
 
+        let top_bar = div()
+            .h_flex()
+            .items_center()
+            .justify_end()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                Button::new("proc-add-btn")
+                    .icon(IconName::Plus)
+                    .ghost()
+                    .xsmall()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let name_ph = if is_es { "Nombre del proceso..." } else { "Process name..." };
+                        let cmd_ph = if is_es { "Comando (ej. npm run dev)" } else { "Command (e.g. npm run dev)" };
+                        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder(name_ph));
+                        let command_input = cx.new(|cx| InputState::new(window, cx).placeholder(cmd_ph));
+                        let mut directories = this
+                            .state
+                            .workspace_folders
+                            .lock()
+                            .expect("mutex workspace_folders envenenado")
+                            .clone();
+                        if directories.is_empty() {
+                            directories.push((
+                                this.state.workspace_name.clone(),
+                                this.state.workspace_root.clone(),
+                            ));
+                        }
+                        this.process_create_modal = Some(ProcessCreateModal {
+                            name_input,
+                            command_input,
+                            directories,
+                            selected_dir_index: 0,
+                            dir_dropdown_open: false,
+                            auto_start: false,
+                            error: None,
+                        });
+                        cx.notify();
+                    })),
+            );
+
         div()
             .h_flex()
+            .items_stretch()
             .flex_1()
             .size_full()
             .min_h_0()
@@ -2791,12 +3086,20 @@ impl TilingGridView {
                     .v_flex()
                     .w(px(230.0))
                     .h_full()
-                    .p_2()
-                    .gap_1()
                     .border_r_1()
                     .border_color(theme.border)
                     .bg(theme.background)
-                    .children(list_items),
+                    .child(top_bar)
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .p_2()
+                            .gap_1()
+                            .overflow_hidden()
+                            .children(list_items),
+                    ),
             )
             .child(logs_panel)
             .into_any_element()
@@ -3241,6 +3544,7 @@ impl TilingGridView {
 
         div()
             .h_flex()
+            .items_stretch()
             .flex_1()
             .size_full()
             .min_h_0()
@@ -3249,6 +3553,7 @@ impl TilingGridView {
                 div()
                     .v_flex()
                     .flex_1()
+                    .h_full()
                     .min_w_0()
                     .min_h_0()
                     .child(top_bar)
@@ -8799,6 +9104,336 @@ impl Render for TilingGridView {
                     .into_any_element()
             });
 
+        let process_create_overlay: Option<AnyElement> =
+            self.process_create_modal.as_ref().map(|modal| {
+                let is_es = self.state.locale == Locale::Es;
+                let title = if is_es { "Agregar proceso" } else { "Add Process" };
+                let lbl_name = if is_es { "Nombre" } else { "Name" };
+                let lbl_cmd = if is_es { "Comando" } else { "Command" };
+                let lbl_dir = if is_es { "Directorio" } else { "Directory" };
+                let lbl_cancel = t(self.state.locale, TextKey::BtnCancel);
+                let lbl_add = if is_es { "Agregar" } else { "Add" };
+
+                let name_input = modal.name_input.clone();
+                let command_input = modal.command_input.clone();
+                let directories = modal.directories.clone();
+                let selected_idx = modal
+                    .selected_dir_index
+                    .min(directories.len().saturating_sub(1));
+                let dropdown_open = modal.dir_dropdown_open;
+                let auto_start = modal.auto_start;
+                let err_msg = modal.error.clone();
+
+                let selected_dir_label = directories
+                    .get(selected_idx)
+                    .map(|(label, path)| format!("{label} ({})", path.display()))
+                    .unwrap_or_else(|| self.state.workspace_root.display().to_string());
+
+                let mut dir_items: Vec<AnyElement> = Vec::with_capacity(directories.len());
+                if dropdown_open {
+                    let hover_bg = theme.secondary;
+                    for (idx, (label, path)) in directories.iter().enumerate() {
+                        let is_sel = idx == selected_idx;
+                        let item_text = format!("{label} ({})", path.display());
+                        dir_items.push(
+                            div()
+                                .id(ElementId::Name(format!("proc-dir-opt-{idx}").into()))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .bg(if is_sel { theme.secondary } else { theme.transparent })
+                                .hover(move |s| s.bg(hover_bg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(m) = this.process_create_modal.as_mut() {
+                                        m.selected_dir_index = idx;
+                                        m.dir_dropdown_open = false;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(item_text)
+                                .into_any_element(),
+                        );
+                    }
+                }
+
+                let name_input_submit = name_input.clone();
+                let command_input_submit = command_input.clone();
+
+                div()
+                    .id("proc-create-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.process_create_modal = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.process_create_modal = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("proc-create-modal")
+                            .occlude()
+                            .v_flex()
+                            .w(px(420.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(lbl_name),
+                                    )
+                                    .child(Input::new(&name_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(lbl_cmd),
+                                    )
+                                    .child(Input::new(&command_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(lbl_dir),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("proc-dir-select")
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .bg(theme.secondary)
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.process_create_modal.as_mut() {
+                                                    m.dir_dropdown_open = !m.dir_dropdown_open;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .child(selected_dir_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(if dropdown_open { "▴" } else { "▾" }),
+                                            ),
+                                    )
+                                    .when(dropdown_open, |el| {
+                                        el.child(
+                                            div()
+                                                .v_flex()
+                                                .max_h(px(140.0))
+                                                .overflow_hidden()
+                                                .p_1()
+                                                .gap_0p5()
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .bg(theme.background)
+                                                .children(dir_items),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Checkbox::new("proc-create-autostart")
+                                    .checked(auto_start)
+                                    .label("Autostart")
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        if let Some(m) = this.process_create_modal.as_mut() {
+                                            m.auto_start = *checked;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .when_some(err_msg, |el, err| {
+                                el.child(div().text_xs().text_color(theme.danger).child(err))
+                            })
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("proc-create-cancel")
+                                            .ghost()
+                                            .small()
+                                            .label(lbl_cancel)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.process_create_modal = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("proc-create-submit")
+                                            .primary()
+                                            .small()
+                                            .label(lbl_add)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let name = name_input_submit
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                let command = command_input_submit
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if name.is_empty() || command.is_empty() {
+                                                    if let Some(m) =
+                                                        this.process_create_modal.as_mut()
+                                                    {
+                                                        m.error = Some(if is_es {
+                                                            "Nombre y comando son obligatorios."
+                                                                .into()
+                                                        } else {
+                                                            "Name and command are required.".into()
+                                                        });
+                                                    }
+                                                    cx.notify();
+                                                    return;
+                                                }
+
+                                                let (repo_id, dir_path, auto_start_flag) = {
+                                                    let Some(m) =
+                                                        this.process_create_modal.as_ref()
+                                                    else {
+                                                        return;
+                                                    };
+                                                    let (rid, dpath) = m
+                                                        .directories
+                                                        .get(m.selected_dir_index)
+                                                        .cloned()
+                                                        .unwrap_or_else(|| {
+                                                            (
+                                                                this.state.workspace_name.clone(),
+                                                                this.state.workspace_root.clone(),
+                                                            )
+                                                        });
+                                                    (rid, dpath, m.auto_start)
+                                                };
+
+                                                let mut proc_cfg = ProcessConfig {
+                                                    id: name.clone(),
+                                                    repository: None,
+                                                    command,
+                                                    auto_start: auto_start_flag,
+                                                    dynamic_port: false,
+                                                    depends_on: vec![],
+                                                };
+
+                                                if let Err(err) = this
+                                                    .state
+                                                    .orchestrator
+                                                    .add_process(proc_cfg.clone(), dir_path)
+                                                {
+                                                    if let Some(m) =
+                                                        this.process_create_modal.as_mut()
+                                                    {
+                                                        m.error = Some(err.to_string());
+                                                    }
+                                                    cx.notify();
+                                                    return;
+                                                }
+
+                                                if let Some(cfg_path) =
+                                                    &this.state.workspace_config_path
+                                                    && let Ok(mut cfg) =
+                                                        WorkspaceConfig::load_from_file(cfg_path)
+                                                {
+                                                    proc_cfg.repository = cfg
+                                                        .repositories
+                                                        .iter()
+                                                        .any(|r| r.id == repo_id)
+                                                        .then_some(repo_id);
+                                                    cfg.services.processes.push(proc_cfg);
+                                                    let _ = cfg.save_to_file(cfg_path);
+                                                }
+
+                                                if auto_start_flag {
+                                                    let orch = Arc::clone(&this.state.orchestrator);
+                                                    let proc_id = name.clone();
+                                                    this.state.runtime.spawn(async move {
+                                                        let _ = orch.start(&proc_id).await;
+                                                    });
+                                                }
+
+                                                this.selected_process_id = Some(name);
+                                                this.process_create_modal = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
         div()
             .id(ElementId::Name(
                 format!("win-root-{}", self.target_window_id).into(),
@@ -8832,6 +9467,9 @@ impl Render for TilingGridView {
                     changed = true;
                 }
                 if this.terminal_options_menu.take().is_some() {
+                    changed = true;
+                }
+                if this.process_create_modal.take().is_some() {
                     changed = true;
                 }
                 if changed {
@@ -8936,6 +9574,7 @@ impl Render for TilingGridView {
             .when_some(fm_options_overlay, |el, overlay| el.child(overlay))
             .when_some(fm_delete_confirm_overlay, |el, overlay| el.child(overlay))
             .when_some(terminal_options_overlay, |el, overlay| el.child(overlay))
+            .when_some(process_create_overlay, |el, overlay| el.child(overlay))
     }
 }
 
@@ -9044,5 +9683,183 @@ fn keystroke_to_pty_bytes(keystroke: &Keystroke) -> Option<Vec<u8>> {
         "left" => Some(b"\x1b[D".to_vec()),
         "space" => Some(vec![b' ']),
         _ => keystroke.key_char.as_ref().map(|s| s.as_bytes().to_vec()),
+    }
+}
+
+fn snap_to_char_boundary(text: &str, idx: usize) -> usize {
+    let mut i = idx.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn find_urls_in_text(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut urls = Vec::new();
+    let mut search_start = 0;
+
+    while search_start < text.len() {
+        let rest = &text[search_start..];
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let rel_start = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+
+        let start = search_start + rel_start;
+        let after = &text[start..];
+        let mut end_rel = after.len();
+        for (offset, ch) in after.char_indices() {
+            if ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '"' | '\'' | '<' | '>' | '`')
+            {
+                end_rel = offset;
+                break;
+            }
+        }
+        let mut end = start + end_rel;
+        while end > start {
+            let Some(last_ch) = text[start..end].chars().next_back() else {
+                break;
+            };
+            if matches!(last_ch, '.' | ',' | ';' | ')' | ']' | '}') {
+                end -= last_ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        let candidate = &text[start..end];
+        if candidate.len() > "http://".len() && candidate != "https://" {
+            urls.push((start..end, candidate.to_string()));
+        }
+        search_start = end.max(start + 1);
+    }
+
+    urls
+}
+
+fn build_process_log_highlights(
+    text_len: usize,
+    ansi_spans: &[(std::ops::Range<usize>, forja_tools::AnsiStyle)],
+    url_ranges: &[(std::ops::Range<usize>, String)],
+    selection: Option<std::ops::Range<usize>>,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    if text_len == 0 {
+        return Vec::new();
+    }
+
+    let mut bounds = Vec::with_capacity(
+        2 + ansi_spans.len() * 2 + url_ranges.len() * 2 + usize::from(selection.is_some()) * 2,
+    );
+    bounds.push(0);
+    bounds.push(text_len);
+    for (r, _) in ansi_spans {
+        bounds.push(r.start.min(text_len));
+        bounds.push(r.end.min(text_len));
+    }
+    for (r, _) in url_ranges {
+        bounds.push(r.start.min(text_len));
+        bounds.push(r.end.min(text_len));
+    }
+    if let Some(sel) = &selection {
+        bounds.push(sel.start.min(text_len));
+        bounds.push(sel.end.min(text_len));
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+
+    let mut result = Vec::new();
+    for pair in bounds.windows(2) {
+        let seg_start = pair[0];
+        let seg_end = pair[1];
+        if seg_start >= seg_end {
+            continue;
+        }
+
+        let ansi = ansi_spans
+            .iter()
+            .find(|(r, _)| r.start <= seg_start && seg_end <= r.end)
+            .map(|(_, st)| *st);
+        let is_url = url_ranges
+            .iter()
+            .any(|(r, _)| r.start <= seg_start && seg_end <= r.end);
+        let is_selected = selection
+            .as_ref()
+            .is_some_and(|sel| sel.start <= seg_start && seg_end <= sel.end);
+
+        if ansi.is_none() && !is_url && !is_selected {
+            continue;
+        }
+
+        let st = ansi.unwrap_or_default();
+        let (mut fg_color, mut bg_color) = if st.inverse {
+            (
+                Some(Hsla::from(rgb(st.bg.unwrap_or(0x111318)))),
+                Some(Hsla::from(rgb(st.fg.unwrap_or(0xd1d5db)))),
+            )
+        } else {
+            (
+                st.fg.map(|c| Hsla::from(rgb(c))),
+                st.bg.map(|c| Hsla::from(rgb(c))),
+            )
+        };
+
+        if is_url && fg_color.is_none() {
+            fg_color = Some(Hsla::from(rgb(0x60a5fa)));
+        }
+        if is_selected {
+            bg_color = Some(hsla(0.6, 0.75, 0.45, 0.45));
+        }
+
+        let has_style = fg_color.is_some()
+            || bg_color.is_some()
+            || st.bold
+            || st.dim
+            || st.italic
+            || st.underline
+            || is_url;
+        if !has_style {
+            continue;
+        }
+
+        result.push((
+            seg_start..seg_end,
+            HighlightStyle {
+                color: fg_color,
+                background_color: bg_color,
+                font_weight: st.bold.then_some(FontWeight::BOLD),
+                font_style: st.italic.then_some(FontStyle::Italic),
+                underline: (st.underline || is_url).then_some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: None,
+                    wavy: false,
+                }),
+                fade_out: st.dim.then_some(0.35),
+                ..Default::default()
+            },
+        ));
+    }
+
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn find_urls_in_text_extracts_http_and_https_links() {
+        let sample = "Local: http://localhost:3031/ and docs at https://example.com/path?a=1.";
+        let urls = find_urls_in_text(sample);
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].1, "http://localhost:3031/");
+        assert_eq!(urls[1].1, "https://example.com/path?a=1");
+        assert_eq!(&sample[urls[0].0.clone()], "http://localhost:3031/");
+        assert_eq!(&sample[urls[1].0.clone()], "https://example.com/path?a=1");
     }
 }
