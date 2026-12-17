@@ -24,6 +24,22 @@ pub const ICON_CONSOLE: &str = "icons/mdi/console.svg";
 pub const ICON_PLAY: &str = "icons/mdi/play.svg";
 pub const ICON_STOP: &str = "icons/mdi/stop.svg";
 pub const ICON_RESTART: &str = "icons/mdi/restart.svg";
+pub const ICON_UNDO: &str = "icons/mdi/undo.svg";
+pub const ICON_REDO: &str = "icons/mdi/redo.svg";
+pub const ICON_FORMAT_BOLD: &str = "icons/mdi/format-bold.svg";
+pub const ICON_FORMAT_ITALIC: &str = "icons/mdi/format-italic.svg";
+pub const ICON_FORMAT_SIZE: &str = "icons/mdi/format-size.svg";
+pub const ICON_FORMAT_STRIKETHROUGH: &str = "icons/mdi/format-strikethrough-variant.svg";
+pub const ICON_FORMAT_LIST_BULLETED: &str = "icons/mdi/format-list-bulleted.svg";
+pub const ICON_FORMAT_LIST_NUMBERED: &str = "icons/mdi/format-list-numbered.svg";
+pub const ICON_FORMAT_LIST_CHECKS: &str = "icons/mdi/format-list-checks.svg";
+pub const ICON_FORMAT_QUOTE_CLOSE: &str = "icons/mdi/format-quote-close.svg";
+pub const ICON_CODE_TAGS: &str = "icons/mdi/code-tags.svg";
+pub const ICON_TABLE: &str = "icons/mdi/table.svg";
+pub const ICON_LINK_VARIANT: &str = "icons/mdi/link-variant.svg";
+pub const ICON_FILE_IMAGE: &str = "icons/mdi/file-image.svg";
+pub const ICON_VIEW_SPLIT_VERTICAL: &str = "icons/mdi/view-split-vertical.svg";
+pub const ICON_EYE_OUTLINE: &str = "icons/mdi/eye-outline.svg";
 
 const MDI_ICONS: &[(&str, &[u8])] = &[
     (
@@ -134,6 +150,70 @@ const MDI_ICONS: &[(&str, &[u8])] = &[
         ICON_RESTART,
         include_bytes!("../assets/icons/mdi/restart.svg"),
     ),
+    (
+        ICON_UNDO,
+        include_bytes!("../assets/icons/mdi/undo.svg"),
+    ),
+    (
+        ICON_REDO,
+        include_bytes!("../assets/icons/mdi/redo.svg"),
+    ),
+    (
+        ICON_FORMAT_BOLD,
+        include_bytes!("../assets/icons/mdi/format-bold.svg"),
+    ),
+    (
+        ICON_FORMAT_ITALIC,
+        include_bytes!("../assets/icons/mdi/format-italic.svg"),
+    ),
+    (
+        ICON_FORMAT_SIZE,
+        include_bytes!("../assets/icons/mdi/format-size.svg"),
+    ),
+    (
+        ICON_FORMAT_STRIKETHROUGH,
+        include_bytes!("../assets/icons/mdi/format-strikethrough-variant.svg"),
+    ),
+    (
+        ICON_FORMAT_LIST_BULLETED,
+        include_bytes!("../assets/icons/mdi/format-list-bulleted.svg"),
+    ),
+    (
+        ICON_FORMAT_LIST_NUMBERED,
+        include_bytes!("../assets/icons/mdi/format-list-numbered.svg"),
+    ),
+    (
+        ICON_FORMAT_LIST_CHECKS,
+        include_bytes!("../assets/icons/mdi/format-list-checks.svg"),
+    ),
+    (
+        ICON_FORMAT_QUOTE_CLOSE,
+        include_bytes!("../assets/icons/mdi/format-quote-close.svg"),
+    ),
+    (
+        ICON_CODE_TAGS,
+        include_bytes!("../assets/icons/mdi/code-tags.svg"),
+    ),
+    (
+        ICON_TABLE,
+        include_bytes!("../assets/icons/mdi/table.svg"),
+    ),
+    (
+        ICON_LINK_VARIANT,
+        include_bytes!("../assets/icons/mdi/link-variant.svg"),
+    ),
+    (
+        ICON_FILE_IMAGE,
+        include_bytes!("../assets/icons/mdi/file-image.svg"),
+    ),
+    (
+        ICON_VIEW_SPLIT_VERTICAL,
+        include_bytes!("../assets/icons/mdi/view-split-vertical.svg"),
+    ),
+    (
+        ICON_EYE_OUTLINE,
+        include_bytes!("../assets/icons/mdi/eye-outline.svg"),
+    ),
 ];
 
 /// Fuente de assets de Forja ADE que combina los SVG MDI embebidos con los de `gpui_kit::assets::Assets`.
@@ -242,6 +322,22 @@ mod tests {
             ICON_PLAY,
             ICON_STOP,
             ICON_RESTART,
+            ICON_UNDO,
+            ICON_REDO,
+            ICON_FORMAT_BOLD,
+            ICON_FORMAT_ITALIC,
+            ICON_FORMAT_SIZE,
+            ICON_FORMAT_STRIKETHROUGH,
+            ICON_FORMAT_LIST_BULLETED,
+            ICON_FORMAT_LIST_NUMBERED,
+            ICON_FORMAT_LIST_CHECKS,
+            ICON_FORMAT_QUOTE_CLOSE,
+            ICON_CODE_TAGS,
+            ICON_TABLE,
+            ICON_LINK_VARIANT,
+            ICON_FILE_IMAGE,
+            ICON_VIEW_SPLIT_VERTICAL,
+            ICON_EYE_OUTLINE,
         ] {
             let bytes = ForjaAssets
                 .load(path)

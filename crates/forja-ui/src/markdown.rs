@@ -20,6 +20,7 @@ pub struct MarkdownBuffer {
     pub editor_state: Entity<EditorState>,
     pub saved_content: String,
     pub preview_scroll: ScrollHandle,
+    pub is_untitled: bool,
 }
 
 impl MarkdownBuffer {
@@ -53,6 +54,24 @@ impl MarkdownBuffer {
             editor_state,
             saved_content: content,
             preview_scroll: ScrollHandle::new(),
+            is_untitled: false,
+        }
+    }
+
+    pub fn open_untitled(display_name: &str, window: &mut Window, cx: &mut App) -> Self {
+        let editor_state = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("markdown")
+                .line_number(true)
+        });
+
+        Self {
+            path: PathBuf::new(),
+            display_path: display_name.to_string(),
+            editor_state,
+            saved_content: String::new(),
+            preview_scroll: ScrollHandle::new(),
+            is_untitled: true,
         }
     }
 

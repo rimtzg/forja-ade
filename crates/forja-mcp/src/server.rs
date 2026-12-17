@@ -1,6 +1,6 @@
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, McpToolCallResult, McpToolDefinition};
 use anyhow::Context;
-use forja_core::{MarkdownViewMode, ToolTab, WorkspaceLayout};
+use forja_core::WorkspaceLayout;
 use forja_tools::{
     CdpController, HttpMethod, MobilePlatform, ProcessOrchestrator, RestRequestSpec,
     capture_device_logs, container_logs, execute_rest_request, file_diff, inspect_docker,
@@ -543,18 +543,6 @@ impl McpServer {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown"));
-        let tab = if is_markdown {
-            ToolTab::MarkdownEditor {
-                path: rel.clone(),
-                mode: MarkdownViewMode::Split,
-            }
-        } else {
-            ToolTab::CodeEditor {
-                path: rel.clone(),
-                cursor_line: Some(1),
-            }
-        };
-
         let mut layout = self
             .backend
             .layout
@@ -567,7 +555,15 @@ impl McpServer {
             .and_then(|col| col.cells.first())
             .map(|cell| cell.id)
             .ok_or_else(|| anyhow::anyhow!("la ventana principal no tiene celdas disponibles"))?;
-        layout.add_tab(target_cell, tab)?;
+        let opened_cell = if is_markdown {
+            let (cell_id, _) =
+                layout.open_file_in_markdown_editor(rel.clone(), None, target_cell)?;
+            cell_id
+        } else {
+            let (cell_id, _) =
+                layout.open_file_in_code_editor(rel.clone(), Some(1), None, target_cell)?;
+            cell_id
+        };
         let rev = self
             .backend
             .layout_revision
@@ -575,7 +571,7 @@ impl McpServer {
             + 1;
         Ok(json!({
             "opened_path": rel,
-            "cell_id": target_cell,
+            "cell_id": opened_cell,
             "layout_revision": rev,
         }))
     }
@@ -1002,6 +998,9 @@ mod tests {
         assert_eq!(server.backend().layout_revision.load(Ordering::Relaxed), 2);
         let guard = server.backend().layout.lock().unwrap();
         let tabs = &guard.main_window.columns[0].cells[0].tabs;
-        assert!(tabs.iter().any(|t| matches!(t, ToolTab::MarkdownEditor { path, .. } if path == "README.md")));
+        assert!(tabs.iter().any(|t| {
+            t.markdown_editor_files()
+                .is_some_and(|(_, files, _, _)| files.iter().any(|f| f == "README.md"))
+        }));
     }
 }

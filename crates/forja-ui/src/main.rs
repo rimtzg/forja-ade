@@ -21,10 +21,11 @@ use forja_storage::{Storage, default_db_path};
 use forja_tools::{CdpController, ProcessOrchestrator, PtyManager};
 use gpui_kit::{App, KeyBinding};
 use grid::{
-    AppearancePreference, CloseActiveTab, DismissOverlayAction, OpenCommandPaletteAction,
-    OpenQuickOpenAction, QuitApp, SetAppearanceAction, SharedAppState, SwitchWorkspaceAction,
-    TerminalBacktabAction, TerminalTabAction, TilingGridView, apply_appearance, build_app_menus,
-    open_window_for_state,
+    AppearancePreference, AppearanceSettings, AppearanceTarget, CloseActiveTab,
+    DismissOverlayAction, OpenCommandPaletteAction, OpenQuickOpenAction, QuitApp,
+    SetAppearanceAction, SharedAppState, SwitchWorkspaceAction, TerminalBacktabAction,
+    TerminalTabAction, ThemeChoice, TilingGridView, apply_appearance, build_app_menus,
+    install_custom_themes, open_window_for_state,
 };
 use launcher::{LauncherContext, WorkspaceOpenRequest, open_launcher_window};
 use std::path::PathBuf;
@@ -235,6 +236,9 @@ fn launch_workspace_session(
         is_quitting: Arc::clone(&ctx.is_quitting),
         is_switching_workspace: Arc::clone(&ctx.is_switching_workspace),
         cross_window_drag_tab: Arc::new(Mutex::new(None)),
+        last_active_code_editor_id: Arc::new(Mutex::new(None)),
+        last_active_markdown_editor_id: Arc::new(Mutex::new(None)),
+        recent_editor_files: Arc::clone(&ctx.recent_editor_files),
     };
 
     ctx.is_switching_workspace.store(true, Ordering::SeqCst);
@@ -257,20 +261,70 @@ fn main() -> anyhow::Result<()> {
     let db_path = default_db_path()?;
     let cli_workspace = parse_workspace_arg(std::env::args().skip(1));
 
-    let (storage, initial_appearance, saved_active_ws_id) = runtime.block_on(async {
+    let (storage, initial_appearance, initial_recent_files, saved_active_ws_id) =
+        runtime.block_on(async {
         let storage = Storage::open(&db_path).await?;
-        let initial_appearance = storage
+        let window_mode = storage
             .get_setting("appearance")
             .await?
             .as_deref()
             .map(AppearancePreference::from_str_lossy)
             .unwrap_or(AppearancePreference::System);
+        let window_theme = storage
+            .get_setting("window_theme")
+            .await?
+            .as_deref()
+            .map(ThemeChoice::from_str_lossy)
+            .unwrap_or(ThemeChoice::Classic);
+        let editor_mode = storage
+            .get_setting("editor_appearance")
+            .await?
+            .as_deref()
+            .map(AppearancePreference::from_str_lossy)
+            .unwrap_or(AppearancePreference::System);
+        let editor_theme = storage
+            .get_setting("editor_theme")
+            .await?
+            .as_deref()
+            .map(ThemeChoice::from_str_lossy)
+            .unwrap_or(ThemeChoice::Classic);
+        let markdown_mode = storage
+            .get_setting("markdown_appearance")
+            .await?
+            .as_deref()
+            .map(AppearancePreference::from_str_lossy)
+            .unwrap_or(AppearancePreference::System);
+        let markdown_theme = storage
+            .get_setting("markdown_theme")
+            .await?
+            .as_deref()
+            .map(ThemeChoice::from_str_lossy)
+            .unwrap_or(ThemeChoice::Classic);
+        let initial_appearance = AppearanceSettings {
+            window_mode,
+            window_theme,
+            editor_mode,
+            editor_theme,
+            markdown_mode,
+            markdown_theme,
+        };
+        let mut initial_recent_files: Vec<String> = storage
+            .get_setting("recent_editor_files")
+            .await?
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default();
+        initial_recent_files.truncate(10);
         let active_ws = storage.get_setting("active_workspace_id").await?;
         let valid_active = match active_ws {
             Some(id) if storage.get_workspace(&id).await?.is_some() => Some(id),
             _ => None,
         };
-        anyhow::Ok((storage, initial_appearance, valid_active))
+        anyhow::Ok((
+            storage,
+            initial_appearance,
+            initial_recent_files,
+            valid_active,
+        ))
     })?;
 
     let launcher_ctx = LauncherContext {
@@ -279,6 +333,7 @@ fn main() -> anyhow::Result<()> {
         db_path,
         locale,
         appearance_preference: Arc::new(Mutex::new(initial_appearance)),
+        recent_editor_files: Arc::new(Mutex::new(initial_recent_files)),
         is_quitting: Arc::new(AtomicBool::new(false)),
         is_switching_workspace: Arc::new(AtomicBool::new(false)),
         active_orchestrator: Arc::new(Mutex::new(None)),
@@ -288,6 +343,7 @@ fn main() -> anyhow::Result<()> {
         .with_assets(icons::ForjaAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            install_custom_themes(cx);
             apply_appearance(initial_appearance, None, cx);
             cx.bind_keys([
                 KeyBinding::new("cmd-q", QuitApp, None),
@@ -335,15 +391,66 @@ fn main() -> anyhow::Result<()> {
             let storage_for_appearance = launcher_ctx.storage.clone();
             let runtime_for_appearance = Arc::clone(&launcher_ctx.runtime);
             cx.on_action(move |action: &SetAppearanceAction, cx| {
-                *appearance_for_action
-                    .lock()
-                    .expect("mutex appearance envenenado") = action.preference;
-                apply_appearance(action.preference, None, cx);
-                cx.set_menus(build_app_menus(locale, action.preference));
-                let pref = action.preference;
+                let updated = {
+                    let mut guard = appearance_for_action
+                        .lock()
+                        .expect("mutex appearance envenenado");
+                    match action.target {
+                        AppearanceTarget::Window => {
+                            if let Some(mode) = action.mode {
+                                guard.window_mode = mode;
+                            }
+                            if let Some(theme) = action.theme {
+                                guard.window_theme = theme;
+                            }
+                        }
+                        AppearanceTarget::Editor => {
+                            if let Some(mode) = action.mode {
+                                guard.editor_mode = mode;
+                            }
+                            if let Some(theme) = action.theme {
+                                guard.editor_theme = theme;
+                            }
+                        }
+                        AppearanceTarget::Markdown => {
+                            if let Some(mode) = action.mode {
+                                guard.markdown_mode = mode;
+                            }
+                            if let Some(theme) = action.theme {
+                                guard.markdown_theme = theme;
+                            }
+                        }
+                    }
+                    *guard
+                };
+                apply_appearance(updated, None, cx);
+                cx.set_menus(build_app_menus(locale, updated));
                 let storage = storage_for_appearance.clone();
+                let target = action.target;
+                let mode = action.mode;
+                let theme = action.theme;
                 runtime_for_appearance.spawn(async move {
-                    let _ = storage.set_setting("appearance", pref.as_str()).await;
+                    match (target, mode, theme) {
+                        (AppearanceTarget::Window, Some(m), _) => {
+                            let _ = storage.set_setting("appearance", m.as_str()).await;
+                        }
+                        (AppearanceTarget::Window, _, Some(t)) => {
+                            let _ = storage.set_setting("window_theme", t.as_str()).await;
+                        }
+                        (AppearanceTarget::Editor, Some(m), _) => {
+                            let _ = storage.set_setting("editor_appearance", m.as_str()).await;
+                        }
+                        (AppearanceTarget::Editor, _, Some(t)) => {
+                            let _ = storage.set_setting("editor_theme", t.as_str()).await;
+                        }
+                        (AppearanceTarget::Markdown, Some(m), _) => {
+                            let _ = storage.set_setting("markdown_appearance", m.as_str()).await;
+                        }
+                        (AppearanceTarget::Markdown, _, Some(t)) => {
+                            let _ = storage.set_setting("markdown_theme", t.as_str()).await;
+                        }
+                        _ => {}
+                    }
                 });
             });
 

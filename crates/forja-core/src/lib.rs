@@ -12,8 +12,8 @@ pub use config::WorkspaceConfig;
 pub use error::{ForjaError, Result};
 pub use i18n::{Locale, TextKey, t};
 pub use layout::{
-    ColumnInsertEdge, ColumnNode, FileManagerViewMode, GridCellNode, MarkdownViewMode, ToolTab,
-    WindowBounds, WindowNode, WindowPlacementState, WorkspaceLayout,
+    CodeEditorFile, ColumnInsertEdge, ColumnNode, FileManagerViewMode, GridCellNode,
+    MarkdownViewMode, ToolTab, WindowBounds, WindowNode, WindowPlacementState, WorkspaceLayout,
 };
 pub use permissions::{PermissionDecision, PermissionEvaluator, PermissionPolicy};
 pub use ports::PortAllocator;

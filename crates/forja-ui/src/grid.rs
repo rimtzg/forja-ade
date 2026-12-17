@@ -1,19 +1,23 @@
 use crate::cdp::{CdpPanelState, CdpPanelTab};
 use crate::chat::ChatHub;
 use crate::database::DatabasePanelState;
-use crate::diff::{
-    DiffLineKind, DiffViewMode, compute_line_diff, diff_stats, to_split_rows,
-};
+use crate::diff::{DiffLineKind, DiffViewMode, compute_line_diff, to_split_rows};
 use crate::docker::{DockerPanelState, DockerPanelTab};
-use crate::editor::{CodeEditorBuffer, build_minimap_bars};
+use crate::editor::{
+    CodeEditorBuffer, format_editor_tab_name, is_untitled_path,
+};
 use crate::git::{GitPanelState, UnifiedDiffLineKind, parse_unified_diff};
 use crate::icons::{
-    ICON_CHEVRON_RIGHT, ICON_CONSOLE, ICON_DOTS_VERTICAL, ICON_FILE_CODE_OUTLINE, ICON_FILE_MINUS,
-    ICON_FILE_PLUS_OUTLINE, ICON_FILE_TREE, ICON_FOLDER_HOME_OUTLINE, ICON_FOLDER_OUTLINE,
-    ICON_FOLDER_PLUS_OUTLINE, ICON_PLAY, ICON_POWERLINE_ARROW, ICON_RESTART, ICON_SOURCE_BRANCH,
-    ICON_SOURCE_BRANCH_PLUS, ICON_SOURCE_MERGE, ICON_STOP, ICON_TRAY_ARROW_DOWN,
-    ICON_TRAY_ARROW_UP, ICON_VIEW_COLUMN_OUTLINE, current_os_icon, git_status_color,
-    git_status_icon_path,
+    ICON_CHEVRON_RIGHT, ICON_CODE_TAGS, ICON_CONSOLE, ICON_DOTS_VERTICAL, ICON_EYE_OUTLINE,
+    ICON_FILE_CODE_OUTLINE,
+    ICON_FILE_IMAGE, ICON_FILE_MINUS, ICON_FILE_PLUS_OUTLINE, ICON_FILE_TREE,
+    ICON_FOLDER_HOME_OUTLINE, ICON_FOLDER_OUTLINE, ICON_FOLDER_PLUS_OUTLINE, ICON_FORMAT_BOLD,
+    ICON_FORMAT_ITALIC, ICON_FORMAT_LIST_BULLETED, ICON_FORMAT_LIST_CHECKS,
+    ICON_FORMAT_LIST_NUMBERED, ICON_FORMAT_QUOTE_CLOSE, ICON_FORMAT_SIZE,
+    ICON_FORMAT_STRIKETHROUGH, ICON_LINK_VARIANT, ICON_PLAY, ICON_POWERLINE_ARROW, ICON_REDO,
+    ICON_RESTART, ICON_SOURCE_BRANCH, ICON_SOURCE_BRANCH_PLUS, ICON_SOURCE_MERGE, ICON_STOP,
+    ICON_TABLE, ICON_TRAY_ARROW_DOWN, ICON_TRAY_ARROW_UP, ICON_UNDO, ICON_VIEW_COLUMN_OUTLINE,
+    ICON_VIEW_SPLIT_VERTICAL, current_os_icon, git_status_color, git_status_icon_path,
 };
 use crate::markdown::MarkdownBuffer;
 use crate::media::MediaViewerState;
@@ -22,9 +26,9 @@ use crate::palette::{PaletteCommandAction, PaletteMode, PaletteOverlayState};
 use crate::rest::{RestClientState, RestRequestTab, RestResponseTab};
 use forja_agents::ExecutionMode;
 use forja_core::{
-    ColumnInsertEdge, FileManagerViewMode, GridCellNode, Locale, MarkdownViewMode, TextKey,
-    ToolTab, WindowBounds as CoreWindowBounds, WindowPlacementState, WorkspaceConfig,
-    WorkspaceLayout, t,
+    CodeEditorFile, ColumnInsertEdge, FileManagerViewMode, GridCellNode, Locale,
+    MarkdownViewMode, TextKey, ToolTab, WindowBounds as CoreWindowBounds, WindowPlacementState,
+    WorkspaceConfig, WorkspaceLayout, t,
 };
 use forja_core::config::{ProcessConfig, RepositoryConfig};
 use forja_storage::{SavedRestRequestRecord, Storage};
@@ -40,8 +44,10 @@ use forja_tools::{
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::base::input as base_input;
+use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::input::{Editor, Input, InputState};
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -93,22 +99,256 @@ impl AppearancePreference {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeChoice {
+    #[default]
+    Classic,
+    Dracula,
+}
+
+impl ThemeChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Dracula => "dracula",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value {
+            "dracula" => Self::Dracula,
+            _ => Self::Classic,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppearanceTarget {
+    Window,
+    Editor,
+    Markdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppearanceSettings {
+    pub window_mode: AppearancePreference,
+    pub window_theme: ThemeChoice,
+    pub editor_mode: AppearancePreference,
+    pub editor_theme: ThemeChoice,
+    pub markdown_mode: AppearancePreference,
+    pub markdown_theme: ThemeChoice,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            window_mode: AppearancePreference::System,
+            window_theme: ThemeChoice::Classic,
+            editor_mode: AppearancePreference::System,
+            editor_theme: ThemeChoice::Classic,
+            markdown_mode: AppearancePreference::System,
+            markdown_theme: ThemeChoice::Classic,
+        }
+    }
+}
+
 #[derive(gpui_kit::Action, Clone, PartialEq)]
 #[action(namespace = forja, no_json)]
 pub struct SetAppearanceAction {
-    pub preference: AppearancePreference,
+    pub target: AppearanceTarget,
+    pub mode: Option<AppearancePreference>,
+    pub theme: Option<ThemeChoice>,
 }
 
-/// Aplica la preferencia de apariencia (`Sistema`, `Claro` u `Oscuro`) al tema global de `gpui-kit`.
+const DRACULA_THEME_JSON: &str = include_str!("../assets/themes/dracula.json");
+
+/// Registra los temas personalizados (Alucard claro y Dracula oscuro) en `ThemeRegistry`.
+pub fn install_custom_themes(cx: &mut App) {
+    let registry = ThemeRegistry::global_mut(cx);
+    if let Err(err) = registry.load_themes_from_str(DRACULA_THEME_JSON) {
+        eprintln!("No se pudo cargar el tema Dracula/Alucard: {err}");
+    }
+}
+
+fn resolve_mode(pref: AppearancePreference, system_mode: ThemeMode) -> ThemeMode {
+    match pref {
+        AppearancePreference::System => system_mode,
+        AppearancePreference::Light => ThemeMode::Light,
+        AppearancePreference::Dark => ThemeMode::Dark,
+    }
+}
+
+fn build_highlight_theme(
+    choice: ThemeChoice,
+    mode: ThemeMode,
+    cx: &App,
+) -> Arc<HighlightTheme> {
+    let mut base = if mode.is_dark() {
+        (*HighlightTheme::default_dark()).clone()
+    } else {
+        (*HighlightTheme::default_light()).clone()
+    };
+
+    if choice == ThemeChoice::Dracula {
+        let name = if mode.is_dark() { "Dracula" } else { "Alucard" };
+        if let Some(cfg) = ThemeRegistry::global(cx).themes().get(name) {
+            base.name = cfg.name.to_string();
+            base.appearance = cfg.mode;
+            if let Some(style) = &cfg.highlight {
+                base.style = style.clone();
+            }
+        }
+    }
+
+    Arc::new(base)
+}
+
+/// Aplica de forma independiente la apariencia de la ventana y del editor de código.
 pub fn apply_appearance(
-    preference: AppearancePreference,
-    window: Option<&mut Window>,
+    settings: AppearanceSettings,
+    mut window: Option<&mut Window>,
     cx: &mut App,
 ) {
-    match preference {
-        AppearancePreference::System => Theme::sync_system_appearance(window, cx),
-        AppearancePreference::Light => Theme::change(ThemeMode::Light, window, cx),
-        AppearancePreference::Dark => Theme::change(ThemeMode::Dark, window, cx),
+    let system_appearance = window
+        .as_ref()
+        .map(|w| w.appearance())
+        .unwrap_or_else(|| cx.window_appearance());
+    let system_mode: ThemeMode = system_appearance.into();
+
+    let win_mode = resolve_mode(settings.window_mode, system_mode);
+    let ed_mode = resolve_mode(settings.editor_mode, system_mode);
+
+    let (light_cfg, dark_cfg) = {
+        let registry = ThemeRegistry::global(cx);
+        let light = match settings.window_theme {
+            ThemeChoice::Classic => registry.default_light_theme().clone(),
+            ThemeChoice::Dracula => registry
+                .themes()
+                .get("Alucard")
+                .cloned()
+                .unwrap_or_else(|| registry.default_light_theme().clone()),
+        };
+        let dark = match settings.window_theme {
+            ThemeChoice::Classic => registry.default_dark_theme().clone(),
+            ThemeChoice::Dracula => registry
+                .themes()
+                .get("Dracula")
+                .cloned()
+                .unwrap_or_else(|| registry.default_dark_theme().clone()),
+        };
+        (light, dark)
+    };
+
+    if !cx.has_global::<Theme>() {
+        Theme::change(win_mode, window.as_deref_mut(), cx);
+    }
+    {
+        let global_theme = Theme::global_mut(cx);
+        global_theme.light_theme = light_cfg;
+        global_theme.dark_theme = dark_cfg;
+    }
+    Theme::change(win_mode, window, cx);
+
+    let editor_highlight = build_highlight_theme(settings.editor_theme, ed_mode, cx);
+    Theme::global_mut(cx).highlight_theme = editor_highlight;
+    cx.refresh_windows();
+}
+
+fn build_markdown_theme(settings: AppearanceSettings, window: &Window, cx: &App) -> Theme {
+    let system_mode: ThemeMode = window.appearance().into();
+    let md_mode = resolve_mode(settings.markdown_mode, system_mode);
+
+    let cfg = {
+        let registry = ThemeRegistry::global(cx);
+        match (settings.markdown_theme, md_mode.is_dark()) {
+            (ThemeChoice::Classic, false) => registry.default_light_theme().clone(),
+            (ThemeChoice::Classic, true) => registry.default_dark_theme().clone(),
+            (ThemeChoice::Dracula, false) => registry
+                .themes()
+                .get("Alucard")
+                .cloned()
+                .unwrap_or_else(|| registry.default_light_theme().clone()),
+            (ThemeChoice::Dracula, true) => registry
+                .themes()
+                .get("Dracula")
+                .cloned()
+                .unwrap_or_else(|| registry.default_dark_theme().clone()),
+        }
+    };
+
+    let mut md_theme = cx.theme().clone();
+    md_theme.apply_config(&cfg);
+    md_theme.mode = md_mode;
+    md_theme.highlight_theme = build_highlight_theme(settings.markdown_theme, md_mode, cx);
+    md_theme
+}
+
+struct ScopedThemeElement {
+    theme: Theme,
+    child: AnyElement,
+}
+
+impl ScopedThemeElement {
+    fn new(theme: Theme, child: impl IntoElement) -> Self {
+        Self {
+            theme,
+            child: child.into_any_element(),
+        }
+    }
+}
+
+impl Element for ScopedThemeElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        std::mem::swap(Theme::global_mut(cx), &mut self.theme);
+        let layout_id = self.child.request_layout(window, cx);
+        std::mem::swap(Theme::global_mut(cx), &mut self.theme);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        std::mem::swap(Theme::global_mut(cx), &mut self.theme);
+        self.child.prepaint(window, cx);
+        std::mem::swap(Theme::global_mut(cx), &mut self.theme);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        std::mem::swap(Theme::global_mut(cx), &mut self.theme);
+        self.child.paint(window, cx);
+        std::mem::swap(Theme::global_mut(cx), &mut self.theme);
     }
 }
 
@@ -119,8 +359,80 @@ pub struct OpenToolAction {
     pub placement: ToolPlacement,
 }
 
+fn build_appearance_target_submenu(
+    locale: Locale,
+    target: AppearanceTarget,
+    title_key: TextKey,
+    active_mode: AppearancePreference,
+    active_theme: ThemeChoice,
+) -> MenuItem {
+    let mode_items: Vec<MenuItem> = [
+        (AppearancePreference::System, TextKey::MenuAppearanceSystem),
+        (AppearancePreference::Light, TextKey::MenuAppearanceLight),
+        (AppearancePreference::Dark, TextKey::MenuAppearanceDark),
+    ]
+    .into_iter()
+    .map(|(pref, key)| {
+        let base = t(locale, key);
+        let label = if active_mode == pref {
+            format!("✓ {base}")
+        } else {
+            base.to_string()
+        };
+        MenuItem::action(
+            label,
+            SetAppearanceAction {
+                target,
+                mode: Some(pref),
+                theme: None,
+            },
+        )
+    })
+    .collect();
+
+    let theme_items: Vec<MenuItem> = [
+        (ThemeChoice::Classic, TextKey::MenuThemeClassic),
+        (ThemeChoice::Dracula, TextKey::MenuThemeDracula),
+    ]
+    .into_iter()
+    .map(|(choice, key)| {
+        let base = t(locale, key);
+        let label = if active_theme == choice {
+            format!("✓ {base}")
+        } else {
+            base.to_string()
+        };
+        MenuItem::action(
+            label,
+            SetAppearanceAction {
+                target,
+                mode: None,
+                theme: Some(choice),
+            },
+        )
+    })
+    .collect();
+
+    MenuItem::submenu(Menu {
+        name: t(locale, title_key).into(),
+        items: vec![
+            MenuItem::submenu(Menu {
+                name: t(locale, TextKey::MenuAppearanceMode).into(),
+                items: mode_items,
+                disabled: false,
+            }),
+            MenuItem::submenu(Menu {
+                name: t(locale, TextKey::MenuAppearanceTheme).into(),
+                items: theme_items,
+                disabled: false,
+            }),
+        ],
+        disabled: false,
+    })
+}
+
 /// Construye la barra de menú nativa del sistema para Forja ADE en el idioma activo.
-pub fn build_app_menus(locale: Locale, appearance: AppearancePreference) -> Vec<Menu> {
+pub fn build_app_menus(locale: Locale, appearance: AppearanceSettings) -> Vec<Menu> {
     let mut tool_items: Vec<MenuItem> = ToolKind::ALL
         .iter()
         .map(|&tool| {
@@ -166,22 +478,29 @@ pub fn build_app_menus(locale: Locale, appearance: AppearancePreference) -> Vec<
                 MenuItem::separator(),
                 MenuItem::submenu(Menu {
                     name: t(locale, TextKey::MenuAppearance).into(),
-                    items: [
-                        (AppearancePreference::System, TextKey::MenuAppearanceSystem),
-                        (AppearancePreference::Light, TextKey::MenuAppearanceLight),
-                        (AppearancePreference::Dark, TextKey::MenuAppearanceDark),
-                    ]
-                    .into_iter()
-                    .map(|(pref, key)| {
-                        let base = t(locale, key);
-                        let label = if appearance == pref {
-                            format!("✓ {base}")
-                        } else {
-                            base.to_string()
-                        };
-                        MenuItem::action(label, SetAppearanceAction { preference: pref })
-                    })
-                    .collect(),
+                    items: vec![
+                        build_appearance_target_submenu(
+                            locale,
+                            AppearanceTarget::Window,
+                            TextKey::MenuAppearanceWindow,
+                            appearance.window_mode,
+                            appearance.window_theme,
+                        ),
+                        build_appearance_target_submenu(
+                            locale,
+                            AppearanceTarget::Editor,
+                            TextKey::MenuAppearanceEditor,
+                            appearance.editor_mode,
+                            appearance.editor_theme,
+                        ),
+                        build_appearance_target_submenu(
+                            locale,
+                            AppearanceTarget::Markdown,
+                            TextKey::MenuAppearanceMarkdown,
+                            appearance.markdown_mode,
+                            appearance.markdown_theme,
+                        ),
+                    ],
                     disabled: false,
                 }),
             ],
@@ -348,14 +667,8 @@ impl ToolKind {
             Self::ProcessOrchestrator => ToolTab::ProcessOrchestrator {
                 workspace_id: workspace_id.to_string(),
             },
-            Self::CodeEditor => ToolTab::CodeEditor {
-                path: "Cargo.toml".into(),
-                cursor_line: Some(1),
-            },
-            Self::MarkdownEditor => ToolTab::MarkdownEditor {
-                path: "README.md".into(),
-                mode: MarkdownViewMode::Split,
-            },
+            Self::CodeEditor => ToolTab::empty_code_editor(),
+            Self::MarkdownEditor => ToolTab::empty_markdown_editor(),
             Self::GitVisual => ToolTab::GitVisual {
                 repository_id: "forja-ade".into(),
             },
@@ -397,7 +710,7 @@ struct ActiveResize {
 #[derive(Clone)]
 pub struct SharedAppState {
     pub locale: Locale,
-    pub appearance_preference: Arc<Mutex<AppearancePreference>>,
+    pub appearance_preference: Arc<Mutex<AppearanceSettings>>,
     pub workspace_id: String,
     pub workspace_name: String,
     pub workspace_root: PathBuf,
@@ -418,6 +731,9 @@ pub struct SharedAppState {
     pub is_quitting: Arc<AtomicBool>,
     pub is_switching_workspace: Arc<AtomicBool>,
     pub cross_window_drag_tab: Arc<Mutex<Option<(PathBuf, DraggedTab)>>>,
+    pub last_active_code_editor_id: Arc<Mutex<Option<Uuid>>>,
+    pub last_active_markdown_editor_id: Arc<Mutex<Option<Uuid>>>,
+    pub recent_editor_files: Arc<Mutex<Vec<String>>>,
 }
 
 /// Abre una ventana nativa GPUI para `target_window_id` (principal o desacoplada).
@@ -508,7 +824,10 @@ pub fn open_window_for_state(
                 .appearance_preference
                 .lock()
                 .expect("mutex appearance envenenado");
-            if initial_pref == AppearancePreference::System {
+            if initial_pref.window_mode == AppearancePreference::System
+                || initial_pref.editor_mode == AppearancePreference::System
+                || initial_pref.markdown_mode == AppearancePreference::System
+            {
                 apply_appearance(initial_pref, Some(window), cx);
             }
             let appearance_pref = Arc::clone(&state.appearance_preference);
@@ -517,7 +836,10 @@ pub fn open_window_for_state(
                     let pref = *appearance_pref
                         .lock()
                         .expect("mutex appearance envenenado");
-                    if pref == AppearancePreference::System {
+                    if pref.window_mode == AppearancePreference::System
+                        || pref.editor_mode == AppearancePreference::System
+                        || pref.markdown_mode == AppearancePreference::System
+                    {
                         apply_appearance(pref, Some(window), cx);
                     }
                 })
@@ -587,6 +909,45 @@ struct TerminalOptionsMenu {
     position: Point<Pixels>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeEditorMenuSection {
+    File,
+    Edit,
+    Find,
+    Goto,
+}
+
+#[derive(Clone)]
+struct CodeEditorOptionsMenu {
+    editor_id: Uuid,
+    active_path: Option<String>,
+    position: Point<Pixels>,
+    open_section: Option<CodeEditorMenuSection>,
+    recent_submenu_open: bool,
+}
+
+struct CodeEditorSaveConfirm {
+    editor_id: Uuid,
+    file_index: usize,
+    path: String,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct MarkdownEditorOptionsMenu {
+    editor_id: Uuid,
+    active_path: Option<String>,
+    position: Point<Pixels>,
+}
+
+struct MarkdownEditorSaveConfirm {
+    editor_id: Uuid,
+    file_index: usize,
+    path: String,
+    close_tool_tab: Option<(Uuid, usize)>,
+    error: Option<String>,
+}
+
 struct FileManagerCreatePrompt {
     cell_id: Uuid,
     target_dir: PathBuf,
@@ -632,6 +993,11 @@ pub struct TilingGridView {
     terminal_scroll_handles: HashMap<Uuid, ScrollHandle>,
     terminal_last_revisions: HashMap<Uuid, u64>,
     terminal_options_menu: Option<TerminalOptionsMenu>,
+    code_editor_options_menu: Option<CodeEditorOptionsMenu>,
+    code_editor_save_confirm: Option<CodeEditorSaveConfirm>,
+    markdown_editor_options_menu: Option<MarkdownEditorOptionsMenu>,
+    markdown_editor_save_confirm: Option<MarkdownEditorSaveConfirm>,
+    next_untitled_counter: usize,
     file_manager_scroll_handles: HashMap<Uuid, ScrollHandle>,
     file_manager_col_scroll_handles: HashMap<(Uuid, usize), ScrollHandle>,
     file_manager_tree_scroll_handles: HashMap<Uuid, ScrollHandle>,
@@ -654,6 +1020,7 @@ pub struct TilingGridView {
     media_viewers: HashMap<Uuid, MediaViewerState>,
     palette: Option<PaletteOverlayState>,
     selected_process_id: Option<String>,
+    process_list_scroll_handle: ScrollHandle,
     process_log_scroll_handles: HashMap<String, ScrollHandle>,
     process_log_last_revisions: HashMap<String, u64>,
     process_log_focus_handles: HashMap<String, FocusHandle>,
@@ -752,6 +1119,11 @@ impl TilingGridView {
             terminal_scroll_handles: HashMap::new(),
             terminal_last_revisions: HashMap::new(),
             terminal_options_menu: None,
+            code_editor_options_menu: None,
+            code_editor_save_confirm: None,
+            markdown_editor_options_menu: None,
+            markdown_editor_save_confirm: None,
+            next_untitled_counter: 1,
             file_manager_scroll_handles: HashMap::new(),
             file_manager_col_scroll_handles: HashMap::new(),
             file_manager_tree_scroll_handles: HashMap::new(),
@@ -774,6 +1146,7 @@ impl TilingGridView {
             media_viewers: HashMap::new(),
             palette: None,
             selected_process_id,
+            process_list_scroll_handle: ScrollHandle::new(),
             process_log_scroll_handles: HashMap::new(),
             process_log_last_revisions: HashMap::new(),
             process_log_focus_handles: HashMap::new(),
@@ -816,7 +1189,14 @@ impl TilingGridView {
                 self.open_tool_kind(tool, ToolPlacement::ActiveTab, cx);
             }
             PaletteCommandAction::SetAppearance(pref) => {
-                window.dispatch_action(Box::new(SetAppearanceAction { preference: pref }), cx);
+                window.dispatch_action(
+                    Box::new(SetAppearanceAction {
+                        target: AppearanceTarget::Window,
+                        mode: Some(pref),
+                        theme: None,
+                    }),
+                    cx,
+                );
             }
             PaletteCommandAction::ResetLayout => {
                 self.reset_layout(cx);
@@ -833,10 +1213,9 @@ impl TilingGridView {
                     .to_string();
                 let dragged = DraggedFile {
                     path: full_path,
-                    name: name.clone(),
+                    name,
                     is_dir: false,
                 };
-                let tab = tool_tab_for_dropped_path(&self.state.workspace_root, &dragged);
                 let target_cell = self.active_cell_id.or_else(|| {
                     self.state
                         .layout
@@ -848,9 +1227,7 @@ impl TilingGridView {
                         .map(|c| c.id)
                 });
                 if let Some(cell_id) = target_cell {
-                    self.mutate_layout(format!("Abierto: {name}"), cx, |layout| {
-                        layout.add_tab(cell_id, tab)
-                    });
+                    self.open_file_path(&dragged, cell_id, cx);
                 }
             }
         }
@@ -949,6 +1326,244 @@ impl TilingGridView {
         cx.notify();
     }
 
+    fn set_last_active_code_editor(&self, editor_id: Uuid) {
+        if let Ok(mut guard) = self.state.last_active_code_editor_id.lock() {
+            *guard = Some(editor_id);
+        }
+    }
+
+    fn last_active_code_editor(&self) -> Option<Uuid> {
+        self.state
+            .last_active_code_editor_id
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+    }
+
+    fn clear_last_active_code_editor_if(&self, editor_id: Uuid) {
+        if let Ok(mut guard) = self.state.last_active_code_editor_id.lock()
+            && *guard == Some(editor_id)
+        {
+            *guard = None;
+        }
+    }
+
+    fn set_last_active_markdown_editor(&self, editor_id: Uuid) {
+        if let Ok(mut guard) = self.state.last_active_markdown_editor_id.lock() {
+            *guard = Some(editor_id);
+        }
+    }
+
+    fn last_active_markdown_editor(&self) -> Option<Uuid> {
+        self.state
+            .last_active_markdown_editor_id
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+    }
+
+    fn clear_last_active_markdown_editor_if(&self, editor_id: Uuid) {
+        if let Ok(mut guard) = self.state.last_active_markdown_editor_id.lock()
+            && *guard == Some(editor_id)
+        {
+            *guard = None;
+        }
+    }
+
+    fn cell_belongs_to_current_window(&self, cell_id: Uuid) -> bool {
+        let guard = self.state.layout.lock().expect("mutex layout envenenado");
+        guard
+            .window_by_id(self.target_window_id)
+            .is_some_and(|win| {
+                win.columns
+                    .iter()
+                    .any(|col| col.cells.iter().any(|c| c.id == cell_id))
+            })
+    }
+
+    fn record_recent_editor_file(&self, path: &str) {
+        if is_untitled_path(path) || path.is_empty() {
+            return;
+        }
+        let updated_json = {
+            let mut guard = self
+                .state
+                .recent_editor_files
+                .lock()
+                .expect("mutex recent_editor_files envenenado");
+            guard.retain(|p| p != path);
+            guard.insert(0, path.to_string());
+            guard.truncate(10);
+            serde_json::to_string(&*guard).ok()
+        };
+        if let Some(json) = updated_json {
+            let storage = self.state.storage.clone();
+            self.state.runtime.spawn(async move {
+                let _ = storage.set_setting("recent_editor_files", &json).await;
+            });
+        }
+    }
+
+    fn recent_editor_files(&self) -> Vec<String> {
+        self.state
+            .recent_editor_files
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn open_file_path(
+        &mut self,
+        dragged: &DraggedFile,
+        fallback_cell_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = tool_tab_for_dropped_path(&self.state.workspace_root, dragged);
+        if let Some((_, files, _)) = tab.code_editor_files()
+            && let Some(first_file) = files.into_iter().next()
+        {
+            let preferred = self.last_active_code_editor();
+            let opened_name = dragged.name.clone();
+            let recent_path = first_file.path.clone();
+            if let Some((target_cell_id, editor_id)) =
+                self.mutate_layout(format!("Abierto: {opened_name}"), cx, |layout| {
+                    layout.open_file_in_code_editor(
+                        first_file.path,
+                        first_file.cursor_line,
+                        preferred,
+                        fallback_cell_id,
+                    )
+                })
+            {
+                self.set_last_active_code_editor(editor_id);
+                self.record_recent_editor_file(&recent_path);
+                if self.cell_belongs_to_current_window(target_cell_id) {
+                    self.active_cell_id = Some(target_cell_id);
+                }
+            }
+            return;
+        }
+
+        if let Some((_, files, _, _)) = tab.markdown_editor_files()
+            && let Some(first_file) = files.into_iter().next()
+        {
+            let preferred = self.last_active_markdown_editor();
+            let opened_name = dragged.name.clone();
+            if let Some((target_cell_id, editor_id)) =
+                self.mutate_layout(format!("Abierto: {opened_name}"), cx, |layout| {
+                    layout.open_file_in_markdown_editor(
+                        first_file,
+                        preferred,
+                        fallback_cell_id,
+                    )
+                })
+            {
+                self.set_last_active_markdown_editor(editor_id);
+                if self.cell_belongs_to_current_window(target_cell_id) {
+                    self.active_cell_id = Some(target_cell_id);
+                }
+            }
+            return;
+        }
+
+        let opened_name = dragged.name.clone();
+        self.mutate_layout(format!("Abierto: {opened_name}"), cx, |layout| {
+            layout.add_tab(fallback_cell_id, tab)
+        });
+    }
+
+    fn open_dropped_file_in_cell(
+        &mut self,
+        dragged: &DraggedFile,
+        target_cell_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = tool_tab_for_dropped_path(&self.state.workspace_root, dragged);
+        if let Some((_, files, _)) = tab.code_editor_files()
+            && let Some(first_file) = files.into_iter().next()
+        {
+            let active_editor_in_cell = {
+                let guard = self.state.layout.lock().expect("mutex layout envenenado");
+                guard.window_by_id(self.target_window_id).and_then(|win| {
+                    win.columns.iter().find_map(|col| {
+                        col.cells.iter().find(|c| c.id == target_cell_id).and_then(|c| {
+                            let idx = c.active_tab_index.min(c.tabs.len().saturating_sub(1));
+                            c.tabs.get(idx).and_then(|t| t.code_editor_id())
+                        })
+                    })
+                })
+            };
+
+            if let Some(editor_id) = active_editor_in_cell {
+                let opened_name = dragged.name.clone();
+                let recent_path = first_file.path.clone();
+                if self
+                    .mutate_layout(format!("Abierto por Drop: {opened_name}"), cx, |layout| {
+                        layout.open_file_in_specific_code_editor(
+                            editor_id,
+                            first_file.path,
+                            first_file.cursor_line,
+                        )
+                    })
+                    .is_some()
+                {
+                    self.set_last_active_code_editor(editor_id);
+                    self.record_recent_editor_file(&recent_path);
+                    self.active_cell_id = Some(target_cell_id);
+                }
+                return;
+            }
+            self.record_recent_editor_file(&first_file.path);
+        }
+
+        if let Some((_, files, _, _)) = tab.markdown_editor_files()
+            && let Some(first_file) = files.into_iter().next()
+        {
+            let active_md_in_cell = {
+                let guard = self.state.layout.lock().expect("mutex layout envenenado");
+                guard.window_by_id(self.target_window_id).and_then(|win| {
+                    win.columns.iter().find_map(|col| {
+                        col.cells.iter().find(|c| c.id == target_cell_id).and_then(|c| {
+                            let idx = c.active_tab_index.min(c.tabs.len().saturating_sub(1));
+                            c.tabs.get(idx).and_then(|t| t.markdown_editor_id())
+                        })
+                    })
+                })
+            };
+
+            if let Some(editor_id) = active_md_in_cell {
+                let opened_name = dragged.name.clone();
+                if self
+                    .mutate_layout(format!("Abierto por Drop: {opened_name}"), cx, |layout| {
+                        layout.open_file_in_specific_markdown_editor(editor_id, first_file)
+                    })
+                    .is_some()
+                {
+                    self.set_last_active_markdown_editor(editor_id);
+                    self.active_cell_id = Some(target_cell_id);
+                }
+                return;
+            }
+        }
+
+        let new_editor_id = tab.code_editor_id();
+        let new_md_editor_id = tab.markdown_editor_id();
+        let opened_name = dragged.name.clone();
+        if self
+            .mutate_layout(format!("Abierto por Drop: {opened_name}"), cx, |layout| {
+                layout.add_tab(target_cell_id, tab)
+            })
+            .is_some()
+        {
+            if let Some(ed_id) = new_editor_id {
+                self.set_last_active_code_editor(ed_id);
+            }
+            if let Some(md_id) = new_md_editor_id {
+                self.set_last_active_markdown_editor(md_id);
+            }
+        }
+    }
+
     fn open_tool_relative_to_active(
         &mut self,
         tab: ToolTab,
@@ -958,6 +1573,8 @@ impl TilingGridView {
         let target_window_id = self.target_window_id;
         let preferred_cell = self.active_cell_id;
         let title = tab.display_title();
+        let new_editor_id = tab.code_editor_id();
+        let new_md_editor_id = tab.markdown_editor_id();
 
         let new_active = self.mutate_layout(format!("Tool abierto: {title}"), cx, |layout| {
             let win = layout
@@ -1011,6 +1628,12 @@ impl TilingGridView {
 
         if let Some(cell_id) = new_active {
             self.active_cell_id = Some(cell_id);
+            if let Some(editor_id) = new_editor_id {
+                self.set_last_active_code_editor(editor_id);
+            }
+            if let Some(md_id) = new_md_editor_id {
+                self.set_last_active_markdown_editor(md_id);
+            }
         }
         cx.notify();
     }
@@ -1076,12 +1699,42 @@ impl TilingGridView {
                 self.state.pty_manager.remove(*pty_id);
                 self.terminal_focus_handles.remove(pty_id);
             }
-            ToolTab::CodeEditor { path, .. } => {
-                self.code_editors.remove(&(cell_id, path.clone()));
-                self.diff_modes.remove(&(cell_id, path.clone()));
+            ToolTab::CodeEditor { editor_id, .. } => {
+                self.code_editors.retain(|(id, _), _| id != editor_id);
+                self.diff_modes.retain(|(id, _), _| id != editor_id);
+                self.clear_last_active_code_editor_if(*editor_id);
+                if self
+                    .code_editor_options_menu
+                    .as_ref()
+                    .is_some_and(|m| m.editor_id == *editor_id)
+                {
+                    self.code_editor_options_menu = None;
+                }
+                if self
+                    .code_editor_save_confirm
+                    .as_ref()
+                    .is_some_and(|c| c.editor_id == *editor_id)
+                {
+                    self.code_editor_save_confirm = None;
+                }
             }
-            ToolTab::MarkdownEditor { path, .. } => {
-                self.markdown_editors.remove(&(cell_id, path.clone()));
+            ToolTab::MarkdownEditor { editor_id, .. } => {
+                self.markdown_editors.retain(|(id, _), _| id != editor_id);
+                self.clear_last_active_markdown_editor_if(*editor_id);
+                if self
+                    .markdown_editor_options_menu
+                    .as_ref()
+                    .is_some_and(|m| m.editor_id == *editor_id)
+                {
+                    self.markdown_editor_options_menu = None;
+                }
+                if self
+                    .markdown_editor_save_confirm
+                    .as_ref()
+                    .is_some_and(|c| c.editor_id == *editor_id)
+                {
+                    self.markdown_editor_save_confirm = None;
+                }
             }
             ToolTab::RestClient { .. } => {
                 self.rest_clients.remove(&cell_id);
@@ -1191,6 +1844,240 @@ impl TilingGridView {
         }
     }
 
+    fn close_code_editor_file_now(
+        &mut self,
+        editor_id: Uuid,
+        file_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Some(closed_path)) =
+            self.mutate_layout("Archivo cerrado", cx, |layout| {
+                layout.close_code_editor_file(editor_id, file_index)
+            })
+        {
+            self.code_editors
+                .remove(&(editor_id, closed_path.clone()));
+            self.diff_modes.remove(&(editor_id, closed_path.clone()));
+            if self
+                .code_editor_options_menu
+                .as_ref()
+                .is_some_and(|m| {
+                    m.editor_id == editor_id && m.active_path.as_deref() == Some(closed_path.as_str())
+                })
+            {
+                self.code_editor_options_menu = None;
+            }
+        }
+    }
+
+    fn new_untitled_code_editor_file(&mut self, editor_id: Uuid, cx: &mut Context<Self>) {
+        let idx = self.next_untitled_counter;
+        self.next_untitled_counter += 1;
+        let untitled_path = format!("untitled:{idx}");
+        let label = format_editor_tab_name(&untitled_path, self.state.locale);
+        if self
+            .mutate_layout(format!("Nuevo archivo: {label}"), cx, |layout| {
+                layout.open_file_in_specific_code_editor(editor_id, untitled_path, Some(1))
+            })
+            .is_some()
+        {
+            self.set_last_active_code_editor(editor_id);
+        }
+    }
+
+    fn prompt_open_file_in_editor(&mut self, editor_id: Uuid, cx: &mut Context<Self>) {
+        let is_es = self.state.locale == Locale::Es;
+        let prompt = if is_es {
+            "Abrir archivo en el editor"
+        } else {
+            "Open File in Editor"
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |view, cx| {
+                    let rel = path
+                        .strip_prefix(&view.state.workspace_root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned();
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&rel)
+                        .to_string();
+                    if view
+                        .mutate_layout(format!("Abierto: {name}"), cx, |layout| {
+                            layout.open_file_in_specific_code_editor(
+                                editor_id,
+                                rel.clone(),
+                                Some(1),
+                            )
+                        })
+                        .is_some()
+                    {
+                        view.set_last_active_code_editor(editor_id);
+                        view.record_recent_editor_file(&rel);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_save_as_code_editor_file(
+        &mut self,
+        editor_id: Uuid,
+        old_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (editor_id, old_path.clone());
+        let Some(content) = self.code_editors.get(&key).map(|b| b.current_content(cx)) else {
+            return;
+        };
+        let default_dir = self
+            .code_editors
+            .get(&key)
+            .and_then(|b| (!b.is_untitled).then(|| b.path.parent().map(Path::to_path_buf)).flatten())
+            .unwrap_or_else(|| self.state.workspace_root.clone());
+        let suggested_name = if is_untitled_path(&old_path) {
+            "untitled.txt".to_string()
+        } else {
+            Path::new(&old_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("untitled.txt")
+                .to_string()
+        };
+
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested_name));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(chosen_path))) = rx.await {
+                if let Some(parent) = chosen_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let write_res = std::fs::write(&chosen_path, &content);
+                let _ = this.update(cx, |view, cx| match write_res {
+                    Ok(()) => {
+                        let new_rel = chosen_path
+                            .strip_prefix(&view.state.workspace_root)
+                            .unwrap_or(&chosen_path)
+                            .to_string_lossy()
+                            .into_owned();
+                        if view
+                            .mutate_layout(format!("Guardado como: {new_rel}"), cx, |layout| {
+                                layout.rename_code_editor_file(
+                                    editor_id,
+                                    &old_path,
+                                    new_rel.clone(),
+                                )
+                            })
+                            .is_some()
+                        {
+                            view.code_editors.remove(&(editor_id, old_path.clone()));
+                            view.diff_modes.remove(&(editor_id, old_path));
+                            view.record_recent_editor_file(&new_rel);
+                            view.status_message = format!("Guardado: {new_rel}");
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        view.status_message = format!("Error al guardar: {err}");
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn save_code_editor_file(&mut self, editor_id: Uuid, path: String, cx: &mut Context<Self>) {
+        let is_untitled = is_untitled_path(&path)
+            || self
+                .code_editors
+                .get(&(editor_id, path.clone()))
+                .is_some_and(|b| b.is_untitled);
+        if is_untitled {
+            self.prompt_save_as_code_editor_file(editor_id, path, cx);
+            return;
+        }
+        if let Some(buf) = self.code_editors.get_mut(&(editor_id, path)) {
+            match buf.save(cx) {
+                Ok(()) => {
+                    self.status_message = format!("Guardado: {}", buf.display_path);
+                }
+                Err(err) => {
+                    self.status_message = format!("Error al guardar: {err}");
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn dispatch_editor_action<A: gpui_kit::Action>(
+        &mut self,
+        editor_id: Uuid,
+        path: &str,
+        action: A,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(buf) = self.code_editors.get(&(editor_id, path.to_string())) {
+            let fh = buf.editor_state.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            window.dispatch_action(Box::new(action), cx);
+        }
+    }
+
+    fn request_close_code_editor_file(
+        &mut self,
+        editor_id: Uuid,
+        file_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let file_path = {
+            let guard = self.state.layout.lock().expect("mutex layout envenenado");
+            std::iter::once(&guard.main_window)
+                .chain(guard.detached_windows.iter())
+                .flat_map(|w| &w.columns)
+                .flat_map(|c| &c.cells)
+                .flat_map(|cell| &cell.tabs)
+                .find_map(|tab| {
+                    tab.code_editor_files()
+                        .filter(|(id, _, _)| *id == editor_id)
+                        .and_then(|(_, files, _)| files.get(file_index).map(|f| f.path.clone()))
+                })
+        };
+
+        let Some(path) = file_path else {
+            return;
+        };
+
+        let is_dirty = self
+            .code_editors
+            .get(&(editor_id, path.clone()))
+            .is_some_and(|buf| buf.is_dirty(cx));
+
+        if is_dirty {
+            self.code_editor_save_confirm = Some(CodeEditorSaveConfirm {
+                editor_id,
+                file_index,
+                path,
+                error: None,
+            });
+            cx.notify();
+        } else {
+            self.close_code_editor_file_now(editor_id, file_index, cx);
+        }
+    }
+
     fn close_active_tab_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = {
             let guard = self.state.layout.lock().expect("mutex layout envenenado");
@@ -1210,14 +2097,269 @@ impl TilingGridView {
                 let idx = cell
                     .active_tab_index
                     .min(cell.tabs.len().saturating_sub(1));
-                (cell.id, idx)
+                (cell.id, idx, cell.tabs.get(idx).cloned())
             })
         };
-        let Some((target_cell, active_idx)) = target else {
+        let Some((target_cell, active_idx, active_tab)) = target else {
             return;
         };
+        if let Some(ref tab @ ToolTab::CodeEditor { .. }) = active_tab
+            && let Some((editor_id, open_files, active_file_index)) = tab.code_editor_files()
+            && !open_files.is_empty()
+        {
+            self.request_close_code_editor_file(editor_id, active_file_index, cx);
+            return;
+        }
+        if let Some(ref tab @ ToolTab::MarkdownEditor { .. }) = active_tab
+            && let Some((editor_id, open_files, active_file_index, _)) = tab.markdown_editor_files()
+            && !open_files.is_empty()
+        {
+            let close_tool_tab = (open_files.len() == 1).then_some((target_cell, active_idx));
+            self.request_close_markdown_editor_file(
+                editor_id,
+                active_file_index,
+                close_tool_tab,
+                window,
+                cx,
+            );
+            return;
+        }
         let close_label = t(self.state.locale, TextKey::StatusTabClosedShortcut);
         self.close_tab_in_window(target_cell, active_idx, close_label, window, cx);
+    }
+
+    fn close_markdown_editor_file_now(
+        &mut self,
+        editor_id: Uuid,
+        file_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Some(closed_path)) =
+            self.mutate_layout("Archivo Markdown cerrado", cx, |layout| {
+                layout.close_markdown_editor_file(editor_id, file_index)
+            })
+        {
+            self.markdown_editors
+                .remove(&(editor_id, closed_path.clone()));
+            if self
+                .markdown_editor_options_menu
+                .as_ref()
+                .is_some_and(|m| {
+                    m.editor_id == editor_id
+                        && m.active_path.as_deref() == Some(closed_path.as_str())
+                })
+            {
+                self.markdown_editor_options_menu = None;
+            }
+        }
+    }
+
+    fn request_close_markdown_editor_file(
+        &mut self,
+        editor_id: Uuid,
+        file_index: usize,
+        close_tool_tab: Option<(Uuid, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file_path = {
+            let guard = self.state.layout.lock().expect("mutex layout envenenado");
+            std::iter::once(&guard.main_window)
+                .chain(guard.detached_windows.iter())
+                .flat_map(|w| &w.columns)
+                .flat_map(|c| &c.cells)
+                .flat_map(|cell| &cell.tabs)
+                .find_map(|tab| {
+                    tab.markdown_editor_files()
+                        .filter(|(id, _, _, _)| *id == editor_id)
+                        .and_then(|(_, files, _, _)| files.get(file_index).cloned())
+                })
+        };
+
+        let Some(path) = file_path else {
+            return;
+        };
+
+        let is_dirty = self
+            .markdown_editors
+            .get(&(editor_id, path.clone()))
+            .is_some_and(|buf| buf.is_dirty(cx));
+
+        if is_dirty {
+            self.markdown_editor_save_confirm = Some(MarkdownEditorSaveConfirm {
+                editor_id,
+                file_index,
+                path,
+                close_tool_tab,
+                error: None,
+            });
+            cx.notify();
+        } else {
+            self.close_markdown_editor_file_now(editor_id, file_index, cx);
+            if let Some((cell_id, tab_idx)) = close_tool_tab {
+                let close_label = t(self.state.locale, TextKey::StatusTabClosedShortcut);
+                self.close_tab_in_window(cell_id, tab_idx, close_label, window, cx);
+            }
+        }
+    }
+
+    fn new_untitled_markdown_file(&mut self, editor_id: Uuid, cx: &mut Context<Self>) {
+        let idx = self.next_untitled_counter;
+        self.next_untitled_counter += 1;
+        let untitled_path = format!("untitled:{idx}");
+        let label = format_editor_tab_name(&untitled_path, self.state.locale);
+        if self
+            .mutate_layout(format!("Nuevo Markdown: {label}"), cx, |layout| {
+                layout.open_file_in_specific_markdown_editor(editor_id, untitled_path)
+            })
+            .is_some()
+        {
+            self.set_last_active_markdown_editor(editor_id);
+        }
+    }
+
+    fn prompt_open_file_in_markdown_editor(&mut self, editor_id: Uuid, cx: &mut Context<Self>) {
+        let is_es = self.state.locale == Locale::Es;
+        let prompt = if is_es {
+            "Abrir archivo Markdown"
+        } else {
+            "Open Markdown File"
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |view, cx| {
+                    let rel = path
+                        .strip_prefix(&view.state.workspace_root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned();
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&rel)
+                        .to_string();
+                    if view
+                        .mutate_layout(format!("Abierto: {name}"), cx, |layout| {
+                            layout.open_file_in_specific_markdown_editor(editor_id, rel)
+                        })
+                        .is_some()
+                    {
+                        view.set_last_active_markdown_editor(editor_id);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_save_as_markdown_editor_file(
+        &mut self,
+        editor_id: Uuid,
+        old_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (editor_id, old_path.clone());
+        let Some(content) = self.markdown_editors.get(&key).map(|b| b.current_content(cx)) else {
+            return;
+        };
+        let default_dir = self
+            .markdown_editors
+            .get(&key)
+            .and_then(|b| (!b.is_untitled).then(|| b.path.parent().map(Path::to_path_buf)).flatten())
+            .unwrap_or_else(|| self.state.workspace_root.clone());
+        let suggested_name = if is_untitled_path(&old_path) {
+            "untitled.md".to_string()
+        } else {
+            Path::new(&old_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("untitled.md")
+                .to_string()
+        };
+
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested_name));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(chosen_path))) = rx.await {
+                if let Some(parent) = chosen_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let write_res = std::fs::write(&chosen_path, &content);
+                let _ = this.update(cx, |view, cx| match write_res {
+                    Ok(()) => {
+                        let new_rel = chosen_path
+                            .strip_prefix(&view.state.workspace_root)
+                            .unwrap_or(&chosen_path)
+                            .to_string_lossy()
+                            .into_owned();
+                        if view
+                            .mutate_layout(format!("Guardado como: {new_rel}"), cx, |layout| {
+                                layout.rename_markdown_editor_file(
+                                    editor_id,
+                                    &old_path,
+                                    new_rel.clone(),
+                                )
+                            })
+                            .is_some()
+                        {
+                            view.markdown_editors.remove(&(editor_id, old_path));
+                            view.status_message = format!("Guardado: {new_rel}");
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        view.status_message = format!("Error al guardar: {err}");
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn save_markdown_editor_file(&mut self, editor_id: Uuid, path: String, cx: &mut Context<Self>) {
+        let is_untitled = is_untitled_path(&path)
+            || self
+                .markdown_editors
+                .get(&(editor_id, path.clone()))
+                .is_some_and(|b| b.is_untitled);
+        if is_untitled {
+            self.prompt_save_as_markdown_editor_file(editor_id, path, cx);
+            return;
+        }
+        if let Some(buf) = self.markdown_editors.get_mut(&(editor_id, path)) {
+            match buf.save(cx) {
+                Ok(()) => {
+                    self.status_message = format!("Guardado: {}", buf.display_path);
+                }
+                Err(err) => {
+                    self.status_message = format!("Error al guardar: {err}");
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn dispatch_markdown_editor_action<A: gpui_kit::Action>(
+        &mut self,
+        editor_id: Uuid,
+        path: &str,
+        action: A,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(buf) = self.markdown_editors.get(&(editor_id, path.to_string())) {
+            let fh = buf.editor_state.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            window.dispatch_action(Box::new(action), cx);
+        }
     }
 
     fn migrate_tab_state(&mut self, from_cell_id: Uuid, to_cell_id: Uuid, tab: &ToolTab) {
@@ -1225,23 +2367,7 @@ impl TilingGridView {
             return;
         }
         match tab {
-            ToolTab::CodeEditor { path, .. } => {
-                let old_key = (from_cell_id, path.clone());
-                let new_key = (to_cell_id, path.clone());
-                if let Some(buf) = self.code_editors.remove(&old_key) {
-                    self.code_editors.insert(new_key.clone(), buf);
-                }
-                if let Some(mode) = self.diff_modes.remove(&old_key) {
-                    self.diff_modes.insert(new_key, mode);
-                }
-            }
-            ToolTab::MarkdownEditor { path, .. } => {
-                let old_key = (from_cell_id, path.clone());
-                let new_key = (to_cell_id, path.clone());
-                if let Some(buf) = self.markdown_editors.remove(&old_key) {
-                    self.markdown_editors.insert(new_key, buf);
-                }
-            }
+            ToolTab::CodeEditor { .. } | ToolTab::MarkdownEditor { .. } => {}
             _ => {}
         }
     }
@@ -1382,13 +2508,10 @@ impl TilingGridView {
                 .to_string();
             let dragged = DraggedFile {
                 path: path.clone(),
-                name: name.clone(),
+                name,
                 is_dir: path.is_dir(),
             };
-            let tab = tool_tab_for_dropped_path(&this_root(&self.state.workspace_root), &dragged);
-            self.mutate_layout(format!("Abierto por Drop: {name}"), cx, |layout| {
-                layout.add_tab(target_cell_id, tab)
-            });
+            self.open_dropped_file_in_cell(&dragged, target_cell_id, cx);
         }
     }
 
@@ -1728,14 +2851,7 @@ impl TilingGridView {
                                 name: entry_name.clone(),
                                 is_dir: false,
                             };
-                            let tab = tool_tab_for_dropped_path(
-                                &this.state.workspace_root,
-                                &dragged,
-                            );
-                            let opened_name = entry_name.clone();
-                            this.mutate_layout(format!("Abierto: {opened_name}"), cx, |layout| {
-                                layout.add_tab(cell_id, tab)
-                            });
+                            this.open_file_path(&dragged, cell_id, cx);
                             return;
                         }
                         let target = rel_path.clone();
@@ -1973,16 +3089,7 @@ impl TilingGridView {
                                     name: entry_name.clone(),
                                     is_dir: false,
                                 };
-                                let tab = tool_tab_for_dropped_path(
-                                    &this.state.workspace_root,
-                                    &dragged,
-                                );
-                                let opened_name = entry_name.clone();
-                                this.mutate_layout(
-                                    format!("Abierto: {opened_name}"),
-                                    cx,
-                                    |layout| layout.add_tab(cell_id, tab),
-                                );
+                                this.open_file_path(&dragged, cell_id, cx);
                                 return;
                             }
                             let target = rel_path.clone();
@@ -3092,13 +4199,28 @@ impl TilingGridView {
                     .child(top_bar)
                     .child(
                         div()
-                            .v_flex()
+                            .relative()
                             .flex_1()
                             .min_h_0()
-                            .p_2()
-                            .gap_1()
-                            .overflow_hidden()
-                            .children(list_items),
+                            .child(
+                                div()
+                                    .id("proc-list-scroll")
+                                    .track_scroll(&self.process_list_scroll_handle)
+                                    .v_flex()
+                                    .size_full()
+                                    .min_h_0()
+                                    .p_2()
+                                    .gap_1()
+                                    .overflow_y_scroll()
+                                    .children(list_items),
+                            )
+                            .child(
+                                gpui_kit::component::scroll::Scrollbar::vertical(
+                                    &self.process_list_scroll_handle,
+                                )
+                                .id("proc-list-vbar")
+                                .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                            ),
                     ),
             )
             .child(logs_panel)
@@ -6928,22 +8050,189 @@ impl TilingGridView {
 
     fn render_code_editor_body(
         &mut self,
-        cell_id: Uuid,
-        path: String,
-        cursor_line: Option<usize>,
+        editor_id: Uuid,
+        open_files: Vec<CodeEditorFile>,
+        active_file_index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let key = (cell_id, path.clone());
+        let locale = self.state.locale;
         let workspace_root = self.state.workspace_root.clone();
 
-        let locale = self.state.locale;
+        if open_files.is_empty() {
+            let ed_menu_group = SharedString::from(format!("ed-menu-btn-{editor_id}"));
+            let hover_menu_bg = theme.background;
+            let hover_menu_fg = theme.foreground;
+            let empty_toolbar = div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.secondary)
+                .child(
+                    div()
+                        .id(ElementId::Name(ed_menu_group.clone()))
+                        .group(ed_menu_group.clone())
+                        .px_1()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .hover(move |s| s.bg(hover_menu_bg))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.set_last_active_code_editor(editor_id);
+                                this.file_manager_context_menu = None;
+                                this.file_manager_options_menu = None;
+                                this.terminal_options_menu = None;
+                                this.code_editor_options_menu = Some(CodeEditorOptionsMenu {
+                                    editor_id,
+                                    active_path: None,
+                                    position: event.position,
+                                    open_section: None,
+                                    recent_submenu_open: false,
+                                });
+                                this.markdown_editor_options_menu = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            svg()
+                                .path(ICON_DOTS_VERTICAL)
+                                .size(px(15.0))
+                                .flex_shrink_0()
+                                .text_color(theme.muted_foreground)
+                                .group_hover(ed_menu_group, move |s| s.text_color(hover_menu_fg)),
+                        ),
+                );
+            return div()
+                .id(ElementId::Name(format!("ed-empty-{editor_id}").into()))
+                .v_flex()
+                .flex_1()
+                .size_full()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, _| {
+                    this.set_last_active_code_editor(editor_id);
+                }))
+                .child(empty_toolbar)
+                .child(
+                    div()
+                        .v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(t(locale, TextKey::CodeEditorEmptyHint)),
+                )
+                .into_any_element();
+        }
+
+        let clamped_idx = active_file_index.min(open_files.len().saturating_sub(1));
+        let active_file = open_files[clamped_idx].clone();
+        let key = (editor_id, active_file.path.clone());
+
         if !self.code_editors.contains_key(&key) {
-            let buf =
-                CodeEditorBuffer::open(&workspace_root, &path, cursor_line, locale, window, cx);
+            let buf = if is_untitled_path(&active_file.path) {
+                let display_name = format_editor_tab_name(&active_file.path, locale);
+                CodeEditorBuffer::open_untitled(&display_name, locale, window, cx)
+            } else {
+                CodeEditorBuffer::open(
+                    &workspace_root,
+                    &active_file.path,
+                    active_file.cursor_line,
+                    locale,
+                    window,
+                    cx,
+                )
+            };
             self.code_editors.insert(key.clone(), buf);
         }
+
+        let mut file_tab_elements: Vec<AnyElement> = Vec::with_capacity(open_files.len());
+        for (idx, file) in open_files.iter().enumerate() {
+            let is_active_file = idx == clamped_idx;
+            let file_key = (editor_id, file.path.clone());
+            let is_file_dirty = self
+                .code_editors
+                .get(&file_key)
+                .is_some_and(|b| b.is_dirty(cx));
+            let short_name = format_editor_tab_name(&file.path, locale);
+            let tab_label = if is_file_dirty {
+                format!("● {short_name}")
+            } else {
+                short_name
+            };
+            let bg = if is_active_file {
+                theme.secondary
+            } else {
+                theme.transparent
+            };
+            let text_color = if is_active_file {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            };
+            let hover_bg = theme.secondary;
+
+            let file_tab_el = div()
+                .id(ElementId::Name(format!("ed-tab-{editor_id}-{idx}").into()))
+                .h_flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded(px(4.0))
+                .bg(bg)
+                .text_color(text_color)
+                .text_xs()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_last_active_code_editor(editor_id);
+                    this.mutate_layout("Archivo seleccionado", cx, |layout| {
+                        layout.select_code_editor_file(editor_id, idx)
+                    });
+                }))
+                .child(tab_label)
+                .child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("ed-tab-close-{editor_id}-{idx}").into(),
+                        ))
+                        .px_1()
+                        .rounded(px(3.0))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_last_active_code_editor(editor_id);
+                            this.request_close_code_editor_file(editor_id, idx, cx);
+                        }))
+                        .child("×"),
+                )
+                .into_any_element();
+            file_tab_elements.push(file_tab_el);
+        }
+
+        let file_tabs_bar = div()
+            .id(ElementId::Name(format!("ed-tabs-{editor_id}").into()))
+            .h_flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .overflow_x_scroll()
+            .children(file_tab_elements);
 
         let (
             display_path,
@@ -6955,10 +8244,10 @@ impl TilingGridView {
             saved_content,
             current_content,
             editor_state,
+            minimap,
             goto_input,
             find_input,
             replace_input,
-            minimap_bars,
         ) = {
             let buf = self.code_editors.get(&key).expect("CodeEditorBuffer recién insertado");
             let content = buf.current_content(cx);
@@ -6972,12 +8261,17 @@ impl TilingGridView {
                 buf.saved_content.clone(),
                 content.clone(),
                 buf.editor_state.clone(),
+                buf.minimap.clone(),
                 buf.goto_input.clone(),
                 buf.find_input.clone(),
                 buf.replace_input.clone(),
-                build_minimap_bars(&content, 72),
             )
         };
+
+        let buf_focused = editor_state.read(cx).focus_handle(cx).is_focused(window);
+        if buf_focused {
+            self.set_last_active_code_editor(editor_id);
+        }
 
         let diff_mode = self
             .diff_modes
@@ -6989,28 +8283,60 @@ impl TilingGridView {
         } else {
             Vec::new()
         };
-        let (added_count, removed_count) = diff_stats(&diff_lines);
-
-        let key_save = key.clone();
-        let key_goto_toggle = key.clone();
-        let key_find_toggle = key.clone();
-        let key_diff_toggle = key.clone();
-        let key_reload = key.clone();
+        let key_menu_path = active_file.path.clone();
         let key_shortcuts = key.clone();
         let key_goto_exec = key.clone();
         let key_replace_exec = key.clone();
-        let key_minimap = key.clone();
+        let ed_menu_group = SharedString::from(format!("ed-menu-btn-{editor_id}"));
+        let hover_menu_bg = theme.background;
+        let hover_menu_fg = theme.foreground;
 
         let toolbar = div()
             .h_flex()
             .items_center()
-            .justify_between()
             .gap_2()
             .px_2()
             .py_1()
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.secondary)
+            .child(
+                div()
+                    .id(ElementId::Name(ed_menu_group.clone()))
+                    .group(ed_menu_group.clone())
+                    .px_1()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .hover(move |s| s.bg(hover_menu_bg))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.set_last_active_code_editor(editor_id);
+                            this.file_manager_context_menu = None;
+                            this.file_manager_options_menu = None;
+                            this.terminal_options_menu = None;
+                            this.code_editor_options_menu = Some(CodeEditorOptionsMenu {
+                                editor_id,
+                                active_path: Some(key_menu_path.clone()),
+                                position: event.position,
+                                open_section: None,
+                                recent_submenu_open: false,
+                            });
+                            this.markdown_editor_options_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        svg()
+                            .path(ICON_DOTS_VERTICAL)
+                            .size(px(15.0))
+                            .flex_shrink_0()
+                            .text_color(theme.muted_foreground)
+                            .group_hover(ed_menu_group, move |s| s.text_color(hover_menu_fg)),
+                    ),
+            )
             .child(
                 div()
                     .h_flex()
@@ -7037,111 +8363,19 @@ impl TilingGridView {
                                 t(locale, TextKey::LinesLabel)
                             )),
                     ),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new(ElementId::Name(format!("ed-save-{cell_id}").into()))
-                            .xsmall()
-                            .primary()
-                            .label(t(self.state.locale, TextKey::BtnSave))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(buf) = this.code_editors.get_mut(&key_save) {
-                                    match buf.save(cx) {
-                                        Ok(()) => {
-                                            this.status_message =
-                                                format!("Guardado: {}", buf.display_path);
-                                        }
-                                        Err(err) => {
-                                            this.status_message =
-                                                format!("Error al guardar: {err}");
-                                        }
-                                    }
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("ed-goto-{cell_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label(t(self.state.locale, TextKey::BtnGoToLine))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(buf) = this.code_editors.get_mut(&key_goto_toggle) {
-                                    buf.show_goto_bar = !buf.show_goto_bar;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("ed-find-{cell_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label(t(self.state.locale, TextKey::BtnFindReplace))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(buf) = this.code_editors.get_mut(&key_find_toggle) {
-                                    buf.show_find_bar = !buf.show_find_bar;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("ed-diff-{cell_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label(if diff_mode == DiffViewMode::Off {
-                                diff_mode.label(locale).to_string()
-                            } else {
-                                format!(
-                                    "{} (+{added_count}/-{removed_count})",
-                                    diff_mode.label(locale)
-                                )
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let next = this
-                                    .diff_modes
-                                    .get(&key_diff_toggle)
-                                    .copied()
-                                    .unwrap_or(DiffViewMode::Off)
-                                    .next();
-                                this.diff_modes.insert(key_diff_toggle.clone(), next);
-                                this.status_message = next.label(this.state.locale).into();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("ed-reload-{cell_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label(t(locale, TextKey::BtnReload))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(buf) = this.code_editors.get_mut(&key_reload) {
-                                    match buf.reload(window, cx) {
-                                        Ok(()) => {
-                                            this.status_message =
-                                                format!("Recargado: {}", buf.display_path);
-                                        }
-                                        Err(err) => {
-                                            this.status_message =
-                                                format!("Error al recargar: {err}");
-                                        }
-                                    }
-                                    cx.notify();
-                                }
-                            })),
-                    ),
             );
 
         let mut container = div()
-            .id(ElementId::Name(format!("ed-wrap-{cell_id}").into()))
+            .id(ElementId::Name(format!("ed-wrap-{editor_id}").into()))
             .v_flex()
             .flex_1()
             .size_full()
             .min_h_0()
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, _| {
+                this.set_last_active_code_editor(editor_id);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                this.set_last_active_code_editor(editor_id);
                 let cmd_or_ctrl =
                     event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
                 if !cmd_or_ctrl {
@@ -7149,30 +8383,40 @@ impl TilingGridView {
                 }
                 match event.keystroke.key.as_str() {
                     "s" => {
-                        if let Some(buf) = this.code_editors.get_mut(&key_shortcuts) {
-                            if let Err(err) = buf.save(cx) {
-                                this.status_message = format!("Error al guardar: {err}");
-                            } else {
-                                this.status_message = format!("Guardado: {}", buf.display_path);
-                            }
-                            cx.notify();
-                        }
+                        this.save_code_editor_file(editor_id, key_shortcuts.1.clone(), cx);
                     }
                     "g" => {
                         if let Some(buf) = this.code_editors.get_mut(&key_shortcuts) {
                             buf.show_goto_bar = !buf.show_goto_bar;
+                            let goto_fh = buf.goto_input.read(cx).focus_handle(cx);
+                            if buf.show_goto_bar {
+                                window.focus(&goto_fh, cx);
+                            }
                             cx.notify();
                         }
                     }
                     "f" => {
                         if let Some(buf) = this.code_editors.get_mut(&key_shortcuts) {
                             buf.show_find_bar = !buf.show_find_bar;
+                            let find_fh = buf.find_input.read(cx).focus_handle(cx);
+                            if buf.show_find_bar {
+                                window.focus(&find_fh, cx);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    "r" => {
+                        if let Some(buf) = this.code_editors.get_mut(&key_shortcuts) {
+                            buf.show_find_bar = true;
+                            let rep_fh = buf.replace_input.read(cx).focus_handle(cx);
+                            window.focus(&rep_fh, cx);
                             cx.notify();
                         }
                     }
                     _ => {}
                 }
             }))
+            .child(file_tabs_bar)
             .child(toolbar);
 
         if show_goto {
@@ -7189,7 +8433,7 @@ impl TilingGridView {
                     .bg(theme.background)
                     .child(div().w(px(160.0)).child(Input::new(&goto_input)))
                     .child(
-                        Button::new(ElementId::Name(format!("ed-goto-btn-{cell_id}").into()))
+                        Button::new(ElementId::Name(format!("ed-goto-btn-{editor_id}").into()))
                             .xsmall()
                             .primary()
                             .label(t(locale, TextKey::BtnGo))
@@ -7221,7 +8465,7 @@ impl TilingGridView {
                     .child(div().flex_1().min_w_0().child(Input::new(&find_input)))
                     .child(div().flex_1().min_w_0().child(Input::new(&replace_input)))
                     .child(
-                        Button::new(ElementId::Name(format!("ed-rep-btn-{cell_id}").into()))
+                        Button::new(ElementId::Name(format!("ed-rep-btn-{editor_id}").into()))
                             .xsmall()
                             .primary()
                             .label(t(locale, TextKey::BtnReplaceAll))
@@ -7270,7 +8514,7 @@ impl TilingGridView {
             return container
                 .child(
                     div()
-                        .id(ElementId::Name(format!("ed-diff-inline-{cell_id}").into()))
+                        .id(ElementId::Name(format!("ed-diff-inline-{editor_id}").into()))
                         .v_flex()
                         .flex_1()
                         .size_full()
@@ -7341,7 +8585,7 @@ impl TilingGridView {
             return container
                 .child(
                     div()
-                        .id(ElementId::Name(format!("ed-diff-split-{cell_id}").into()))
+                        .id(ElementId::Name(format!("ed-diff-split-{editor_id}").into()))
                         .h_flex()
                         .flex_1()
                         .size_full()
@@ -7362,50 +8606,16 @@ impl TilingGridView {
                 .into_any_element();
         }
 
-        let mut minimap_items: Vec<AnyElement> = Vec::with_capacity(minimap_bars.len());
-        for (bar_idx, (target_line, density)) in minimap_bars.into_iter().enumerate() {
-            let key_jump = key_minimap.clone();
-            let bar_width = (density * 72.0).max(8.0);
-            let bar = div()
-                .id(ElementId::Name(
-                    format!("ed-mm-{cell_id}-{bar_idx}").into(),
-                ))
-                .w(px(bar_width))
-                .h(px(3.0))
-                .rounded(px(1.0))
-                .bg(theme.muted_foreground)
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(buf) = this.code_editors.get(&key_jump) {
-                        buf.jump_to_line(target_line, window, cx);
-                        this.status_message = format!("Minimapa → línea {target_line}");
-                        cx.notify();
-                    }
-                }))
-                .into_any_element();
-            minimap_items.push(bar);
-        }
-
-        let minimap = div()
-            .id(ElementId::Name(format!("ed-minimap-{cell_id}").into()))
-            .v_flex()
-            .w(px(88.0))
-            .min_w(px(88.0))
-            .flex_shrink_0()
-            .h_full()
-            .p_2()
-            .gap_1()
-            .border_l_1()
-            .border_color(theme.border)
-            .bg(theme.secondary)
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(t(locale, TextKey::MinimapTitle)),
-            )
-            .children(minimap_items);
+        let editor_bg = theme
+            .highlight_theme
+            .style
+            .editor_background
+            .unwrap_or(theme.background);
+        let editor_fg = theme
+            .highlight_theme
+            .style
+            .editor_foreground
+            .unwrap_or(theme.foreground);
 
         container
             .child(
@@ -7421,6 +8631,8 @@ impl TilingGridView {
                             .size_full()
                             .min_w_0()
                             .min_h_0()
+                            .bg(editor_bg)
+                            .text_color(editor_fg)
                             .child(Editor::new(&editor_state).h_full().bordered(false)),
                     )
                     .child(minimap),
@@ -7430,66 +8642,393 @@ impl TilingGridView {
 
     fn render_markdown_editor_body(
         &mut self,
-        cell_id: Uuid,
-        tab_index: usize,
-        path: String,
+        editor_id: Uuid,
+        open_files: Vec<String>,
+        active_file_index: usize,
         mode: MarkdownViewMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let key = (cell_id, path.clone());
+        let locale = self.state.locale;
         let workspace_root = self.state.workspace_root.clone();
 
+        if open_files.is_empty() {
+            let md_menu_group = SharedString::from(format!("md-menu-btn-{editor_id}"));
+            let hover_menu_bg = theme.background;
+            let hover_menu_fg = theme.foreground;
+            let empty_toolbar = div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.secondary)
+                .child(
+                    div()
+                        .id(ElementId::Name(md_menu_group.clone()))
+                        .group(md_menu_group.clone())
+                        .px_1()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .hover(move |s| s.bg(hover_menu_bg))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.set_last_active_markdown_editor(editor_id);
+                                this.file_manager_context_menu = None;
+                                this.file_manager_options_menu = None;
+                                this.terminal_options_menu = None;
+                                this.code_editor_options_menu = None;
+                                this.markdown_editor_options_menu =
+                                    Some(MarkdownEditorOptionsMenu {
+                                        editor_id,
+                                        active_path: None,
+                                        position: event.position,
+                                    });
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            svg()
+                                .path(ICON_DOTS_VERTICAL)
+                                .size(px(15.0))
+                                .flex_shrink_0()
+                                .text_color(theme.muted_foreground)
+                                .group_hover(md_menu_group, move |s| s.text_color(hover_menu_fg)),
+                        ),
+                );
+            return div()
+                .id(ElementId::Name(format!("md-empty-{editor_id}").into()))
+                .v_flex()
+                .flex_1()
+                .size_full()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, _| {
+                    this.set_last_active_markdown_editor(editor_id);
+                }))
+                .child(empty_toolbar)
+                .child(
+                    div()
+                        .v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(t(locale, TextKey::MarkdownEditorEmptyHint)),
+                )
+                .into_any_element();
+        }
+
+        let clamped_idx = active_file_index.min(open_files.len().saturating_sub(1));
+        let active_path = open_files[clamped_idx].clone();
+        let key = (editor_id, active_path.clone());
+
         if !self.markdown_editors.contains_key(&key) {
-            let buf = MarkdownBuffer::open(&workspace_root, &path, window, cx);
+            let buf = if is_untitled_path(&active_path) {
+                let display_name = format_editor_tab_name(&active_path, locale);
+                MarkdownBuffer::open_untitled(&display_name, window, cx)
+            } else {
+                MarkdownBuffer::open(&workspace_root, &active_path, window, cx)
+            };
             self.markdown_editors.insert(key.clone(), buf);
         }
 
-        let (display_path, is_dirty, content, editor_state, preview_scroll) = {
+        let mut file_tab_elements: Vec<AnyElement> = Vec::with_capacity(open_files.len());
+        for (idx, file_path) in open_files.iter().enumerate() {
+            let is_active_file = idx == clamped_idx;
+            let file_key = (editor_id, file_path.clone());
+            let is_file_dirty = self
+                .markdown_editors
+                .get(&file_key)
+                .is_some_and(|b| b.is_dirty(cx));
+            let short_name = format_editor_tab_name(file_path, locale);
+            let tab_label = if is_file_dirty {
+                format!("● {short_name}")
+            } else {
+                short_name
+            };
+            let bg = if is_active_file {
+                theme.secondary
+            } else {
+                theme.transparent
+            };
+            let text_color = if is_active_file {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            };
+            let hover_bg = theme.secondary;
+
+            let file_tab_el = div()
+                .id(ElementId::Name(format!("md-tab-{editor_id}-{idx}").into()))
+                .h_flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded(px(4.0))
+                .bg(bg)
+                .text_color(text_color)
+                .text_xs()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_last_active_markdown_editor(editor_id);
+                    this.mutate_layout("Archivo Markdown seleccionado", cx, |layout| {
+                        layout.select_markdown_editor_file(editor_id, idx)
+                    });
+                }))
+                .child(tab_label)
+                .child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("md-tab-close-{editor_id}-{idx}").into(),
+                        ))
+                        .px_1()
+                        .rounded(px(3.0))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.set_last_active_markdown_editor(editor_id);
+                            this.request_close_markdown_editor_file(
+                                editor_id,
+                                idx,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child("×"),
+                )
+                .into_any_element();
+            file_tab_elements.push(file_tab_el);
+        }
+
+        let file_tabs_bar = div()
+            .id(ElementId::Name(format!("md-tabs-{editor_id}").into()))
+            .h_flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .overflow_x_scroll()
+            .children(file_tab_elements);
+
+        let (content, editor_state, preview_scroll) = {
             let buf = self
                 .markdown_editors
                 .get(&key)
                 .expect("MarkdownBuffer recién insertado");
             (
-                buf.display_path.clone(),
-                buf.is_dirty(cx),
                 buf.current_content(cx),
                 buf.editor_state.clone(),
                 buf.preview_scroll.clone(),
             )
         };
 
-        let key_save = key.clone();
-        let key_shortcut = key.clone();
-        let key_sync_top = key.clone();
-        let key_sync_mid = key.clone();
-        let key_sync_bot = key.clone();
+        let buf_focused = editor_state.read(cx).focus_handle(cx).is_focused(window);
+        if buf_focused {
+            self.set_last_active_markdown_editor(editor_id);
+        }
 
-        let format_buttons: [(&str, &str); 6] = [
-            ("H1", "# "),
-            ("H2", "## "),
-            ("B", "**negrita**"),
-            ("I", "*cursiva*"),
-            ("Code", "```rust\n\n```"),
-            ("Lista", "- elemento"),
+        let md_menu_group = SharedString::from(format!("md-menu-btn-{editor_id}"));
+        let hover_btn_bg = theme.background;
+        let hover_btn_fg = theme.foreground;
+        let muted_fg = theme.muted_foreground;
+        let key_menu_path = active_path.clone();
+        let key_undo = active_path.clone();
+        let key_redo = active_path.clone();
+        let key_shortcut = active_path.clone();
+
+        let make_divider = || div().w(px(1.0)).h(px(14.0)).mx_0p5().bg(theme.border);
+
+        let undo_group = SharedString::from(format!("md-undo-{editor_id}"));
+        let redo_group = SharedString::from(format!("md-redo-{editor_id}"));
+
+        let snippet_buttons: [(&str, &str, &str); 12] = [
+            (ICON_FORMAT_BOLD, "Bold", "**bold**"),
+            (ICON_FORMAT_ITALIC, "Italic", "*italic*"),
+            (ICON_FORMAT_SIZE, "Heading", "# "),
+            (ICON_FORMAT_STRIKETHROUGH, "Strikethrough", "~~strikethrough~~"),
+            (ICON_FORMAT_LIST_BULLETED, "Bulleted list", "- "),
+            (ICON_FORMAT_LIST_NUMBERED, "Numbered list", "1. "),
+            (ICON_FORMAT_LIST_CHECKS, "Checklist", "- [ ] "),
+            (ICON_FORMAT_QUOTE_CLOSE, "Quote", "> "),
+            (ICON_CODE_TAGS, "Code", "```\n\n```"),
+            (
+                ICON_TABLE,
+                "Table",
+                "| Column 1 | Column 2 |\n| --- | --- |\n| Cell 1 | Cell 2 |",
+            ),
+            (ICON_LINK_VARIANT, "Link", "[text](url)"),
+            (ICON_FILE_IMAGE, "Image", "![alt](image.png)"),
         ];
 
-        let mut fmt_row = div().h_flex().items_center().gap_1();
-        for (btn_idx, (label, snippet)) in format_buttons.into_iter().enumerate() {
-            let key_fmt = key.clone();
-            fmt_row = fmt_row.child(
-                Button::new(ElementId::Name(format!("md-fmt-{cell_id}-{btn_idx}").into()))
-                    .xsmall()
-                    .ghost()
-                    .label(label)
+        let mut fmt_row = div()
+            .h_flex()
+            .items_center()
+            .gap_0p5()
+            .child(
+                div()
+                    .id(ElementId::Name(undo_group.clone()))
+                    .group(undo_group.clone())
+                    .px_1()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .hover(move |s| s.bg(hover_btn_bg))
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_last_active_markdown_editor(editor_id);
+                        this.dispatch_markdown_editor_action(
+                            editor_id,
+                            &key_undo,
+                            base_input::Undo,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        svg()
+                            .path(ICON_UNDO)
+                            .size(px(15.0))
+                            .flex_shrink_0()
+                            .text_color(muted_fg)
+                            .group_hover(undo_group, move |s| s.text_color(hover_btn_fg)),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(redo_group.clone()))
+                    .group(redo_group.clone())
+                    .px_1()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .hover(move |s| s.bg(hover_btn_bg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_last_active_markdown_editor(editor_id);
+                        this.dispatch_markdown_editor_action(
+                            editor_id,
+                            &key_redo,
+                            base_input::Redo,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        svg()
+                            .path(ICON_REDO)
+                            .size(px(15.0))
+                            .flex_shrink_0()
+                            .text_color(muted_fg)
+                            .group_hover(redo_group, move |s| s.text_color(hover_btn_fg)),
+                    ),
+            )
+            .child(make_divider());
+
+        for (btn_idx, (icon_path, label, snippet)) in snippet_buttons.into_iter().enumerate() {
+            if btn_idx == 4 || btn_idx == 7 {
+                fmt_row = fmt_row.child(make_divider());
+            }
+            let key_fmt = key.clone();
+            let btn_group = SharedString::from(format!("md-fmt-{editor_id}-{btn_idx}"));
+            fmt_row = fmt_row.child(
+                div()
+                    .id(ElementId::Name(btn_group.clone()))
+                    .group(btn_group.clone())
+                    .px_1()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .hover(move |s| s.bg(hover_btn_bg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_last_active_markdown_editor(editor_id);
                         if let Some(buf) = this.markdown_editors.get(&key_fmt) {
                             buf.insert_format_snippet(snippet, window, cx);
                             this.status_message = format!("Formato aplicado: {label}");
                             cx.notify();
                         }
-                    })),
+                    }))
+                    .child(
+                        svg()
+                            .path(icon_path)
+                            .size(px(15.0))
+                            .flex_shrink_0()
+                            .text_color(muted_fg)
+                            .group_hover(btn_group, move |s| s.text_color(hover_btn_fg)),
+                    ),
+            );
+        }
+
+        let view_modes: [(MarkdownViewMode, &str, &str, &str); 3] = [
+            (MarkdownViewMode::Raw, "raw", "Raw", ICON_FILE_CODE_OUTLINE),
+            (
+                MarkdownViewMode::Split,
+                "split",
+                "Split",
+                ICON_VIEW_SPLIT_VERTICAL,
+            ),
+            (
+                MarkdownViewMode::Preview,
+                "preview",
+                "Preview",
+                ICON_EYE_OUTLINE,
+            ),
+        ];
+        let mut mode_toggle_group = div()
+            .h_flex()
+            .items_center()
+            .p(px(2.0))
+            .gap(px(2.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background);
+        let hover_inactive_bg = theme.secondary;
+        for (target_mode, id_suffix, label, icon_path) in view_modes {
+            let is_active = mode == target_mode;
+            let btn_group = SharedString::from(format!("md-view-{editor_id}-{id_suffix}"));
+            mode_toggle_group = mode_toggle_group.child(
+                div()
+                    .id(ElementId::Name(btn_group.clone()))
+                    .group(btn_group.clone())
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(3.5))
+                    .when(is_active, |s| s.bg(theme.primary))
+                    .when(!is_active, |s| s.hover(move |h| h.bg(hover_inactive_bg)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_last_active_markdown_editor(editor_id);
+                        this.mutate_layout(format!("Vista Markdown: {label}"), cx, |layout| {
+                            layout.set_markdown_mode_by_id(editor_id, target_mode)
+                        });
+                    }))
+                    .child(
+                        svg()
+                            .path(icon_path)
+                            .size(px(14.0))
+                            .flex_shrink_0()
+                            .text_color(if is_active {
+                                theme.primary_foreground
+                            } else {
+                                muted_fg
+                            })
+                            .when(!is_active, |el| {
+                                el.group_hover(btn_group, move |s| s.text_color(hover_btn_fg))
+                            }),
+                    ),
             );
         }
 
@@ -7507,147 +9046,80 @@ impl TilingGridView {
                 div()
                     .h_flex()
                     .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .child(if is_dirty {
-                                format!("● {display_path}")
-                            } else {
-                                display_path.clone()
-                            }),
-                    )
-                    .child(fmt_row),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
                     .gap_1()
                     .child(
-                        Button::new(ElementId::Name(format!("md-raw-{cell_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label(if mode == MarkdownViewMode::Raw {
-                                "[Raw]"
-                            } else {
-                                "Raw"
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mutate_layout("Vista Markdown: Raw", cx, |layout| {
-                                    layout.set_markdown_mode(cell_id, tab_index, MarkdownViewMode::Raw)
-                                });
-                            })),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("md-split-{cell_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label(if mode == MarkdownViewMode::Split {
-                                "[Split]"
-                            } else {
-                                "Split"
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mutate_layout("Vista Markdown: Split", cx, |layout| {
-                                    layout.set_markdown_mode(cell_id, tab_index, MarkdownViewMode::Split)
-                                });
-                            })),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("md-prev-{cell_id}").into()))
-                            .xsmall()
-                            .ghost()
-                            .label(if mode == MarkdownViewMode::Preview {
-                                "[Preview]"
-                            } else {
-                                "Preview"
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mutate_layout("Vista Markdown: Preview", cx, |layout| {
-                                    layout.set_markdown_mode(
-                                        cell_id,
-                                        tab_index,
-                                        MarkdownViewMode::Preview,
-                                    )
-                                });
-                            })),
-                    )
-                    .when(mode != MarkdownViewMode::Raw, |el| {
-                        el.child(
-                            Button::new(ElementId::Name(format!("md-sync-top-{cell_id}").into()))
-                                .xsmall()
-                                .ghost()
-                                .label("Sync↑")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(buf) = this.markdown_editors.get(&key_sync_top) {
-                                        buf.sync_preview_scroll(0.0);
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new(ElementId::Name(format!("md-sync-mid-{cell_id}").into()))
-                                .xsmall()
-                                .ghost()
-                                .label("50%")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(buf) = this.markdown_editors.get(&key_sync_mid) {
-                                        buf.sync_preview_scroll(0.5);
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new(ElementId::Name(format!("md-sync-bot-{cell_id}").into()))
-                                .xsmall()
-                                .ghost()
-                                .label("Sync↓")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(buf) = this.markdown_editors.get(&key_sync_bot) {
-                                        buf.sync_preview_scroll(1.0);
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new(ElementId::Name(format!("md-save-{cell_id}").into()))
-                            .xsmall()
-                            .primary()
-                            .label(t(self.state.locale, TextKey::BtnSave))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(buf) = this.markdown_editors.get_mut(&key_save) {
-                                    match buf.save(cx) {
-                                        Ok(()) => {
-                                            this.status_message =
-                                                format!("Guardado: {}", buf.display_path);
-                                        }
-                                        Err(err) => {
-                                            this.status_message =
-                                                format!("Error al guardar: {err}");
-                                        }
-                                    }
+                        div()
+                            .id(ElementId::Name(md_menu_group.clone()))
+                            .group(md_menu_group.clone())
+                            .px_1()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .hover(move |s| s.bg(hover_btn_bg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_last_active_markdown_editor(editor_id);
+                                    this.file_manager_context_menu = None;
+                                    this.file_manager_options_menu = None;
+                                    this.terminal_options_menu = None;
+                                    this.code_editor_options_menu = None;
+                                    this.markdown_editor_options_menu =
+                                        Some(MarkdownEditorOptionsMenu {
+                                            editor_id,
+                                            active_path: Some(key_menu_path.clone()),
+                                            position: event.position,
+                                        });
                                     cx.notify();
-                                }
-                            })),
-                    ),
-            );
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .path(ICON_DOTS_VERTICAL)
+                                    .size(px(15.0))
+                                    .flex_shrink_0()
+                                    .text_color(muted_fg)
+                                    .group_hover(md_menu_group, move |s| {
+                                        s.text_color(hover_btn_fg)
+                                    }),
+                            ),
+                    )
+                    .child(make_divider())
+                    .child(fmt_row),
+            )
+            .child(mode_toggle_group);
+
+        let appearance = *self
+            .state
+            .appearance_preference
+            .lock()
+            .expect("mutex appearance envenenado");
+        let md_theme = build_markdown_theme(appearance, window, cx);
 
         let preview_pane = div()
-            .id(ElementId::Name(format!("md-preview-{cell_id}").into()))
+            .id(ElementId::Name(format!("md-preview-{editor_id}").into()))
             .track_scroll(&preview_scroll)
             .flex_1()
             .size_full()
             .min_w_0()
             .min_h_0()
             .p_4()
+            .bg(md_theme.background)
+            .text_color(md_theme.foreground)
             .overflow_y_scroll()
-            .child(TextView::markdown(
-                ElementId::Name(format!("md-tv-{cell_id}").into()),
-                content,
-            ));
+            .child(
+                TextView::markdown(
+                    ElementId::Name(format!("md-tv-{editor_id}").into()),
+                    content,
+                )
+                .style(TextViewStyle {
+                    highlight_theme: md_theme.highlight_theme.clone(),
+                    table: StyleRefinement::default().bg(md_theme.table),
+                    is_dark: md_theme.mode.is_dark(),
+                    ..Default::default()
+                }),
+            );
 
         let editor_pane = div()
             .flex_1()
@@ -7672,35 +9144,34 @@ impl TilingGridView {
                         .min_w_0()
                         .min_h_0()
                         .border_r_1()
-                        .border_color(theme.border)
+                        .border_color(md_theme.border)
                         .child(editor_pane),
                 )
                 .child(preview_pane)
                 .into_any_element(),
         };
+        let themed_body = ScopedThemeElement::new(md_theme, body);
 
         div()
-            .id(ElementId::Name(format!("md-wrap-{cell_id}").into()))
+            .id(ElementId::Name(format!("md-wrap-{editor_id}").into()))
             .v_flex()
             .flex_1()
             .size_full()
             .min_h_0()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, _| {
+                this.set_last_active_markdown_editor(editor_id);
+            }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                this.set_last_active_markdown_editor(editor_id);
                 let cmd_or_ctrl =
                     event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
-                if cmd_or_ctrl && event.keystroke.key.as_str() == "s"
-                    && let Some(buf) = this.markdown_editors.get_mut(&key_shortcut)
-                {
-                    if let Err(err) = buf.save(cx) {
-                        this.status_message = format!("Error al guardar: {err}");
-                    } else {
-                        this.status_message = format!("Guardado: {}", buf.display_path);
-                    }
-                    cx.notify();
+                if cmd_or_ctrl && event.keystroke.key.as_str() == "s" {
+                    this.save_markdown_editor_file(editor_id, key_shortcut.clone(), cx);
                 }
             }))
+            .child(file_tabs_bar)
             .child(toolbar)
-            .child(body)
+            .child(themed_body)
             .into_any_element()
     }
 
@@ -7718,6 +9189,8 @@ impl TilingGridView {
             .min(cell.tabs.len().saturating_sub(1));
         let active_tab = cell.tabs.get(active_idx).cloned();
 
+        let active_code_editor_id = active_tab.as_ref().and_then(|t| t.code_editor_id());
+        let active_md_editor_id = active_tab.as_ref().and_then(|t| t.markdown_editor_id());
         let mut cell_box = div()
             .v_flex()
             .w_full()
@@ -7730,6 +9203,12 @@ impl TilingGridView {
             .bg(theme.background)
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, _| {
                 this.active_cell_id = Some(cell_id);
+                if let Some(ed_id) = active_code_editor_id {
+                    this.set_last_active_code_editor(ed_id);
+                }
+                if let Some(md_id) = active_md_editor_id {
+                    this.set_last_active_markdown_editor(md_id);
+                }
             }));
         cell_box.style().flex_grow = Some(normalized_height_grow);
 
@@ -7756,6 +9235,8 @@ impl TilingGridView {
             let cross_drag_slot = Arc::clone(&self.state.cross_window_drag_tab);
             let drop_indicator_color = theme.primary;
 
+            let tab_editor_id = tab.code_editor_id();
+            let tab_md_editor_id = tab.markdown_editor_id();
             let tab_el = div()
                 .id(ElementId::Name(format!("tab-{cell_id}-{idx}").into()))
                 .h_flex()
@@ -7770,6 +9251,12 @@ impl TilingGridView {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.active_cell_id = Some(cell_id);
+                    if let Some(ed_id) = tab_editor_id {
+                        this.set_last_active_code_editor(ed_id);
+                    }
+                    if let Some(md_id) = tab_md_editor_id {
+                        this.set_last_active_markdown_editor(md_id);
+                    }
                     this.mutate_layout("Pestaña seleccionada", cx, |layout| {
                         layout.select_tab(cell_id, idx)
                     });
@@ -7839,10 +9326,7 @@ impl TilingGridView {
             .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(drop_accent))
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_accent))
             .on_drop(cx.listener(move |this, dragged: &DraggedFile, _, cx| {
-                let tab = tool_tab_for_dropped_path(&this.state.workspace_root, dragged);
-                this.mutate_layout(format!("Abierto por Drop: {}", dragged.name), cx, |layout| {
-                    layout.add_tab(cell_id, tab)
-                });
+                this.open_dropped_file_in_cell(dragged, cell_id, cx);
             }))
             .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
                 this.handle_tab_drop(dragged, cell_id, cx);
@@ -7886,11 +9370,30 @@ impl TilingGridView {
             Some(ToolTab::Chat { session_id }) => {
                 self.render_chat_body(cell_id, session_id, window, cx)
             }
-            Some(ToolTab::CodeEditor { path, cursor_line }) => {
-                self.render_code_editor_body(cell_id, path, cursor_line, window, cx)
+            Some(ref tab @ ToolTab::CodeEditor { .. }) => {
+                let (editor_id, open_files, active_file_index) = tab
+                    .code_editor_files()
+                    .expect("CodeEditor debe devolver sus archivos");
+                self.render_code_editor_body(
+                    editor_id,
+                    open_files,
+                    active_file_index,
+                    window,
+                    cx,
+                )
             }
-            Some(ToolTab::MarkdownEditor { path, mode }) => {
-                self.render_markdown_editor_body(cell_id, active_idx, path, mode, window, cx)
+            Some(ref tab @ ToolTab::MarkdownEditor { .. }) => {
+                let (editor_id, open_files, active_file_index, mode) = tab
+                    .markdown_editor_files()
+                    .expect("MarkdownEditor debe devolver sus archivos");
+                self.render_markdown_editor_body(
+                    editor_id,
+                    open_files,
+                    active_file_index,
+                    mode,
+                    window,
+                    cx,
+                )
             }
             Some(ToolTab::FileManager {
                 current_path,
@@ -7948,12 +9451,7 @@ impl TilingGridView {
         if !is_terminal_or_chat {
             body_wrapper = body_wrapper.on_drop(cx.listener(
                 move |this, dragged: &DraggedFile, _, cx| {
-                    let tab = tool_tab_for_dropped_path(&this.state.workspace_root, dragged);
-                    this.mutate_layout(
-                        format!("Abierto por Drop: {}", dragged.name),
-                        cx,
-                        |layout| layout.add_tab(cell_id, tab),
-                    );
+                    this.open_dropped_file_in_cell(dragged, cell_id, cx);
                 },
             ));
         }
@@ -8952,6 +10450,672 @@ impl Render for TilingGridView {
                     .into_any_element()
             });
 
+        let code_editor_options_overlay: Option<AnyElement> =
+            self.code_editor_options_menu.as_ref().map(|menu| {
+                let editor_id = menu.editor_id;
+                let active_path = menu.active_path.clone();
+                let pos = menu.position;
+                let open_section = menu.open_section;
+                let recent_open =
+                    open_section == Some(CodeEditorMenuSection::File) && menu.recent_submenu_open;
+                let hover_item_bg = theme.secondary;
+                let menu_w = 152.0_f32;
+                let sub_w = 204.0_f32;
+                let menu_x = f32::from(pos.x).max(8.0);
+                let menu_y = f32::from(pos.y) + 12.0;
+                let is_es = self.state.locale == Locale::Es;
+                let recent_files = self.recent_editor_files();
+
+                let shortcut_mod = if cfg!(target_os = "macos") {
+                    "⌘"
+                } else {
+                    "Ctrl+"
+                };
+                let has_file = active_path.is_some();
+
+                let active_save = active_path.clone();
+                let active_save_as = active_path.clone();
+                let active_undo = active_path.clone();
+                let active_redo = active_path.clone();
+                let active_copy = active_path.clone();
+                let active_paste = active_path.clone();
+                let active_cut = active_path.clone();
+                let active_find = active_path.clone();
+                let active_replace = active_path.clone();
+                let active_goto = active_path.clone();
+
+                let sub_x = menu_x + menu_w + 4.0;
+                let sub_y = match open_section {
+                    Some(CodeEditorMenuSection::File) => menu_y,
+                    Some(CodeEditorMenuSection::Edit) => menu_y + 24.0,
+                    Some(CodeEditorMenuSection::Find) => menu_y + 48.0,
+                    Some(CodeEditorMenuSection::Goto) => menu_y + 72.0,
+                    None => menu_y,
+                };
+
+                let recent_submenu: Option<AnyElement> = recent_open.then(|| {
+                    let recent_x = sub_x + sub_w + 4.0;
+                    let recent_y = sub_y + 48.0;
+                    let mut recent_els: Vec<AnyElement> = Vec::new();
+                    if recent_files.is_empty() {
+                        recent_els.push(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(if is_es {
+                                    "Sin archivos recientes"
+                                } else {
+                                    "No recent files"
+                                })
+                                .into_any_element(),
+                        );
+                    } else {
+                        for (r_idx, r_path) in recent_files.into_iter().enumerate() {
+                            let r_label = format_editor_tab_name(&r_path, self.state.locale);
+                            let r_status_label = r_label.clone();
+                            let r_open = r_path.clone();
+                            recent_els.push(
+                                div()
+                                    .id(ElementId::Name(format!("ed-recent-{r_idx}").into()))
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this
+                                            .mutate_layout(
+                                                format!("Abierto: {r_status_label}"),
+                                                cx,
+                                                |layout| {
+                                                layout.open_file_in_specific_code_editor(
+                                                    editor_id,
+                                                    r_open.clone(),
+                                                    Some(1),
+                                                )
+                                            })
+                                            .is_some()
+                                        {
+                                            this.set_last_active_code_editor(editor_id);
+                                            this.record_recent_editor_file(&r_open);
+                                        }
+                                        this.code_editor_options_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child(r_label)
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+
+                    div()
+                        .id("ed-opts-recent-submenu")
+                        .occlude()
+                        .v_flex()
+                        .absolute()
+                        .left(px(recent_x))
+                        .top(px(recent_y))
+                        .w(px(220.0))
+                        .p_1()
+                        .gap_0p5()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .shadow_md()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .children(recent_els)
+                        .into_any_element()
+                });
+
+                let section_submenu: Option<AnyElement> = open_section.map(|section| {
+                    let mut items: Vec<AnyElement> = Vec::new();
+                    match section {
+                        CodeEditorMenuSection::File => {
+                            items.push(
+                                div()
+                                    .id("ed-opts-new-file")
+                                    .h_flex()
+                                    .items_center()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.new_untitled_code_editor_file(editor_id, cx);
+                                        this.code_editor_options_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child("New file")
+                                    .into_any_element(),
+                            );
+                            items.push(
+                                div()
+                                    .id("ed-opts-open")
+                                    .h_flex()
+                                    .items_center()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.code_editor_options_menu = None;
+                                        this.prompt_open_file_in_editor(editor_id, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("Open")
+                                    .into_any_element(),
+                            );
+                            items.push(
+                                div()
+                                    .id("ed-opts-recent")
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .bg(if recent_open {
+                                        theme.secondary
+                                    } else {
+                                        theme.transparent
+                                    })
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_mouse_move(cx.listener(|this, _, _, cx| {
+                                        if let Some(m) = this.code_editor_options_menu.as_mut()
+                                            && !m.recent_submenu_open
+                                        {
+                                            m.recent_submenu_open = true;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(m) = this.code_editor_options_menu.as_mut() {
+                                            m.recent_submenu_open = !m.recent_submenu_open;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Recent")
+                                    .child(div().text_color(theme.muted_foreground).child("▸"))
+                                    .into_any_element(),
+                            );
+                            items.push(
+                                div()
+                                    .id("ed-opts-save")
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(if has_file {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(path) = active_save.clone() {
+                                            this.save_code_editor_file(editor_id, path, cx);
+                                        }
+                                        this.code_editor_options_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Save")
+                                    .child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("{shortcut_mod}S")),
+                                    )
+                                    .into_any_element(),
+                            );
+                            items.push(
+                                div()
+                                    .id("ed-opts-save-as")
+                                    .h_flex()
+                                    .items_center()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(if has_file {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.code_editor_options_menu = None;
+                                        if let Some(path) = active_save_as.clone() {
+                                            this.prompt_save_as_code_editor_file(
+                                                editor_id, path, cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Save as...")
+                                    .into_any_element(),
+                            );
+                        }
+                        CodeEditorMenuSection::Edit => {
+                            items.push(
+                                div()
+                                    .id("ed-opts-undo")
+                                    .h_flex()
+                                    .items_center()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(if has_file {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.code_editor_options_menu = None;
+                                        if let Some(path) = active_undo.as_deref() {
+                                            this.dispatch_editor_action(
+                                                editor_id,
+                                                path,
+                                                base_input::Undo,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Undo")
+                                    .into_any_element(),
+                            );
+                            items.push(
+                                div()
+                                    .id("ed-opts-redo")
+                                    .h_flex()
+                                    .items_center()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(if has_file {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.code_editor_options_menu = None;
+                                        if let Some(path) = active_redo.as_deref() {
+                                            this.dispatch_editor_action(
+                                                editor_id,
+                                                path,
+                                                base_input::Redo,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Redo")
+                                    .into_any_element(),
+                            );
+                            items.push(
+                                div()
+                                    .id("ed-opts-copy")
+                                    .h_flex()
+                                    .items_center()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(if has_file {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.code_editor_options_menu = None;
+                                        if let Some(path) = active_copy.as_deref() {
+                                            this.dispatch_editor_action(
+                                                editor_id,
+                                                path,
+                                                base_input::Copy,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Copy")
+                                    .into_any_element(),
+                            );
+                            items.push(
+                                div()
+                                    .id("ed-opts-paste")
+                                    .h_flex()
+                                    .items_center()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(if has_file {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.code_editor_options_menu = None;
+                                        if let Some(path) = active_paste.as_deref() {
+                                            this.dispatch_editor_action(
+                                                editor_id,
+                                                path,
+                                                base_input::Paste,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Paste")
+                                    .into_any_element(),
+                            );
+                            items.push(
+                                div()
+                                    .id("ed-opts-cut")
+                                    .h_flex()
+                                    .items_center()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(if has_file {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.code_editor_options_menu = None;
+                                        if let Some(path) = active_cut.as_deref() {
+                                            this.dispatch_editor_action(
+                                                editor_id,
+                                                path,
+                                                base_input::Cut,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Cut")
+                                    .into_any_element(),
+                            );
+                        }
+                        CodeEditorMenuSection::Find => {
+                            items.push(
+                                div()
+                                    .id("ed-opts-find")
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(if has_file {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(path) = active_find.clone()
+                                            && let Some(buf) =
+                                                this.code_editors.get_mut(&(editor_id, path))
+                                        {
+                                            buf.show_find_bar = true;
+                                            let find_fh = buf.find_input.read(cx).focus_handle(cx);
+                                            window.focus(&find_fh, cx);
+                                        }
+                                        this.code_editor_options_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Find...")
+                                    .child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("{shortcut_mod}F")),
+                                    )
+                                    .into_any_element(),
+                            );
+                            items.push(
+                                div()
+                                    .id("ed-opts-replace")
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(if has_file {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(path) = active_replace.clone()
+                                            && let Some(buf) =
+                                                this.code_editors.get_mut(&(editor_id, path))
+                                        {
+                                            buf.show_find_bar = true;
+                                            let rep_fh =
+                                                buf.replace_input.read(cx).focus_handle(cx);
+                                            window.focus(&rep_fh, cx);
+                                        }
+                                        this.code_editor_options_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Replace")
+                                    .child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("{shortcut_mod}R")),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                        CodeEditorMenuSection::Goto => {
+                            items.push(
+                                div()
+                                    .id("ed-opts-goto")
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(if has_file {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(path) = active_goto.clone()
+                                            && let Some(buf) =
+                                                this.code_editors.get_mut(&(editor_id, path))
+                                        {
+                                            buf.show_goto_bar = true;
+                                            let goto_fh = buf.goto_input.read(cx).focus_handle(cx);
+                                            window.focus(&goto_fh, cx);
+                                        }
+                                        this.code_editor_options_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Goto line...")
+                                    .child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("{shortcut_mod}G")),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+
+                    div()
+                        .id("ed-opts-submenu")
+                        .occlude()
+                        .v_flex()
+                        .absolute()
+                        .left(px(sub_x))
+                        .top(px(sub_y))
+                        .w(px(sub_w))
+                        .p_1()
+                        .gap_0p5()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .shadow_md()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .children(items)
+                        .into_any_element()
+                });
+
+                let mut section_rows: Vec<AnyElement> = Vec::with_capacity(4);
+                for (sec, label, row_id) in [
+                    (CodeEditorMenuSection::File, "File", "ed-sec-file"),
+                    (CodeEditorMenuSection::Edit, "Edit", "ed-sec-edit"),
+                    (CodeEditorMenuSection::Find, "Find", "ed-sec-find"),
+                    (CodeEditorMenuSection::Goto, "Goto", "ed-sec-goto"),
+                ] {
+                    let is_open = open_section == Some(sec);
+                    section_rows.push(
+                        div()
+                            .id(row_id)
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .text_xs()
+                            .bg(if is_open {
+                                theme.secondary
+                            } else {
+                                theme.transparent
+                            })
+                            .text_color(theme.foreground)
+                            .hover(move |s| s.bg(hover_item_bg))
+                            .cursor_pointer()
+                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                if let Some(m) = this.code_editor_options_menu.as_mut()
+                                    && m.open_section != Some(sec)
+                                {
+                                    m.open_section = Some(sec);
+                                    m.recent_submenu_open = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(m) = this.code_editor_options_menu.as_mut() {
+                                    m.open_section = Some(sec);
+                                    m.recent_submenu_open = false;
+                                }
+                                cx.notify();
+                            }))
+                            .child(label)
+                            .child(div().text_color(theme.muted_foreground).child("▸"))
+                            .into_any_element(),
+                    );
+                }
+
+                let menu_box = div()
+                    .id("ed-opts-menu")
+                    .occlude()
+                    .v_flex()
+                    .absolute()
+                    .left(px(menu_x))
+                    .top(px(menu_y))
+                    .w(px(menu_w))
+                    .p_1()
+                    .gap_0p5()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .shadow_md()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .children(section_rows);
+
+                div()
+                    .id("ed-opts-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.code_editor_options_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.code_editor_options_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(menu_box)
+                    .when_some(section_submenu, |el, sub| el.child(sub))
+                    .when_some(recent_submenu, |el, sub| el.child(sub))
+                    .into_any_element()
+            });
+
         let fm_delete_confirm_overlay: Option<AnyElement> =
             self.file_manager_delete_confirm.as_ref().map(|confirm| {
                 let cell_id = confirm.cell_id;
@@ -9090,6 +11254,535 @@ impl Render for TilingGridView {
                                                     Err(err) => {
                                                         if let Some(c) = this
                                                             .file_manager_delete_confirm
+                                                            .as_mut()
+                                                        {
+                                                            c.error = Some(err.to_string());
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let code_editor_save_confirm_overlay: Option<AnyElement> =
+            self.code_editor_save_confirm.as_ref().map(|confirm| {
+                let editor_id = confirm.editor_id;
+                let file_index = confirm.file_index;
+                let file_path = confirm.path.clone();
+                let err_msg = confirm.error.clone();
+                let file_name = Path::new(&file_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&file_path)
+                    .to_string();
+                let is_es = self.state.locale == Locale::Es;
+                let title = if is_es {
+                    "Cambios sin guardar"
+                } else {
+                    "Unsaved Changes"
+                };
+                let prompt_text = if is_es {
+                    format!("¿Deseas guardar los cambios en \"{file_name}\" antes de cerrar?")
+                } else {
+                    format!("Do you want to save changes to \"{file_name}\" before closing?")
+                };
+                let lbl_cancel = t(self.state.locale, TextKey::BtnCancel);
+                let lbl_dont_save = if is_es { "No guardar" } else { "Don't Save" };
+                let lbl_save = t(self.state.locale, TextKey::BtnSave);
+
+                div()
+                    .id("ed-save-confirm-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.code_editor_save_confirm = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.code_editor_save_confirm = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("ed-save-confirm-modal")
+                            .occlude()
+                            .v_flex()
+                            .w(px(400.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(prompt_text),
+                            )
+                            .when_some(err_msg, |el, err| {
+                                el.child(div().text_xs().text_color(theme.danger).child(err))
+                            })
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("ed-save-confirm-cancel")
+                                            .small()
+                                            .ghost()
+                                            .label(lbl_cancel)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.code_editor_save_confirm = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ed-save-confirm-discard")
+                                            .small()
+                                            .outline()
+                                            .label(lbl_dont_save)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.code_editor_save_confirm = None;
+                                                this.close_code_editor_file_now(
+                                                    editor_id,
+                                                    file_index,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ed-save-confirm-save")
+                                            .small()
+                                            .primary()
+                                            .label(lbl_save)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let is_untitled = is_untitled_path(&file_path)
+                                                    || this
+                                                        .code_editors
+                                                        .get(&(editor_id, file_path.clone()))
+                                                        .is_some_and(|b| b.is_untitled);
+                                                if is_untitled {
+                                                    this.code_editor_save_confirm = None;
+                                                    this.prompt_save_as_code_editor_file(
+                                                        editor_id,
+                                                        file_path.clone(),
+                                                        cx,
+                                                    );
+                                                    return;
+                                                }
+                                                let save_res = this
+                                                    .code_editors
+                                                    .get_mut(&(editor_id, file_path.clone()))
+                                                    .map(|buf| buf.save(cx));
+                                                match save_res {
+                                                    Some(Ok(())) | None => {
+                                                        this.status_message =
+                                                            format!("Guardado: {file_name}");
+                                                        this.code_editor_save_confirm = None;
+                                                        this.close_code_editor_file_now(
+                                                            editor_id,
+                                                            file_index,
+                                                            cx,
+                                                        );
+                                                    }
+                                                    Some(Err(err)) => {
+                                                        if let Some(c) =
+                                                            this.code_editor_save_confirm.as_mut()
+                                                        {
+                                                            c.error = Some(err.to_string());
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let markdown_editor_options_overlay: Option<AnyElement> =
+            self.markdown_editor_options_menu.as_ref().map(|menu| {
+                let editor_id = menu.editor_id;
+                let active_path = menu.active_path.clone();
+                let pos = menu.position;
+                let hover_item_bg = theme.secondary;
+                let menu_x = f32::from(pos.x).max(8.0);
+                let menu_y = f32::from(pos.y) + 12.0;
+                let is_es = self.state.locale == Locale::Es;
+                let shortcut_mod = if cfg!(target_os = "macos") {
+                    "⌘"
+                } else {
+                    "Ctrl+"
+                };
+                let has_file = active_path.is_some();
+
+                let active_save = active_path.clone();
+                let active_save_as = active_path.clone();
+
+                let lbl_new_file = if is_es { "Nuevo archivo" } else { "New file" };
+                let lbl_open = if is_es { "Abrir..." } else { "Open..." };
+                let lbl_save = t(self.state.locale, TextKey::BtnSave);
+                let lbl_save_as = if is_es { "Guardar como..." } else { "Save As..." };
+
+                div()
+                    .id("md-opts-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.markdown_editor_options_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.markdown_editor_options_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("md-opts-menu")
+                            .occlude()
+                            .v_flex()
+                            .absolute()
+                            .left(px(menu_x))
+                            .top(px(menu_y))
+                            .w(px(196.0))
+                            .p_1()
+                            .gap_0p5()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_md()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .id("md-opts-new-file")
+                                    .h_flex()
+                                    .items_center()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.new_untitled_markdown_file(editor_id, cx);
+                                        this.markdown_editor_options_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child(lbl_new_file),
+                            )
+                            .child(
+                                div()
+                                    .id("md-opts-open")
+                                    .h_flex()
+                                    .items_center()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.markdown_editor_options_menu = None;
+                                        this.prompt_open_file_in_markdown_editor(editor_id, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(lbl_open),
+                            )
+                            .child(
+                                div()
+                                    .id("md-opts-save")
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(if has_file {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.markdown_editor_options_menu = None;
+                                        if let Some(path) = active_save.clone() {
+                                            this.save_markdown_editor_file(editor_id, path, cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(lbl_save)
+                                    .child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("{shortcut_mod}S")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("md-opts-save-as")
+                                    .h_flex()
+                                    .items_center()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(if has_file {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.markdown_editor_options_menu = None;
+                                        if let Some(path) = active_save_as.clone() {
+                                            this.prompt_save_as_markdown_editor_file(
+                                                editor_id,
+                                                path,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(lbl_save_as),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let markdown_editor_save_confirm_overlay: Option<AnyElement> =
+            self.markdown_editor_save_confirm.as_ref().map(|confirm| {
+                let editor_id = confirm.editor_id;
+                let file_index = confirm.file_index;
+                let file_path = confirm.path.clone();
+                let close_tool_tab = confirm.close_tool_tab;
+                let err_msg = confirm.error.clone();
+                let file_name = format_editor_tab_name(&file_path, self.state.locale);
+                let is_es = self.state.locale == Locale::Es;
+                let title = if is_es {
+                    "Cambios sin guardar"
+                } else {
+                    "Unsaved Changes"
+                };
+                let prompt_text = if is_es {
+                    format!("¿Deseas guardar los cambios en \"{file_name}\" antes de cerrar?")
+                } else {
+                    format!("Do you want to save changes to \"{file_name}\" before closing?")
+                };
+                let lbl_cancel = t(self.state.locale, TextKey::BtnCancel);
+                let lbl_dont_save = if is_es { "No guardar" } else { "Don't Save" };
+                let lbl_save = t(self.state.locale, TextKey::BtnSave);
+
+                div()
+                    .id("md-save-confirm-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.markdown_editor_save_confirm = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.markdown_editor_save_confirm = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("md-save-confirm-modal")
+                            .occlude()
+                            .v_flex()
+                            .w(px(400.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(prompt_text),
+                            )
+                            .when_some(err_msg, |el, err| {
+                                el.child(div().text_xs().text_color(theme.danger).child(err))
+                            })
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("md-save-confirm-cancel")
+                                            .small()
+                                            .ghost()
+                                            .label(lbl_cancel)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.markdown_editor_save_confirm = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("md-save-confirm-discard")
+                                            .small()
+                                            .outline()
+                                            .label(lbl_dont_save)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.markdown_editor_save_confirm = None;
+                                                this.close_markdown_editor_file_now(
+                                                    editor_id,
+                                                    file_index,
+                                                    cx,
+                                                );
+                                                if let Some((cell_id, tab_idx)) = close_tool_tab {
+                                                    let close_label = t(
+                                                        this.state.locale,
+                                                        TextKey::StatusTabClosedShortcut,
+                                                    );
+                                                    this.close_tab_in_window(
+                                                        cell_id,
+                                                        tab_idx,
+                                                        close_label,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("md-save-confirm-save")
+                                            .small()
+                                            .primary()
+                                            .label(lbl_save)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let is_untitled = is_untitled_path(&file_path)
+                                                    || this
+                                                        .markdown_editors
+                                                        .get(&(editor_id, file_path.clone()))
+                                                        .is_some_and(|b| b.is_untitled);
+                                                if is_untitled {
+                                                    this.markdown_editor_save_confirm = None;
+                                                    this.prompt_save_as_markdown_editor_file(
+                                                        editor_id,
+                                                        file_path.clone(),
+                                                        cx,
+                                                    );
+                                                    return;
+                                                }
+                                                let save_res = this
+                                                    .markdown_editors
+                                                    .get_mut(&(editor_id, file_path.clone()))
+                                                    .map(|buf| buf.save(cx));
+                                                match save_res {
+                                                    Some(Ok(())) | None => {
+                                                        this.status_message =
+                                                            format!("Guardado: {file_name}");
+                                                        this.markdown_editor_save_confirm = None;
+                                                        this.close_markdown_editor_file_now(
+                                                            editor_id,
+                                                            file_index,
+                                                            cx,
+                                                        );
+                                                        if let Some((cell_id, tab_idx)) =
+                                                            close_tool_tab
+                                                        {
+                                                            let close_label = t(
+                                                                this.state.locale,
+                                                                TextKey::StatusTabClosedShortcut,
+                                                            );
+                                                            this.close_tab_in_window(
+                                                                cell_id,
+                                                                tab_idx,
+                                                                close_label,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }
+                                                    Some(Err(err)) => {
+                                                        if let Some(c) = this
+                                                            .markdown_editor_save_confirm
                                                             .as_mut()
                                                         {
                                                             c.error = Some(err.to_string());
@@ -9469,6 +12162,18 @@ impl Render for TilingGridView {
                 if this.terminal_options_menu.take().is_some() {
                     changed = true;
                 }
+                if this.code_editor_options_menu.take().is_some() {
+                    changed = true;
+                }
+                if this.code_editor_save_confirm.take().is_some() {
+                    changed = true;
+                }
+                if this.markdown_editor_options_menu.take().is_some() {
+                    changed = true;
+                }
+                if this.markdown_editor_save_confirm.take().is_some() {
+                    changed = true;
+                }
                 if this.process_create_modal.take().is_some() {
                     changed = true;
                 }
@@ -9574,12 +12279,18 @@ impl Render for TilingGridView {
             .when_some(fm_options_overlay, |el, overlay| el.child(overlay))
             .when_some(fm_delete_confirm_overlay, |el, overlay| el.child(overlay))
             .when_some(terminal_options_overlay, |el, overlay| el.child(overlay))
+            .when_some(code_editor_options_overlay, |el, overlay| el.child(overlay))
+            .when_some(code_editor_save_confirm_overlay, |el, overlay| {
+                el.child(overlay)
+            })
+            .when_some(markdown_editor_options_overlay, |el, overlay| {
+                el.child(overlay)
+            })
+            .when_some(markdown_editor_save_confirm_overlay, |el, overlay| {
+                el.child(overlay)
+            })
             .when_some(process_create_overlay, |el, overlay| el.child(overlay))
     }
-}
-
-fn this_root(root: &Path) -> PathBuf {
-    root.to_path_buf()
 }
 
 fn create_tab_drag_marker(
@@ -9645,17 +12356,11 @@ fn tool_tab_for_dropped_path(workspace_root: &Path, dragged: &DraggedFile) -> To
         .unwrap_or_default();
 
     match ext.as_str() {
-        "md" | "markdown" => ToolTab::MarkdownEditor {
-            path: rel,
-            mode: MarkdownViewMode::Split,
-        },
+        "md" | "markdown" => ToolTab::markdown_editor_with_file(rel, MarkdownViewMode::Split),
         "pdf" | "png" | "jpg" | "jpeg" | "svg" | "webp" | "gif" | "bmp" => {
             ToolTab::MediaPdfViewer { path: rel }
         }
-        _ => ToolTab::CodeEditor {
-            path: rel,
-            cursor_line: Some(1),
-        },
+        _ => ToolTab::code_editor_with_file(rel, Some(1)),
     }
 }
 
@@ -9861,5 +12566,42 @@ mod tests {
         assert_eq!(urls[1].1, "https://example.com/path?a=1");
         assert_eq!(&sample[urls[0].0.clone()], "http://localhost:3031/");
         assert_eq!(&sample[urls[1].0.clone()], "https://example.com/path?a=1");
+    }
+
+    #[::core::prelude::v1::test]
+    fn dracula_theme_json_parses_with_spec_colors() {
+        let theme_set: ThemeSet =
+            serde_json::from_str(DRACULA_THEME_JSON).expect("dracula.json debe ser un ThemeSet válido");
+        assert_eq!(theme_set.themes.len(), 2);
+
+        let alucard = theme_set
+            .themes
+            .iter()
+            .find(|t| t.name.as_ref() == "Alucard")
+            .expect("Debe incluir Alucard");
+        assert_eq!(alucard.mode, ThemeMode::Light);
+        let alucard_hl = alucard
+            .highlight
+            .as_ref()
+            .expect("Alucard debe definir colores de resaltado");
+        assert!(alucard_hl.syntax.keyword.is_some());
+        assert!(alucard_hl.syntax.function.is_some());
+        assert!(alucard_hl.syntax.string.is_some());
+        assert!(alucard_hl.syntax.comment.is_some());
+
+        let dracula = theme_set
+            .themes
+            .iter()
+            .find(|t| t.name.as_ref() == "Dracula")
+            .expect("Debe incluir Dracula");
+        assert_eq!(dracula.mode, ThemeMode::Dark);
+        let dracula_hl = dracula
+            .highlight
+            .as_ref()
+            .expect("Dracula debe definir colores de resaltado");
+        assert!(dracula_hl.syntax.keyword.is_some());
+        assert!(dracula_hl.syntax.function.is_some());
+        assert!(dracula_hl.syntax.string.is_some());
+        assert!(dracula_hl.syntax.comment.is_some());
     }
 }

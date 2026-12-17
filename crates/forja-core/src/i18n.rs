@@ -63,6 +63,13 @@ pub enum TextKey {
     MenuCommandPalette,
     MenuQuickOpen,
     MenuAppearance,
+    MenuAppearanceWindow,
+    MenuAppearanceEditor,
+    MenuAppearanceMarkdown,
+    MenuAppearanceMode,
+    MenuAppearanceTheme,
+    MenuThemeClassic,
+    MenuThemeDracula,
     MenuAppearanceSystem,
     MenuAppearanceLight,
     MenuAppearanceDark,
@@ -132,6 +139,8 @@ pub enum TextKey {
     ProcessNoneConfigured,
     MinimapTitle,
     EmptyCell,
+    CodeEditorEmptyHint,
+    MarkdownEditorEmptyHint,
     DiffOff,
     DiffInline,
     DiffSplit,
@@ -164,6 +173,27 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::MenuAppearance) => "Appearance",
         (Locale::Es, TextKey::MenuAppearance) => "Apariencia",
+
+        (Locale::En, TextKey::MenuAppearanceWindow) => "Window",
+        (Locale::Es, TextKey::MenuAppearanceWindow) => "Ventana",
+
+        (Locale::En, TextKey::MenuAppearanceEditor) => "Editor",
+        (Locale::Es, TextKey::MenuAppearanceEditor) => "Editor",
+
+        (Locale::En, TextKey::MenuAppearanceMarkdown) => "Markdown",
+        (Locale::Es, TextKey::MenuAppearanceMarkdown) => "Markdown",
+
+        (Locale::En, TextKey::MenuAppearanceMode) => "Mode",
+        (Locale::Es, TextKey::MenuAppearanceMode) => "Modo",
+
+        (Locale::En, TextKey::MenuAppearanceTheme) => "Theme",
+        (Locale::Es, TextKey::MenuAppearanceTheme) => "Tema",
+
+        (Locale::En, TextKey::MenuThemeClassic) => "Classic",
+        (Locale::Es, TextKey::MenuThemeClassic) => "Clásico",
+
+        (Locale::En, TextKey::MenuThemeDracula) => "Dracula",
+        (Locale::Es, TextKey::MenuThemeDracula) => "Dracula",
 
         (Locale::En, TextKey::MenuAppearanceSystem) => "System",
         (Locale::Es, TextKey::MenuAppearanceSystem) => "Sistema",
@@ -375,6 +405,20 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::EmptyCell) => "Empty cell",
         (Locale::Es, TextKey::EmptyCell) => "Celda vacía",
+
+        (Locale::En, TextKey::CodeEditorEmptyHint) => {
+            "No files open. Open a file from Files or Quick Open."
+        }
+        (Locale::Es, TextKey::CodeEditorEmptyHint) => {
+            "No hay archivos abiertos. Abre un archivo desde Archivos o Apertura Rápida."
+        }
+
+        (Locale::En, TextKey::MarkdownEditorEmptyHint) => {
+            "No open Markdown files. Open a .md file from Files or use the menu."
+        }
+        (Locale::Es, TextKey::MarkdownEditorEmptyHint) => {
+            "Sin archivos Markdown abiertos. Abre un archivo .md desde Archivos o usa el menú."
+        }
 
         (Locale::En, TextKey::DiffOff) => "Diff: Off",
         (Locale::Es, TextKey::DiffOff) => "Diff: Off",

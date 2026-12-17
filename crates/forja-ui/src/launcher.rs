@@ -1,4 +1,4 @@
-use crate::grid::{AppearancePreference, apply_appearance};
+use crate::grid::{AppearancePreference, AppearanceSettings, apply_appearance};
 use forja_core::{Locale, WorkspaceConfig};
 use forja_storage::{Storage, WorkspaceRecord};
 use gpui_kit::component::button::*;
@@ -33,7 +33,8 @@ pub struct LauncherContext {
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub db_path: PathBuf,
     pub locale: Locale,
-    pub appearance_preference: Arc<Mutex<AppearancePreference>>,
+    pub appearance_preference: Arc<Mutex<AppearanceSettings>>,
+    pub recent_editor_files: Arc<Mutex<Vec<String>>>,
     pub is_quitting: Arc<AtomicBool>,
     pub is_switching_workspace: Arc<AtomicBool>,
     pub active_orchestrator: Arc<Mutex<Option<Arc<forja_tools::ProcessOrchestrator>>>>,
@@ -843,7 +844,10 @@ pub fn open_launcher_window(
                 .appearance_preference
                 .lock()
                 .expect("mutex appearance envenenado");
-            if pref == AppearancePreference::System {
+            if pref.window_mode == AppearancePreference::System
+                || pref.editor_mode == AppearancePreference::System
+                || pref.markdown_mode == AppearancePreference::System
+            {
                 apply_appearance(pref, Some(window), cx);
             }
             cx.new(|cx| WorkspaceLauncherView::new(ctx, on_open, window, cx))

@@ -1,29 +1,29 @@
-# AGENTS.md — Guía para Agentes en Forja ADE
+# AGENTS.md — Agent Guide for Forja ADE
 
-## Flujo de Trabajo y Ramas
+## Workflow & Branches
 
-- **Rama activa de desarrollo:** `develop`.
-- **Política de CI/CD Diferido:** `.github/workflows/` permanece vacío durante las Fases 1 a 5; los pipelines de GitHub Actions se implementan exclusivamente en la Fase 6.
-- **Documentación viva:** En cada commit que cierre un punto o hito, actualizar `ROADMAP.md` con el estado de desarrollo, `README.md` con presentación/requisitos/comandos cuando corresponda y `AGENTS.md` con el estado actual de crates, módulos y convenciones.
+- **Active development branch:** `develop`.
+- **Deferred CI/CD Policy:** `.github/workflows/` remains empty during Phases 1 through 5; GitHub Actions pipelines are implemented exclusively in Phase 6.
+- **Living documentation:** In every commit that closes a milestone or item, update `ROADMAP.md` with the development status, `README.md` with overview/requirements/commands when applicable, and `AGENTS.md` with the current state of crates, modules, and conventions. `README.md`, `ROADMAP.md`, and `AGENTS.md` must always be written in English.
 
-## Estructura de Crates
+## Crate Structure
 
-- `crates/forja-core`: Modelos de dominio sin dependencias de UI (`layout`, `i18n`, `config`, `ports`, `worktree`, `permissions`, `error`).
-- `crates/forja-storage`: SQLite embebido (`sqlx`, ruta resuelta con `directories::ProjectDirs`) y migraciones en `migrations/`.
-- `crates/forja-agents`: Contratos `AgentProvider` / `ExecutionMode` / `AgentEvent` (`provider`), `CliAgentAdapter` (`cli_adapter`) y `OrchestratorDispatcher` (`orchestrator`).
-- `crates/forja-tools`: Utilidades locales (`pty`, `process`, `files` Miller Columns, `rest` cliente HTTP, `cdp` controlador Chromium CDP, `git` motor Git con Squash & Merge, `docker` gestor Docker, `database` cliente SQLite, `mobile` simuladores iOS/Android, `media` visor multimedia/PDF).
-- `crates/forja-mcp`: Servidor MCP interno (`protocol`, `server`, `ipc`), IPC TCP loopback autenticado y binario `forja-mcp-bridge`.
-- `crates/forja-ui`: Aplicación GPUI + `gpui-kit 1.0` (binario `Forja-ADE`) con gramáticas `tree-sitter`, menús nativos del sistema, detección automática de idioma y modo claro/oscuro (`main.rs`, `launcher.rs`, `icons.rs`, `grid.rs`, `chat.rs`, `editor.rs`, `markdown.rs`, `diff.rs`, `rest.rs`, `cdp.rs`, `git.rs`, `docker.rs`, `database.rs`, `mobile.rs`, `media.rs`, `palette.rs`).
+- `crates/forja-core`: Domain models with no UI dependencies (`layout`, `i18n`, `config`, `ports`, `worktree`, `permissions`, `error`).
+- `crates/forja-storage`: Embedded SQLite (`sqlx`, path resolved via `directories::ProjectDirs`) and migrations in `migrations/`.
+- `crates/forja-agents`: `AgentProvider` / `ExecutionMode` / `AgentEvent` contracts (`provider`), `CliAgentAdapter` (`cli_adapter`), and `OrchestratorDispatcher` (`orchestrator`).
+- `crates/forja-tools`: Local utilities (`pty`, `process`, `files` Miller Columns, `rest` HTTP client, `cdp` Chromium CDP controller, `git` Git engine with Squash & Merge, `docker` Docker manager, `database` SQLite client, `mobile` iOS/Android simulators, `media` media/PDF viewer).
+- `crates/forja-mcp`: Built-in MCP server (`protocol`, `server`, `ipc`), authenticated loopback TCP IPC, and `forja-mcp-bridge` binary.
+- `crates/forja-ui`: GPUI + `gpui-kit 1.0` application (`Forja-ADE` binary) with `tree-sitter` grammars, native system menus, automatic language detection, and light/dark mode (`main.rs`, `launcher.rs`, `icons.rs`, `grid.rs`, `chat.rs`, `editor.rs`, `markdown.rs`, `diff.rs`, `rest.rs`, `cdp.rs`, `git.rs`, `docker.rs`, `database.rs`, `mobile.rs`, `media.rs`, `palette.rs`).
 
-## Convenciones y Verificación Obligatoria
+## Conventions & Mandatory Verification
 
 - **Edition:** Rust `2024`.
-- **Pruebas:** Usar siempre `cargo nextest run` en lugar de `cargo test`.
-- **Verificación previa a cada commit:**
-  1. `cargo check --workspace` (sin errores ni warnings).
-  2. `cargo nextest run --workspace` (todos los tests deben pasar).
-- **UI con `gpui-kit 1.0`:**
-  - Usar `cx.theme().clone()` o clonar valores antes de closures `cx.listener(...)` para evitar conflictos de préstamo con `cx`.
-  - Los estados largos compartidos entre ventanas (`SharedAppState`) se sincronizan mediante revisión atómica y `Arc<Mutex<...>>`.
-  - **Iconos:** Todos los iconos de la interfaz deben ser archivos SVG de Pictogrammers Material Design Icons (`https://pictogrammers.com/library/mdi/`), guardados en `crates/forja-ui/assets/icons/mdi/` y registrados en `crates/forja-ui/src/icons.rs`.
-  - **Idioma oficial:** El idioma oficial y por defecto de la aplicación es el inglés (`Locale::En`), con soporte completo en español (`Locale::Es`) mediante `forja-core::i18n`.
+- **Tests:** Always use `cargo nextest run` instead of `cargo test`.
+- **Pre-commit verification:**
+  1. `cargo check --workspace` (zero errors and zero warnings).
+  2. `cargo nextest run --workspace` (all tests must pass).
+- **UI with `gpui-kit 1.0`:**
+  - Use `cx.theme().clone()` or clone values before `cx.listener(...)` closures to avoid borrow conflicts with `cx`.
+  - Large state shared across windows (`SharedAppState`) is synchronized via atomic revision and `Arc<Mutex<...>>`.
+  - **Icons:** All UI icons must be SVG files from Pictogrammers Material Design Icons (`https://pictogrammers.com/library/mdi/`), stored in `crates/forja-ui/assets/icons/mdi/` and registered in `crates/forja-ui/src/icons.rs`.
+  - **Official language:** The official and default application language is English (`Locale::En`), with full Spanish support (`Locale::Es`) via `forja-core::i18n`.

@@ -66,9 +66,10 @@ pub enum ColumnInsertEdge {
 }
 
 /// Modo de visualización del editor/lector Markdown.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MarkdownViewMode {
     Raw,
+    #[default]
     Split,
     Preview,
 }
@@ -82,13 +83,43 @@ pub enum FileManagerViewMode {
     Tree,
 }
 
+/// Archivo abierto dentro de una instancia de `ToolTab::CodeEditor`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodeEditorFile {
+    pub path: String,
+    #[serde(default)]
+    pub cursor_line: Option<usize>,
+}
+
 /// Herramientas nativas alojables dentro de cada celda del *Tiling Grid*.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", content = "data")]
 pub enum ToolTab {
     Chat { session_id: Uuid },
-    MarkdownEditor { path: String, mode: MarkdownViewMode },
-    CodeEditor { path: String, cursor_line: Option<usize> },
+    MarkdownEditor {
+        #[serde(default = "Uuid::new_v4")]
+        editor_id: Uuid,
+        #[serde(default)]
+        open_files: Vec<String>,
+        #[serde(default)]
+        active_file_index: usize,
+        #[serde(default)]
+        mode: MarkdownViewMode,
+        #[serde(default, skip_serializing)]
+        path: Option<String>,
+    },
+    CodeEditor {
+        #[serde(default = "Uuid::new_v4")]
+        editor_id: Uuid,
+        #[serde(default)]
+        open_files: Vec<CodeEditorFile>,
+        #[serde(default)]
+        active_file_index: usize,
+        #[serde(default, skip_serializing)]
+        path: Option<String>,
+        #[serde(default, skip_serializing)]
+        cursor_line: Option<usize>,
+    },
     GitVisual { repository_id: String },
     Terminal {
         pty_id: Uuid,
@@ -590,6 +621,445 @@ impl WorkspaceLayout {
         Err(ForjaError::LayoutNodeNotFound(cell_id))
     }
 
+    /// Actualiza el modo de vista (`Raw`, `Split`, `Preview`) de una instancia `ToolTab::MarkdownEditor` por `editor_id`.
+    pub fn set_markdown_mode_by_id(
+        &mut self,
+        editor_id: Uuid,
+        new_mode: MarkdownViewMode,
+    ) -> Result<()> {
+        for window in self.windows_mut() {
+            for col in &mut window.columns {
+                for cell in &mut col.cells {
+                    if let Some(ToolTab::MarkdownEditor { mode, .. }) = cell
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.markdown_editor_id() == Some(editor_id))
+                    {
+                        *mode = new_mode;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(editor_id))
+    }
+
+    /// Abre `path` en un `ToolTab::MarkdownEditor` existente (priorizando `preferred_editor_id`,
+    /// luego editores Markdown activos y finalmente cualquier editor Markdown abierto) o crea uno nuevo en `fallback_cell_id`.
+    /// Devuelve `(cell_id, editor_id)`.
+    pub fn open_file_in_markdown_editor(
+        &mut self,
+        path: String,
+        preferred_editor_id: Option<Uuid>,
+        fallback_cell_id: Uuid,
+    ) -> Result<(Uuid, Uuid)> {
+        let mut preferred_match: Option<(Uuid, usize, Uuid)> = None;
+        let mut active_match: Option<(Uuid, usize, Uuid)> = None;
+        let mut any_match: Option<(Uuid, usize, Uuid)> = None;
+
+        for win in std::iter::once(&self.main_window).chain(self.detached_windows.iter()) {
+            for col in &win.columns {
+                for cell in &col.cells {
+                    let active_idx = cell
+                        .active_tab_index
+                        .min(cell.tabs.len().saturating_sub(1));
+                    for (idx, tab) in cell.tabs.iter().enumerate() {
+                        if let Some(ed_id) = tab.markdown_editor_id() {
+                            if preferred_editor_id == Some(ed_id) && preferred_match.is_none() {
+                                preferred_match = Some((cell.id, idx, ed_id));
+                            }
+                            if idx == active_idx && active_match.is_none() {
+                                active_match = Some((cell.id, idx, ed_id));
+                            }
+                            if any_match.is_none() {
+                                any_match = Some((cell.id, idx, ed_id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((cell_id, tab_idx, editor_id)) = preferred_match.or(active_match).or(any_match)
+        {
+            for win in self.windows_mut() {
+                for col in &mut win.columns {
+                    if let Some(cell) = col.cells.iter_mut().find(|c| c.id == cell_id) {
+                        if let Some(tab) = cell.tabs.get_mut(tab_idx) {
+                            tab.upsert_markdown_editor_file(path);
+                            cell.active_tab_index = tab_idx;
+                            return Ok((cell_id, editor_id));
+                        }
+                    }
+                }
+            }
+        }
+
+        let tab = ToolTab::markdown_editor_with_file(path, MarkdownViewMode::Split);
+        let editor_id = tab
+            .markdown_editor_id()
+            .expect("MarkdownEditor recién creado tiene editor_id");
+        self.add_tab(fallback_cell_id, tab)?;
+        Ok((fallback_cell_id, editor_id))
+    }
+
+    /// Abre `path` dentro de una instancia específica de `ToolTab::MarkdownEditor` identificada por `editor_id`.
+    /// Devuelve el `cell_id` donde reside dicho editor.
+    pub fn open_file_in_specific_markdown_editor(
+        &mut self,
+        editor_id: Uuid,
+        path: String,
+    ) -> Result<Uuid> {
+        for win in self.windows_mut() {
+            for col in &mut win.columns {
+                for cell in &mut col.cells {
+                    if let Some(tab_idx) = cell
+                        .tabs
+                        .iter()
+                        .position(|t| t.markdown_editor_id() == Some(editor_id))
+                    {
+                        if let Some(tab) = cell.tabs.get_mut(tab_idx) {
+                            tab.upsert_markdown_editor_file(path);
+                            cell.active_tab_index = tab_idx;
+                            return Ok(cell.id);
+                        }
+                    }
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(editor_id))
+    }
+
+    /// Selecciona el archivo activo por índice dentro de un `ToolTab::MarkdownEditor`.
+    pub fn select_markdown_editor_file(
+        &mut self,
+        editor_id: Uuid,
+        file_index: usize,
+    ) -> Result<()> {
+        for win in self.windows_mut() {
+            for col in &mut win.columns {
+                for cell in &mut col.cells {
+                    if let Some(tab) = cell
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.markdown_editor_id() == Some(editor_id))
+                    {
+                        tab.normalize_markdown_editor();
+                        if let ToolTab::MarkdownEditor {
+                            open_files,
+                            active_file_index,
+                            ..
+                        } = tab
+                        {
+                            *active_file_index =
+                                file_index.min(open_files.len().saturating_sub(1));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(editor_id))
+    }
+
+    /// Cierra un archivo abierto por índice dentro de un `ToolTab::MarkdownEditor`.
+    /// Devuelve `Ok(Some(path))` con la ruta cerrada si existía.
+    pub fn close_markdown_editor_file(
+        &mut self,
+        editor_id: Uuid,
+        file_index: usize,
+    ) -> Result<Option<String>> {
+        for win in self.windows_mut() {
+            for col in &mut win.columns {
+                for cell in &mut col.cells {
+                    if let Some(tab) = cell
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.markdown_editor_id() == Some(editor_id))
+                    {
+                        tab.normalize_markdown_editor();
+                        if let ToolTab::MarkdownEditor {
+                            open_files,
+                            active_file_index,
+                            ..
+                        } = tab
+                        {
+                            if file_index >= open_files.len() {
+                                return Ok(None);
+                            }
+                            let removed = open_files.remove(file_index);
+                            if open_files.is_empty() {
+                                *active_file_index = 0;
+                            } else if file_index < *active_file_index {
+                                *active_file_index = active_file_index.saturating_sub(1);
+                            } else if *active_file_index >= open_files.len() {
+                                *active_file_index = open_files.len() - 1;
+                            }
+                            return Ok(Some(removed));
+                        }
+                    }
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(editor_id))
+    }
+
+    /// Renombra la ruta de un archivo abierto dentro de un `ToolTab::MarkdownEditor` (por ejemplo al hacer *Save As*).
+    pub fn rename_markdown_editor_file(
+        &mut self,
+        editor_id: Uuid,
+        old_path: &str,
+        new_path: String,
+    ) -> Result<()> {
+        for win in self.windows_mut() {
+            for col in &mut win.columns {
+                for cell in &mut col.cells {
+                    if let Some(tab) = cell
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.markdown_editor_id() == Some(editor_id))
+                    {
+                        tab.normalize_markdown_editor();
+                        if let ToolTab::MarkdownEditor {
+                            open_files,
+                            active_file_index,
+                            ..
+                        } = tab
+                        {
+                            let Some(old_idx) = open_files.iter().position(|p| p == old_path)
+                            else {
+                                return Ok(());
+                            };
+                            if let Some(existing_idx) = open_files
+                                .iter()
+                                .position(|p| p == &new_path && p != old_path)
+                            {
+                                open_files.remove(old_idx);
+                                let adjusted = if old_idx < existing_idx {
+                                    existing_idx.saturating_sub(1)
+                                } else {
+                                    existing_idx
+                                };
+                                *active_file_index = adjusted;
+                            } else {
+                                open_files[old_idx] = new_path;
+                                *active_file_index = old_idx;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(editor_id))
+    }
+
+    /// Abre `path` en un `ToolTab::CodeEditor` existente (priorizando `preferred_editor_id`,
+    /// luego editores activos y finalmente cualquier editor abierto) o crea uno nuevo en `fallback_cell_id`.
+    /// Devuelve `(cell_id, editor_id)`.
+    pub fn open_file_in_code_editor(
+        &mut self,
+        path: String,
+        cursor_line: Option<usize>,
+        preferred_editor_id: Option<Uuid>,
+        fallback_cell_id: Uuid,
+    ) -> Result<(Uuid, Uuid)> {
+        let mut preferred_match: Option<(Uuid, usize, Uuid)> = None;
+        let mut active_match: Option<(Uuid, usize, Uuid)> = None;
+        let mut any_match: Option<(Uuid, usize, Uuid)> = None;
+
+        for win in std::iter::once(&self.main_window).chain(self.detached_windows.iter()) {
+            for col in &win.columns {
+                for cell in &col.cells {
+                    let active_idx = cell
+                        .active_tab_index
+                        .min(cell.tabs.len().saturating_sub(1));
+                    for (idx, tab) in cell.tabs.iter().enumerate() {
+                        if let Some(ed_id) = tab.code_editor_id() {
+                            if preferred_editor_id == Some(ed_id) && preferred_match.is_none() {
+                                preferred_match = Some((cell.id, idx, ed_id));
+                            }
+                            if idx == active_idx && active_match.is_none() {
+                                active_match = Some((cell.id, idx, ed_id));
+                            }
+                            if any_match.is_none() {
+                                any_match = Some((cell.id, idx, ed_id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((cell_id, tab_idx, editor_id)) = preferred_match.or(active_match).or(any_match)
+        {
+            for win in self.windows_mut() {
+                for col in &mut win.columns {
+                    if let Some(cell) = col.cells.iter_mut().find(|c| c.id == cell_id) {
+                        if let Some(tab) = cell.tabs.get_mut(tab_idx) {
+                            tab.upsert_code_editor_file(path, cursor_line);
+                            cell.active_tab_index = tab_idx;
+                            return Ok((cell_id, editor_id));
+                        }
+                    }
+                }
+            }
+        }
+
+        let tab = ToolTab::code_editor_with_file(path, cursor_line);
+        let editor_id = tab.code_editor_id().expect("CodeEditor recién creado tiene editor_id");
+        self.add_tab(fallback_cell_id, tab)?;
+        Ok((fallback_cell_id, editor_id))
+    }
+
+    /// Abre `path` dentro de una instancia específica de `ToolTab::CodeEditor` identificada por `editor_id`.
+    /// Devuelve el `cell_id` donde reside dicho editor.
+    pub fn open_file_in_specific_code_editor(
+        &mut self,
+        editor_id: Uuid,
+        path: String,
+        cursor_line: Option<usize>,
+    ) -> Result<Uuid> {
+        for win in self.windows_mut() {
+            for col in &mut win.columns {
+                for cell in &mut col.cells {
+                    if let Some(tab_idx) = cell
+                        .tabs
+                        .iter()
+                        .position(|t| t.code_editor_id() == Some(editor_id))
+                    {
+                        if let Some(tab) = cell.tabs.get_mut(tab_idx) {
+                            tab.upsert_code_editor_file(path, cursor_line);
+                            cell.active_tab_index = tab_idx;
+                            return Ok(cell.id);
+                        }
+                    }
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(editor_id))
+    }
+
+    /// Selecciona el archivo activo por índice dentro de un `ToolTab::CodeEditor`.
+    pub fn select_code_editor_file(&mut self, editor_id: Uuid, file_index: usize) -> Result<()> {
+        for win in self.windows_mut() {
+            for col in &mut win.columns {
+                for cell in &mut col.cells {
+                    if let Some(tab) = cell
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.code_editor_id() == Some(editor_id))
+                    {
+                        tab.normalize_code_editor();
+                        if let ToolTab::CodeEditor {
+                            open_files,
+                            active_file_index,
+                            ..
+                        } = tab
+                        {
+                            *active_file_index =
+                                file_index.min(open_files.len().saturating_sub(1));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(editor_id))
+    }
+
+    /// Cierra un archivo abierto por índice dentro de un `ToolTab::CodeEditor`.
+    /// Devuelve `Ok(Some(path))` con la ruta cerrada si existía.
+    pub fn close_code_editor_file(
+        &mut self,
+        editor_id: Uuid,
+        file_index: usize,
+    ) -> Result<Option<String>> {
+        for win in self.windows_mut() {
+            for col in &mut win.columns {
+                for cell in &mut col.cells {
+                    if let Some(tab) = cell
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.code_editor_id() == Some(editor_id))
+                    {
+                        tab.normalize_code_editor();
+                        if let ToolTab::CodeEditor {
+                            open_files,
+                            active_file_index,
+                            ..
+                        } = tab
+                        {
+                            if file_index >= open_files.len() {
+                                return Ok(None);
+                            }
+                            let removed = open_files.remove(file_index);
+                            if open_files.is_empty() {
+                                *active_file_index = 0;
+                            } else if file_index < *active_file_index {
+                                *active_file_index = active_file_index.saturating_sub(1);
+                            } else if *active_file_index >= open_files.len() {
+                                *active_file_index = open_files.len() - 1;
+                            }
+                            return Ok(Some(removed.path));
+                        }
+                    }
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(editor_id))
+    }
+
+    /// Renombra la ruta de un archivo abierto dentro de un `ToolTab::CodeEditor` (por ejemplo al hacer *Save As*).
+    pub fn rename_code_editor_file(
+        &mut self,
+        editor_id: Uuid,
+        old_path: &str,
+        new_path: String,
+    ) -> Result<()> {
+        for win in self.windows_mut() {
+            for col in &mut win.columns {
+                for cell in &mut col.cells {
+                    if let Some(tab) = cell
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.code_editor_id() == Some(editor_id))
+                    {
+                        tab.normalize_code_editor();
+                        if let ToolTab::CodeEditor {
+                            open_files,
+                            active_file_index,
+                            ..
+                        } = tab
+                        {
+                            let Some(old_idx) = open_files.iter().position(|f| f.path == old_path)
+                            else {
+                                return Ok(());
+                            };
+                            if let Some(existing_idx) = open_files
+                                .iter()
+                                .position(|f| f.path == new_path && f.path != old_path)
+                            {
+                                open_files.remove(old_idx);
+                                let adjusted = if old_idx < existing_idx {
+                                    existing_idx.saturating_sub(1)
+                                } else {
+                                    existing_idx
+                                };
+                                *active_file_index = adjusted;
+                            } else {
+                                open_files[old_idx].path = new_path;
+                                *active_file_index = old_idx;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(editor_id))
+    }
+
     /// Desacopla una pestaña en una nueva ventana independiente y devuelve su `WindowNode.id`.
     pub fn detach_tab(&mut self, cell_id: Uuid, tab_index: usize) -> Result<Uuid> {
         let total_main_tabs: usize = self
@@ -1031,11 +1501,220 @@ impl WorkspaceLayout {
 }
 
 impl ToolTab {
+    /// Crea un `ToolTab::MarkdownEditor` vacío con un `editor_id` único.
+    pub fn empty_markdown_editor() -> Self {
+        Self::MarkdownEditor {
+            editor_id: Uuid::new_v4(),
+            open_files: Vec::new(),
+            active_file_index: 0,
+            mode: MarkdownViewMode::Split,
+            path: None,
+        }
+    }
+
+    /// Crea un `ToolTab::MarkdownEditor` con un archivo inicial abierto.
+    pub fn markdown_editor_with_file(path: impl Into<String>, mode: MarkdownViewMode) -> Self {
+        Self::MarkdownEditor {
+            editor_id: Uuid::new_v4(),
+            open_files: vec![path.into()],
+            active_file_index: 0,
+            mode,
+            path: None,
+        }
+    }
+
+    /// Devuelve el `editor_id` si la pestaña es `ToolTab::MarkdownEditor`.
+    pub fn markdown_editor_id(&self) -> Option<Uuid> {
+        match self {
+            Self::MarkdownEditor { editor_id, .. } => Some(*editor_id),
+            _ => None,
+        }
+    }
+
+    /// Devuelve `(editor_id, open_files, active_file_index, mode)` normalizados para `ToolTab::MarkdownEditor`.
+    pub fn markdown_editor_files(&self) -> Option<(Uuid, Vec<String>, usize, MarkdownViewMode)> {
+        match self {
+            Self::MarkdownEditor {
+                editor_id,
+                open_files,
+                active_file_index,
+                mode,
+                path,
+            } => {
+                if open_files.is_empty() {
+                    if let Some(legacy_path) = path {
+                        return Some((*editor_id, vec![legacy_path.clone()], 0, *mode));
+                    }
+                    return Some((*editor_id, Vec::new(), 0, *mode));
+                }
+                let clamped = (*active_file_index).min(open_files.len().saturating_sub(1));
+                Some((*editor_id, open_files.clone(), clamped, *mode))
+            }
+            _ => None,
+        }
+    }
+
+    fn normalize_markdown_editor(&mut self) {
+        if let Self::MarkdownEditor {
+            open_files,
+            active_file_index,
+            path,
+            ..
+        } = self
+        {
+            if open_files.is_empty()
+                && let Some(legacy_path) = path.take()
+            {
+                open_files.push(legacy_path);
+                *active_file_index = 0;
+            } else {
+                *path = None;
+                if !open_files.is_empty() {
+                    *active_file_index = (*active_file_index).min(open_files.len() - 1);
+                } else {
+                    *active_file_index = 0;
+                }
+            }
+        }
+    }
+
+    fn upsert_markdown_editor_file(&mut self, file_path: String) {
+        self.normalize_markdown_editor();
+        if let Self::MarkdownEditor {
+            open_files,
+            active_file_index,
+            ..
+        } = self
+        {
+            if let Some(existing_idx) = open_files.iter().position(|p| p == &file_path) {
+                *active_file_index = existing_idx;
+            } else {
+                open_files.push(file_path);
+                *active_file_index = open_files.len() - 1;
+            }
+        }
+    }
+
+    /// Crea un `ToolTab::CodeEditor` vacío con un `editor_id` único.
+    pub fn empty_code_editor() -> Self {
+        Self::CodeEditor {
+            editor_id: Uuid::new_v4(),
+            open_files: Vec::new(),
+            active_file_index: 0,
+            path: None,
+            cursor_line: None,
+        }
+    }
+
+    /// Crea un `ToolTab::CodeEditor` con un archivo inicial abierto.
+    pub fn code_editor_with_file(path: impl Into<String>, cursor_line: Option<usize>) -> Self {
+        Self::CodeEditor {
+            editor_id: Uuid::new_v4(),
+            open_files: vec![CodeEditorFile {
+                path: path.into(),
+                cursor_line,
+            }],
+            active_file_index: 0,
+            path: None,
+            cursor_line: None,
+        }
+    }
+
+    /// Devuelve el `editor_id` si la pestaña es `ToolTab::CodeEditor`.
+    pub fn code_editor_id(&self) -> Option<Uuid> {
+        match self {
+            Self::CodeEditor { editor_id, .. } => Some(*editor_id),
+            _ => None,
+        }
+    }
+
+    /// Devuelve `(editor_id, open_files, active_file_index)` normalizados para `ToolTab::CodeEditor`.
+    pub fn code_editor_files(&self) -> Option<(Uuid, Vec<CodeEditorFile>, usize)> {
+        match self {
+            Self::CodeEditor {
+                editor_id,
+                open_files,
+                active_file_index,
+                path,
+                cursor_line,
+            } => {
+                if open_files.is_empty() {
+                    if let Some(legacy_path) = path {
+                        return Some((
+                            *editor_id,
+                            vec![CodeEditorFile {
+                                path: legacy_path.clone(),
+                                cursor_line: *cursor_line,
+                            }],
+                            0,
+                        ));
+                    }
+                    return Some((*editor_id, Vec::new(), 0));
+                }
+                let clamped = (*active_file_index).min(open_files.len().saturating_sub(1));
+                Some((*editor_id, open_files.clone(), clamped))
+            }
+            _ => None,
+        }
+    }
+
+    fn normalize_code_editor(&mut self) {
+        if let Self::CodeEditor {
+            open_files,
+            active_file_index,
+            path,
+            cursor_line,
+            ..
+        } = self
+        {
+            if open_files.is_empty()
+                && let Some(legacy_path) = path.take()
+            {
+                open_files.push(CodeEditorFile {
+                    path: legacy_path,
+                    cursor_line: cursor_line.take(),
+                });
+                *active_file_index = 0;
+            } else {
+                *path = None;
+                *cursor_line = None;
+                if !open_files.is_empty() {
+                    *active_file_index = (*active_file_index).min(open_files.len() - 1);
+                } else {
+                    *active_file_index = 0;
+                }
+            }
+        }
+    }
+
+    fn upsert_code_editor_file(&mut self, file_path: String, new_cursor_line: Option<usize>) {
+        self.normalize_code_editor();
+        if let Self::CodeEditor {
+            open_files,
+            active_file_index,
+            ..
+        } = self
+        {
+            if let Some(existing_idx) = open_files.iter().position(|f| f.path == file_path) {
+                if let Some(line) = new_cursor_line {
+                    open_files[existing_idx].cursor_line = Some(line);
+                }
+                *active_file_index = existing_idx;
+            } else {
+                open_files.push(CodeEditorFile {
+                    path: file_path,
+                    cursor_line: new_cursor_line,
+                });
+                *active_file_index = open_files.len() - 1;
+            }
+        }
+    }
+
     pub fn display_title(&self) -> String {
         match self {
             Self::Chat { .. } => "Chat".into(),
-            Self::MarkdownEditor { path, .. } => format!("MD: {}", short_name(path)),
-            Self::CodeEditor { path, .. } => short_name(path),
+            Self::MarkdownEditor { .. } => "Markdown".into(),
+            Self::CodeEditor { .. } => "Editor".into(),
             Self::GitVisual { .. } => "Git".into(),
             Self::Terminal { .. } => "Terminal".into(),
             Self::ProcessOrchestrator { .. } => "Procesos".into(),
@@ -1070,10 +1749,22 @@ impl ToolTab {
     pub fn summary(&self) -> String {
         match self {
             Self::Chat { session_id } => format!("Sesión de chat: {session_id}"),
-            Self::MarkdownEditor { path, mode } => format!("Archivo: {path} (modo {mode:?})"),
-            Self::CodeEditor { path, cursor_line } => match cursor_line {
-                Some(line) => format!("Archivo: {path} (línea {line})"),
-                None => format!("Archivo: {path}"),
+            Self::MarkdownEditor { .. } => match self.markdown_editor_files() {
+                Some((_, files, idx, mode)) => match files.get(idx) {
+                    Some(path) => format!("Archivo: {path} (modo {mode:?})"),
+                    None => "Markdown sin archivos abiertos".into(),
+                },
+                None => "Markdown sin archivos abiertos".into(),
+            },
+            Self::CodeEditor { .. } => match self.code_editor_files() {
+                Some((_, files, idx)) => match files.get(idx) {
+                    Some(file) => match file.cursor_line {
+                        Some(line) => format!("Archivo: {} (línea {line})", file.path),
+                        None => format!("Archivo: {}", file.path),
+                    },
+                    None => "Editor sin archivos abiertos".into(),
+                },
+                None => "Editor sin archivos abiertos".into(),
             },
             Self::GitVisual { repository_id } => format!("Repositorio Git: {repository_id}"),
             Self::Terminal { pty_id, title, .. } => format!("Terminal PTY '{title}' ({pty_id})"),
@@ -1520,5 +2211,241 @@ mod tests {
                 cwd: Some("/tmp/demo".into()),
             }
         );
+    }
+
+    #[test]
+    fn code_editor_tab_title_and_legacy_deserialization() {
+        let empty = ToolTab::empty_code_editor();
+        assert_eq!(empty.display_title(), "Editor");
+
+        let legacy_json = r#"{"type":"CodeEditor","data":{"path":"Cargo.toml","cursor_line":1}}"#;
+        let legacy_tab: ToolTab = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_tab.display_title(), "Editor");
+        let (_, files, active_idx) = legacy_tab.code_editor_files().unwrap();
+        assert_eq!(active_idx, 0);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "Cargo.toml");
+        assert_eq!(files[0].cursor_line, Some(1));
+    }
+
+    #[test]
+    fn open_file_in_code_editor_reuses_and_routes_to_preferred_editor() {
+        let mut layout = WorkspaceLayout::default_for_workspace("test", ".");
+        let col_id = layout.main_window.columns[0].id;
+        let cell1 = layout.main_window.columns[0].cells[0].id;
+
+        // Sin editores abiertos: crea uno nuevo en cell1
+        let (opened_cell, ed1) = layout
+            .open_file_in_code_editor("src/main.rs".into(), Some(1), None, cell1)
+            .unwrap();
+        assert_eq!(opened_cell, cell1);
+
+        // Abre otro archivo sin especificar editor: reutiliza ed1 y no duplica pestañas del grid
+        let (opened_cell2, ed1_again) = layout
+            .open_file_in_code_editor("Cargo.toml".into(), Some(1), None, cell1)
+            .unwrap();
+        assert_eq!(opened_cell2, cell1);
+        assert_eq!(ed1_again, ed1);
+        assert_eq!(layout.main_window.columns[0].cells[0].tabs.len(), 2);
+
+        // Abrir el mismo archivo selecciona el tab interno sin duplicarlo
+        let (_, ed1_dup) = layout
+            .open_file_in_code_editor("src/main.rs".into(), Some(10), None, cell1)
+            .unwrap();
+        assert_eq!(ed1_dup, ed1);
+        let (_, files, active_idx) = layout.main_window.columns[0].cells[0].tabs[1]
+            .code_editor_files()
+            .unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(active_idx, 0);
+        assert_eq!(files[0].cursor_line, Some(10));
+
+        // Segundo editor en otra columna: enruta al preferred_editor_id
+        let ed2_tab = ToolTab::empty_code_editor();
+        let ed2 = ed2_tab.code_editor_id().unwrap();
+        let new_col = layout.split_column(col_id, ed2_tab).unwrap();
+        let cell2 = layout
+            .main_window
+            .columns
+            .iter()
+            .find(|c| c.id == new_col)
+            .unwrap()
+            .cells[0]
+            .id;
+
+        let (routed_cell, routed_ed) = layout
+            .open_file_in_code_editor("README.md".into(), Some(1), Some(ed2), cell1)
+            .unwrap();
+        assert_eq!(routed_cell, cell2);
+        assert_eq!(routed_ed, ed2);
+
+        // Si preferred_editor_id ya no existe, hace fallback a un editor abierto existente
+        let missing_id = Uuid::new_v4();
+        let (_, fallback_ed) = layout
+            .open_file_in_code_editor("lib.rs".into(), Some(1), Some(missing_id), cell1)
+            .unwrap();
+        assert!(fallback_ed == ed1 || fallback_ed == ed2);
+    }
+
+    #[test]
+    fn select_and_close_code_editor_file_adjusts_active_index() {
+        let mut layout = WorkspaceLayout::default_for_workspace("test", ".");
+        let cell_id = layout.main_window.columns[0].cells[0].id;
+        let (_, ed_id) = layout
+            .open_file_in_code_editor("a.rs".into(), None, None, cell_id)
+            .unwrap();
+        layout
+            .open_file_in_code_editor("b.rs".into(), None, Some(ed_id), cell_id)
+            .unwrap();
+        layout
+            .open_file_in_code_editor("c.rs".into(), None, Some(ed_id), cell_id)
+            .unwrap();
+
+        layout.select_code_editor_file(ed_id, 2).unwrap();
+        let closed = layout.close_code_editor_file(ed_id, 0).unwrap();
+        assert_eq!(closed.as_deref(), Some("a.rs"));
+        let (_, files, active_idx) = layout.main_window.columns[0].cells[0].tabs[1]
+            .code_editor_files()
+            .unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(active_idx, 1);
+
+        let closed_last = layout.close_code_editor_file(ed_id, 1).unwrap();
+        assert_eq!(closed_last.as_deref(), Some("c.rs"));
+        let (_, files, active_idx) = layout.main_window.columns[0].cells[0].tabs[1]
+            .code_editor_files()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(active_idx, 0);
+    }
+
+    #[test]
+    fn rename_code_editor_file_updates_path_and_deduplicates() {
+        let mut layout = WorkspaceLayout::default_for_workspace("test", ".");
+        let cell_id = layout.main_window.columns[0].cells[0].id;
+        let (_, ed_id) = layout
+            .open_file_in_code_editor("untitled:1".into(), Some(1), None, cell_id)
+            .unwrap();
+        layout
+            .open_file_in_code_editor("existing.rs".into(), Some(1), Some(ed_id), cell_id)
+            .unwrap();
+
+        layout
+            .rename_code_editor_file(ed_id, "untitled:1", "new_file.rs".into())
+            .unwrap();
+        let (_, files, active_idx) = layout.main_window.columns[0].cells[0].tabs[1]
+            .code_editor_files()
+            .unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, "new_file.rs");
+        assert_eq!(active_idx, 0);
+
+        layout
+            .rename_code_editor_file(ed_id, "new_file.rs", "existing.rs".into())
+            .unwrap();
+        let (_, files, active_idx) = layout.main_window.columns[0].cells[0].tabs[1]
+            .code_editor_files()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "existing.rs");
+        assert_eq!(active_idx, 0);
+    }
+
+    #[test]
+    fn open_file_in_markdown_editor_reuses_and_routes_to_preferred_editor() {
+        let mut layout = WorkspaceLayout::default_for_workspace("test", ".");
+        let cell1 = layout.main_window.columns[0].cells[0].id;
+        let (opened_cell1, md1) = layout
+            .open_file_in_markdown_editor("README.md".into(), None, cell1)
+            .unwrap();
+        assert_eq!(opened_cell1, cell1);
+
+        let (opened_cell2, md1_again) = layout
+            .open_file_in_markdown_editor("CHANGELOG.md".into(), None, cell1)
+            .unwrap();
+        assert_eq!(opened_cell2, cell1);
+        assert_eq!(md1_again, md1);
+
+        let (opened_cell3, md1_dedup) = layout
+            .open_file_in_markdown_editor("README.md".into(), None, cell1)
+            .unwrap();
+        assert_eq!(opened_cell3, cell1);
+        assert_eq!(md1_dedup, md1);
+        let (_, files, active_idx, _) = layout.main_window.columns[0].cells[0].tabs[1]
+            .markdown_editor_files()
+            .unwrap();
+        assert_eq!(files, vec!["README.md".to_string(), "CHANGELOG.md".to_string()]);
+        assert_eq!(active_idx, 0);
+
+        let md2_tab = ToolTab::empty_markdown_editor();
+        let md2 = md2_tab.markdown_editor_id().unwrap();
+        layout.add_tab(cell1, md2_tab).unwrap();
+
+        let (_, routed_ed) = layout
+            .open_file_in_markdown_editor("GUIDE.md".into(), Some(md2), cell1)
+            .unwrap();
+        assert_eq!(routed_ed, md2);
+
+        let missing_id = Uuid::new_v4();
+        let (_, fallback_ed) = layout
+            .open_file_in_markdown_editor("NOTES.md".into(), Some(missing_id), cell1)
+            .unwrap();
+        assert_eq!(fallback_ed, md2);
+    }
+
+    #[test]
+    fn select_close_rename_and_mode_markdown_editor_file() {
+        let mut layout = WorkspaceLayout::default_for_workspace("test", ".");
+        let cell_id = layout.main_window.columns[0].cells[0].id;
+        let (_, md_id) = layout
+            .open_file_in_markdown_editor("a.md".into(), None, cell_id)
+            .unwrap();
+        layout
+            .open_file_in_markdown_editor("b.md".into(), Some(md_id), cell_id)
+            .unwrap();
+        layout
+            .open_file_in_markdown_editor("c.md".into(), Some(md_id), cell_id)
+            .unwrap();
+
+        layout.select_markdown_editor_file(md_id, 2).unwrap();
+        let closed = layout.close_markdown_editor_file(md_id, 0).unwrap();
+        assert_eq!(closed.as_deref(), Some("a.md"));
+        let (_, files, active_idx, mode) = layout.main_window.columns[0].cells[0].tabs[1]
+            .markdown_editor_files()
+            .unwrap();
+        assert_eq!(files, vec!["b.md".to_string(), "c.md".to_string()]);
+        assert_eq!(active_idx, 1);
+        assert_eq!(mode, MarkdownViewMode::Split);
+
+        layout
+            .set_markdown_mode_by_id(md_id, MarkdownViewMode::Preview)
+            .unwrap();
+        let (_, _, _, mode) = layout.main_window.columns[0].cells[0].tabs[1]
+            .markdown_editor_files()
+            .unwrap();
+        assert_eq!(mode, MarkdownViewMode::Preview);
+
+        layout
+            .rename_markdown_editor_file(md_id, "b.md", "c.md".into())
+            .unwrap();
+        let (_, files, active_idx, _) = layout.main_window.columns[0].cells[0].tabs[1]
+            .markdown_editor_files()
+            .unwrap();
+        assert_eq!(files, vec!["c.md".to_string()]);
+        assert_eq!(active_idx, 0);
+    }
+
+    #[test]
+    fn markdown_editor_title_and_legacy_deserialization() {
+        let tab = ToolTab::empty_markdown_editor();
+        assert_eq!(tab.display_title(), "Markdown");
+
+        let legacy_json = r#"{"type":"MarkdownEditor","data":{"path":"README.md","mode":"Raw"}}"#;
+        let parsed: ToolTab = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.display_title(), "Markdown");
+        let (_, files, active_idx, mode) = parsed.markdown_editor_files().unwrap();
+        assert_eq!(files, vec!["README.md".to_string()]);
+        assert_eq!(active_idx, 0);
+        assert_eq!(mode, MarkdownViewMode::Raw);
     }
 }

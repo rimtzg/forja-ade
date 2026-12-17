@@ -1,57 +1,57 @@
-# Hoja de Ruta y Estado del Desarrollo — Forja ADE
+# Roadmap & Development Status — Forja ADE
 
-Este documento registra el progreso por fases de **Forja ADE** (*Agentic Development Environment*).
+This document tracks the phase-by-phase progress of **Forja ADE** (*Agentic Development Environment*).
 
-## Resumen de Fases
+## Phase Summary
 
-| Fase | Alcance principal | Estado |
+| Phase | Main Scope | Status |
 | :--- | :--- | :--- |
-| **Fase 1** | Núcleo del workspace, almacenamiento SQLite, Tiling Grid, PTY, `mprocs` y Miller Columns | Completada |
-| **Fase 2** | Agentes, Chat planificador, Editor de código (`tree-sitter`), Markdown, Diff, UX e i18n | Completada |
-| **Fase 3** | Servidor/puente MCP, cliente REST/HTTP, panel Chromium CDP y cliente Git visual | Completada |
-| **Fase 4** | Gestor Docker, cliente SQLite, simuladores móviles iOS/Android y visor Media/PDF | Completada |
-| **Fase 5** | Paleta de comandos, Quick Open, mejoras de explorador/terminal, empaquetado y pulido | En progreso |
-| **Fase 6** | Pipelines CI/CD en `.github/workflows/`, builds y releases automatizados | Pendiente |
+| **Phase 1** | Workspace core, SQLite storage, Tiling Grid, PTY, `mprocs`, and Miller Columns | Completed |
+| **Phase 2** | Agents, planner Chat, Code Editor (`tree-sitter`), Markdown, Diff, UX, and i18n | Completed |
+| **Phase 3** | MCP server/bridge, REST/HTTP client, Chromium CDP panel, and visual Git client | Completed |
+| **Phase 4** | Docker manager, SQLite client, iOS/Android mobile simulators, and Media/PDF viewer | Completed |
+| **Phase 5** | Command Palette, Quick Open, file explorer/terminal improvements, packaging, and polish | In Progress |
+| **Phase 6** | CI/CD pipelines in `.github/workflows/`, automated builds, and releases | Pending |
 
 ---
 
-## Fase 1 — Completada
+## Phase 1 — Completed
 
-- Workspace Cargo de 6 crates (`forja-core`, `forja-storage`, `forja-agents`, `forja-tools`, `forja-mcp`, `forja-ui`), configuración `.forja/workspace.json` + `.forja/workspace.local.json`, asignador dinámico de puertos y gestión de `git worktrees` (`forja-core`).
-- Persistencia SQLite multiplataforma con `directories` y migraciones `sqlx` (`forja-storage`).
-- Interfaz *Tiling Grid* persistente con pestañas por celda y ventanas desacoplables (`forja-ui`).
-- Terminal PTY nativa (`portable-pty`) y orquestador de procesos estilo `mprocs` (`forja-tools`).
-- Navegador de archivos estilo Miller Columns con scroll horizontal, auto-scroll y Drag & Drop hacia Terminal, celdas y Chat.
+- 6-crate Cargo workspace (`forja-core`, `forja-storage`, `forja-agents`, `forja-tools`, `forja-mcp`, `forja-ui`), `.forja/workspace.json` + `.forja/workspace.local.json` configuration, dynamic port allocator, and `git worktrees` management (`forja-core`).
+- Cross-platform SQLite persistence using `directories` and `sqlx` migrations (`forja-storage`).
+- Persistent *Tiling Grid* UI with per-cell tabs and detachable windows (`forja-ui`).
+- Native PTY terminal (`portable-pty`) and `mprocs`-style process orchestrator (`forja-tools`).
+- Miller Columns file browser with horizontal scrolling, auto-scroll, and Drag & Drop to Terminal, cells, and Chat.
 
-## Fase 2 — Completada
+## Phase 2 — Completed
 
-- **Parte 2.1:** Motor de permisos/sandboxing (`PermissionEvaluator`), `AgentProvider`, `CliAgentAdapter`, `OrchestratorDispatcher` y persistencia de sesiones/mensajes de chat.
-- **Parte 2.2:** Interfaz interactiva de **Chat Agéntico y Planificador** (`PlanFirst`/`Direct`, selector de proveedor, streaming en vivo, tarjetas de aprobación de permisos y ramificación de sesiones).
-- **Parte 2.3:** **Editor de código estilo Sublime Text** (`tree-sitter`, números de línea, minimapa interactivo, *Go to Line* `Cmd/Ctrl+G`, *Find & Replace* `Cmd/Ctrl+F` y guardado explícito `Cmd/Ctrl+S`).
-- **Parte 2.4:** **Editor/lector Markdown estilo StackEdit** (barra de formato, modos `Raw` / `Split` / `Preview`, *scroll sync*) y **comparador visual de diffs** (*Inline* y *Side-by-Side*).
-- **Pulido de UX e Internacionalización:** menús nativos del sistema (`Forja ADE` / `Ventana` con selector de apariencia `Sistema`/`Claro`/`Oscuro` y detección automática del tema del SO / `Tools`), localización automática en inglés/español (`i18n` con `sys-locale`), reordenamiento y arrastre de pestañas intra-grid y entre ventanas, divisores redimensionables y atajos `Cmd/Ctrl+W` y `Cmd/Ctrl+Q`.
+- **Part 2.1:** Permissions/sandboxing engine (`PermissionEvaluator`), `AgentProvider`, `CliAgentAdapter`, `OrchestratorDispatcher`, and persistence for chat sessions/messages.
+- **Part 2.2:** Interactive **Agentic Chat & Planner** UI (`PlanFirst`/`Direct`, provider selector, live streaming, permission approval cards, and session branching).
+- **Part 2.3:** **Sublime Text-style code editor** (`tree-sitter`, line numbers, interactive minimap, *Go to Line* `Cmd/Ctrl+G`, *Find & Replace* `Cmd/Ctrl+F`, and explicit save `Cmd/Ctrl+S`).
+- **Part 2.4:** **StackEdit-style Markdown editor/reader** (formatting toolbar, `Raw` / `Split` / `Preview` modes, *scroll sync*) and **visual diff viewer** (*Inline* and *Side-by-Side*).
+- **UX & Internationalization Polish:** native system menus (`Forja ADE` / `Window` with `System`/`Light`/`Dark` appearance selector and automatic OS theme detection / `Tools`), automatic English/Spanish localization (`i18n` with `sys-locale`), intra-grid and cross-window tab reordering and dragging, resizable dividers, and `Cmd/Ctrl+W` / `Cmd/Ctrl+Q` shortcuts.
 
-## Fase 3 — Completada
+## Phase 3 — Completed
 
-- **Parte 3.1:** Servidor MCP interno (`forja-mcp`) con protocolo JSON-RPC 2.0, servidor IPC TCP loopback autenticado por token de sesión integrado en `forja-ui` y binario `forja-mcp-bridge` (`stdio` <-> IPC o modo autónomo).
-- **Parte 3.2:** **Cliente REST/HTTP nativo** (`forja-tools/rest` + `forja-ui/rest`), persistencia SQLite de peticiones guardadas (`rest_requests`) y preferencia de apariencia (`app_settings`), más herramienta MCP `http_request`.
-- **Parte 3.3:** **Panel de control / red / consola Chromium CDP** (`forja-tools/cdp` + `forja-ui/cdp`) con detección/lanzamiento de navegador, WebSocket CDP en vivo (`Page`, `Runtime`, `Network`, `Log`), evaluador JS y herramientas MCP (`cdp_status`, `cdp_console_logs`, `cdp_network_requests`).
-- **Parte 3.4:** **Cliente Git visual de 3 paneles con Squash & Merge** (`forja-tools/git` + `forja-ui/git`), staging/unstaging, diff unificado, checkout de ramas, commit y herramientas MCP (`git_status`, `git_diff`), además de persistencia de posición/tamaño/monitor de ventanas y poda automática de ventanas desacopladas vacías.
+- **Part 3.1:** Built-in MCP server (`forja-mcp`) with JSON-RPC 2.0 protocol, session-token-authenticated loopback TCP IPC server embedded in `forja-ui`, and `forja-mcp-bridge` binary (`stdio` <-> IPC or standalone mode).
+- **Part 3.2:** **Native REST/HTTP Client** (`forja-tools/rest` + `forja-ui/rest`), SQLite persistence for saved requests (`rest_requests`) and appearance preferences (`app_settings`), plus the `http_request` MCP tool.
+- **Part 3.3:** **Chromium CDP control / network / console panel** (`forja-tools/cdp` + `forja-ui/cdp`) with browser detection/launch, live CDP WebSocket (`Page`, `Runtime`, `Network`, `Log`), JS evaluator, and MCP tools (`cdp_status`, `cdp_console_logs`, `cdp_network_requests`).
+- **Part 3.4:** **3-pane visual Git client with Squash & Merge** (`forja-tools/git` + `forja-ui/git`), staging/unstaging, unified diff, branch checkout, commit, and MCP tools (`git_status`, `git_diff`), plus persisted window position/size/display and automatic pruning of empty detached windows.
 
-## Fase 4 — Completada
+## Phase 4 — Completed
 
-- **Parte 4.1:** **Gestor de contenedores e imágenes Docker** (`forja-tools/docker` + `forja-ui/docker`) con listado de contenedores e imágenes, acciones `start`/`stop`/`restart`, visor de logs y herramientas MCP (`docker_list`, `docker_logs`).
-- **Parte 4.2:** **Cliente de base de datos SQLite** (`forja-tools/database` + `forja-ui/database`): explorador de tablas/vistas, editor SQL, cuadrícula de resultados, modo solo lectura por defecto (escritura opt-in) y herramientas MCP de solo lectura (`db_list_tables`, `db_query`).
-- **Parte 4.3:** **Panel de simuladores/emuladores móviles (iOS & Android)** (`forja-tools/mobile` + `forja-ui/mobile`): detección de simuladores `xcrun simctl` y AVDs/dispositivos `adb`/`emulator`, arranque/apagado, captura de pantalla, visor de logs y herramientas MCP (`mobile_list_devices`, `mobile_logs`).
-- **Parte 4.4:** **Visor nativo Media/PDF** (`forja-tools/media` + `forja-ui/media`): previsualización de imágenes (`png`, `jpg`, `webp`, `svg`, `gif`, `bmp`) y renderizado paginado de PDF (`pdftoppm` / `sips`), controles de zoom y apertura directa desde Miller Columns.
+- **Part 4.1:** **Docker container and image manager** (`forja-tools/docker` + `forja-ui/docker`) with container/image listing, `start`/`stop`/`restart` actions, log viewer, and MCP tools (`docker_list`, `docker_logs`).
+- **Part 4.2:** **SQLite database client** (`forja-tools/database` + `forja-ui/database`): table/view explorer, SQL editor, results grid, read-only mode by default (opt-in write), and read-only MCP tools (`db_list_tables`, `db_query`).
+- **Part 4.3:** **Mobile simulators/emulators panel (iOS & Android)** (`forja-tools/mobile` + `forja-ui/mobile`): detection of `xcrun simctl` simulators and `adb`/`emulator` AVDs/devices, boot/shutdown, screenshot capture, log viewer, and MCP tools (`mobile_list_devices`, `mobile_logs`).
+- **Part 4.4:** **Native Media/PDF viewer** (`forja-tools/media` + `forja-ui/media`): image preview (`png`, `jpg`, `webp`, `svg`, `gif`, `bmp`) and paginated PDF rendering (`pdftoppm` / `sips`), zoom controls, and direct opening from Miller Columns.
 
-## Fase 5 — En progreso
+## Phase 5 — In Progress
 
-- **Parte 5.1 (Completada):** **Paleta de comandos (`Cmd/Ctrl+K`) y Quick Open de archivos (`Cmd/Ctrl+P`)** (`forja-tools/files` + `forja-ui/palette`) con búsqueda *fuzzy* ordenada por relevancia, ejecución directa de herramientas/temas/layout y apertura inmediata en el grid activo.
-- **Mejoras recientes en UI, Terminal y Explorador:** modos de vista del explorador de archivos (`FileManagerViewMode`), directorio de trabajo (`cwd`) por pestaña de terminal y vista estilizada ANSI (`StyledTerminalView`).
-- **Pendiente — Partes 5.2–5.3:** Empaquetado/distribución multiplataforma y pulido final (PostgreSQL/MySQL quedan como ampliación futura del cliente de base de datos).
+- **Part 5.1 (Completed):** **Command Palette (`Cmd/Ctrl+K`) and File Quick Open (`Cmd/Ctrl+P`)** (`forja-tools/files` + `forja-ui/palette`) with relevance-ranked *fuzzy* search, direct execution of tools/themes/layouts, and instant opening in the active grid.
+- **Recent UI, Terminal & Explorer Improvements:** file explorer view modes (`FileManagerViewMode`), per-tab terminal working directory (`cwd`), and styled ANSI terminal view (`StyledTerminalView`).
+- **Pending — Parts 5.2–5.3:** Cross-platform packaging/distribution and final polish (PostgreSQL/MySQL remain as future extensions for the database client).
 
-## Fase 6 — Pendiente
+## Phase 6 — Pending
 
-- Implementación de pipelines CI/CD en `.github/workflows/` (bajo la política de CI/CD diferido durante las Fases 1 a 5).
-- Automatización de builds multiplataforma y publicación de releases.
+- Implementation of CI/CD pipelines in `.github/workflows/` (under the deferred CI/CD policy during Phases 1 through 5).
+- Automated cross-platform builds and release publishing.

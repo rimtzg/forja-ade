@@ -1,113 +1,113 @@
 # Forja ADE (Agentic Development Environment)
 
-**Forja ADE** es un entorno de desarrollo agéntico (*Agentic Development Environment*) de código abierto y multiplataforma, implementado nativamente en **Rust** con interfaz gráfica acelerada por GPU sobre **GPUI** (`gpui-kit 1.0`).
+**Forja ADE** is an open-source, cross-platform Agentic Development Environment built natively in **Rust** with a GPU-accelerated graphical interface powered by **GPUI** (`gpui-kit 1.0`).
 
-Combina en una sola aplicación nativa la gestión de workspaces y *git worktrees*, terminal PTY, orquestación de agentes de IA con control de permisos, servidor MCP integrado y herramientas visuales de desarrollo (editor de código, Markdown, Diff, REST, Chromium CDP, Git, Docker, SQLite, simuladores móviles y visor multimedia/PDF).
-
----
-
-## Características principales
-
-- **Interfaz *Tiling Grid* y multi-ventana:** columnas y celdas redimensionables con pestañas reordenables, ventanas desacoplables con persistencia de posición/tamaño/monitor y selector de workspace inicial.
-- **Chat agéntico y orquestador:** modos `PlanFirst` / `Direct`, streaming en vivo, tarjetas de aprobación de permisos (`PermissionEvaluator`), ramificación de sesiones y adaptadores CLI paralelos.
-- **Servidor y puente MCP (`forja-mcp`):** servidor JSON-RPC 2.0 interno con IPC TCP loopback autenticado por token de sesión y binario `forja-mcp-bridge` para clientes `stdio`.
-- **Editor de código, Markdown y Diff:**
-  - Editor con resaltado `tree-sitter`, minimapa interactivo, *Go to Line* (`Cmd/Ctrl+G`), *Find & Replace* (`Cmd/Ctrl+F`) y guardado (`Cmd/Ctrl+S`).
-  - Editor/visor Markdown con modos `Raw`, `Split` y `Preview` con *scroll sync*.
-  - Comparador visual de diffs (*Inline* y *Side-by-Side*).
-- **Terminal PTY y procesos:** terminal nativa (`portable-pty`) con soporte ANSI estilizado, `cwd` por pestaña y orquestador de procesos estilo `mprocs`.
-- **Explorador de archivos:** vista Miller Columns y modos de vista configurables, con Drag & Drop hacia Terminal, celdas y Chat.
-- **Herramientas de desarrollo integradas:**
-  - **Cliente REST/HTTP** con historial persistente en SQLite.
-  - **Panel Chromium CDP** (consola, red, evaluador JS y control de página).
-  - **Cliente Git visual de 3 paneles** con staging, diff, checkout, commit y *Squash & Merge*.
-  - **Gestor Docker** (contenedores, imágenes, acciones y logs).
-  - **Cliente SQLite** (explorador de esquema, editor SQL y cuadrícula de resultados, solo lectura por defecto).
-  - **Simuladores móviles** iOS (`xcrun simctl`) y Android (`adb`/`emulator`) con captura de pantalla y logs.
-  - **Visor nativo Media/PDF** con zoom y paginación.
-- **Productividad e internacionalización:** Paleta de comandos (`Cmd/Ctrl+K`), Quick Open (`Cmd/Ctrl+P`), localización automática en español e inglés (`i18n`) y apariencia `Sistema` / `Claro` / `Oscuro`.
+It combines workspace and *git worktree* management, a PTY terminal, AI agent orchestration with permission controls, a built-in MCP server, and visual developer tools (code editor, Markdown, Diff, REST, Chromium CDP, Git, Docker, SQLite, mobile simulators, and a media/PDF viewer) in a single native application.
 
 ---
 
-## Arquitectura del Workspace
+## Key Features
+
+- **Tiling Grid & Multi-Window UI:** resizable columns and cells with reorderable tabs, detachable windows with persisted position/size/display, and an initial workspace picker.
+- **Agentic Chat & Orchestrator:** `PlanFirst` / `Direct` modes, live streaming, permission approval cards (`PermissionEvaluator`), session branching, and parallel CLI adapters.
+- **MCP Server & Bridge (`forja-mcp`):** built-in JSON-RPC 2.0 server with session-token-authenticated loopback TCP IPC and a `forja-mcp-bridge` binary for `stdio` clients.
+- **Code, Markdown & Diff Editors:**
+  - Code editor with `tree-sitter` syntax highlighting, interactive minimap, *Go to Line* (`Cmd/Ctrl+G`), *Find & Replace* (`Cmd/Ctrl+F`), and explicit save (`Cmd/Ctrl+S`).
+  - Markdown editor/viewer with `Raw`, `Split`, and `Preview` modes with *scroll sync*.
+  - Visual diff viewer (*Inline* and *Side-by-Side*).
+- **PTY Terminal & Process Runner:** native terminal (`portable-pty`) with styled ANSI support, per-tab `cwd`, and an `mprocs`-style process orchestrator.
+- **File Explorer:** Miller Columns view and configurable view modes, with Drag & Drop to Terminal, cells, and Chat.
+- **Built-in Developer Tools:**
+  - **REST/HTTP Client** with persistent SQLite history.
+  - **Chromium CDP Panel** (console, network, JS evaluator, and page control).
+  - **3-Pane Visual Git Client** with staging, diff, checkout, commit, and *Squash & Merge*.
+  - **Docker Manager** (containers, images, actions, and logs).
+  - **SQLite Client** (schema explorer, SQL editor, and results grid, read-only by default).
+  - **Mobile Simulators** for iOS (`xcrun simctl`) and Android (`adb`/`emulator`) with screenshot capture and logs.
+  - **Native Media/PDF Viewer** with zoom and pagination.
+- **Productivity & Internationalization:** Command Palette (`Cmd/Ctrl+K`), Quick Open (`Cmd/Ctrl+P`), automatic English and Spanish localization (`i18n`), and `System` / `Light` / `Dark` appearance.
+
+---
+
+## Workspace Architecture
 
 ```text
 forja-ade/
 ├── Cargo.toml
 └── crates/
-    ├── forja-core/      # Layout Tiling Grid, i18n, configuración JSON, puertos, git worktrees y permisos
-    ├── forja-storage/   # Persistencia SQLite (migraciones, workspaces, chat, worktrees, REST, ajustes)
-    ├── forja-agents/    # Trait AgentProvider, CliAgentAdapter y OrchestratorDispatcher paralelo
-    ├── forja-tools/     # Terminal PTY, mprocs, explorador, REST, CDP, Git, Docker, BD, móvil y media
-    ├── forja-mcp/       # Servidor MCP interno (JSON-RPC 2.0), IPC autenticado y binario forja-mcp-bridge
-    └── forja-ui/        # Aplicación de escritorio GPUI + gpui-kit (binario Forja-ADE)
+    ├── forja-core/      # Tiling Grid layout, i18n, JSON config, ports, git worktrees, and permissions
+    ├── forja-storage/   # SQLite persistence (migrations, workspaces, chat, worktrees, REST, settings)
+    ├── forja-agents/    # AgentProvider trait, CliAgentAdapter, and parallel OrchestratorDispatcher
+    ├── forja-tools/     # PTY terminal, mprocs, file explorer, REST, CDP, Git, Docker, DB, mobile, and media
+    ├── forja-mcp/       # Built-in MCP server (JSON-RPC 2.0), authenticated IPC, and forja-mcp-bridge binary
+    └── forja-ui/        # GPUI + gpui-kit desktop application (Forja-ADE binary)
 ```
 
 ---
 
-## Requisitos
+## Requirements
 
-### Compilación y desarrollo
+### Build & Development
 
-- **Rust:** toolchain estable con soporte para **edition `2024`**.
-- **Cargo Nextest:** requerido para ejecutar la suite de pruebas (`cargo install cargo-nextest`).
-- **Dependencias nativas del sistema:** herramientas estándar de compilación C/C++ y librerías gráficas requeridas por GPUI en tu plataforma (Xcode Command Line Tools en macOS; toolchain de desarrollo gráfico/Wayland/X11 en Linux; MSVC Build Tools en Windows).
+- **Rust:** stable toolchain with **edition `2024`** support.
+- **Cargo Nextest:** required to run the test suite (`cargo install cargo-nextest`).
+- **Native system dependencies:** standard C/C++ build tools and graphics libraries required by GPUI on your platform (Xcode Command Line Tools on macOS; graphics/Wayland/X11 development toolchain on Linux; MSVC Build Tools on Windows).
 
-### Herramientas opcionales en tiempo de ejecución
+### Optional Runtime Tools
 
-Algunas pestañas e integraciones delegan en utilidades instaladas en el sistema:
+Some tabs and integrations delegate to system-installed utilities:
 
-- **Git:** `git` en `PATH` para operaciones y flujos con *worktrees*.
-- **Docker:** daemon y CLI `docker` para el gestor de contenedores e imágenes.
-- **Chromium CDP:** Google Chrome o Chromium para depuración vía Chrome DevTools Protocol.
-- **Móvil:** `xcrun simctl` (Xcode en macOS) para iOS; `adb` y `emulator` (Android SDK) para Android.
-- **PDF:** `pdftoppm` (Poppler) o `sips` (macOS) para renderizado paginado de archivos PDF.
+- **Git:** `git` in `PATH` for Git operations and *worktree* workflows.
+- **Docker:** `docker` daemon and CLI for the container and image manager.
+- **Chromium CDP:** Google Chrome or Chromium for debugging via the Chrome DevTools Protocol.
+- **Mobile:** `xcrun simctl` (Xcode on macOS) for iOS; `adb` and `emulator` (Android SDK) for Android.
+- **PDF:** `pdftoppm` (Poppler) or `sips` (macOS) for paginated PDF rendering.
 
 ---
 
-## Cómo compilar, probar y ejecutar
+## Building, Testing, and Running
 
-1. **Clonar el repositorio:**
+1. **Clone the repository:**
    ```bash
    git clone https://github.com/rimtzg/forja-ade.git
    cd forja-ade
    ```
 
-2. **Verificar compilación del workspace:**
+2. **Check workspace compilation:**
    ```bash
    cargo check --workspace
    ```
 
-3. **Ejecutar todas las pruebas:**
+3. **Run all tests:**
    ```bash
    cargo nextest run --workspace
    ```
 
-4. **Compilar todos los crates (o el binario en modo release):**
+4. **Build all crates (or the release binary):**
    ```bash
    cargo build --workspace
    cargo build --release -p forja-ui
    ```
 
-5. **Ejecutar la aplicación de escritorio (`Forja-ADE`):**
+5. **Run the desktop application (`Forja-ADE`):**
    ```bash
    cargo run -p forja-ui
    ```
 
-6. **Probar el puente MCP por `stdio`:**
+6. **Test the MCP `stdio` bridge:**
    ```bash
    printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | cargo run -p forja-mcp --bin forja-mcp-bridge
    ```
 
 ---
 
-## Estado del proyecto y documentación
+## Project Status & Documentation
 
-- **Hoja de ruta y progreso por fases:** consulta [`ROADMAP.md`](./ROADMAP.md).
-- **Guía de arquitectura y convenciones para contribuidores/agentes:** consulta [`AGENTS.md`](./AGENTS.md).
+- **Roadmap and phase progress:** see [`ROADMAP.md`](./ROADMAP.md).
+- **Architecture and contributor/agent conventions:** see [`AGENTS.md`](./AGENTS.md).
 
 ---
 
-## Licencia
+## License
 
-Distribuido bajo licencia dual **MIT OR Apache-2.0** (ver [`Cargo.toml`](./Cargo.toml) y [`LICENSE`](./LICENSE)).
+Dual-licensed under **MIT OR Apache-2.0** (see [`Cargo.toml`](./Cargo.toml) and [`LICENSE`](./LICENSE)).

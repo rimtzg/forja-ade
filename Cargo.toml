@@ -32,20 +32,7 @@ sys-locale = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
-gpui-kit = { version = "1.0", features = [
-    "tree-sitter-rust",
-    "tree-sitter-toml",
-    "tree-sitter-markdown",
-    "tree-sitter-javascript",
-    "tree-sitter-typescript",
-    "tree-sitter-python",
-    "tree-sitter-sql",
-    "tree-sitter-bash",
-    "tree-sitter-yaml",
-    "tree-sitter-html",
-    "tree-sitter-css",
-    "tree-sitter-diff",
-] }
+gpui-kit = { version = "1.0", features = ["tree-sitter-languages"] }
 tempfile = "3"
 
 forja-core = { path = "crates/forja-core" }

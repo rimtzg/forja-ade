@@ -9,6 +9,7 @@ pub enum DiffViewMode {
     Split,
 }
 
+#[allow(dead_code)]
 impl DiffViewMode {
     pub fn next(self) -> Self {
         match self {
@@ -166,6 +167,7 @@ pub fn to_split_rows(lines: &[DiffLine]) -> Vec<SplitDiffRow> {
 }
 
 /// Devuelve `(líneas_añadidas, líneas_eliminadas)`.
+#[allow(dead_code)]
 pub fn diff_stats(lines: &[DiffLine]) -> (usize, usize) {
     let added = lines
         .iter()
