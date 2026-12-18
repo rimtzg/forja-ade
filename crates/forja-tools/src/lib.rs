@@ -17,7 +17,9 @@ pub use cdp::{
 pub use database::{DbQueryResult, DbTable, is_read_only_sql, list_tables, run_query};
 pub use docker::{
     DockerContainer, DockerImage, DockerSnapshot, container_action, container_logs,
-    inspect_docker, parse_containers_ndjson, parse_images_ndjson,
+    forja_container_name, inspect_docker, list_docker_networks, list_docker_volumes,
+    parse_containers_ndjson, parse_images_ndjson, run_configured_service,
+    stop_and_remove_container, stop_containers_sync, start_docker_daemon,
 };
 pub use files::{
     FileEntry, FileTreeRow, MillerColumn, build_miller_columns, build_miller_columns_with_options,
@@ -27,9 +29,10 @@ pub use files::{
     to_virtual_miller_path,
 };
 pub use git::{
-    GitBranchEntry, GitCommitEntry, GitFileChange, GitRepoSnapshot, checkout_branch,
-    commit_file_diff, commit_files, commit_staged, create_branch, file_diff, inspect_repo,
-    pull_repo, push_repo, squash_and_merge, stage_all, stage_file, unstage_file,
+    GitBranchEntry, GitCommitEntry, GitFileChange, GitRepoSnapshot, checkout_branch, clone_repo,
+    commit_file_diff, commit_files, commit_staged, create_branch, derive_repo_name_from_url,
+    file_diff, init_repo, inspect_repo, open_existing_repo, pull_repo, push_repo,
+    squash_and_merge, stage_all, stage_file, unstage_file,
 };
 pub use media::{
     MediaKind, MediaMetadata, classify_media_path, estimate_pdf_pages, format_byte_size,

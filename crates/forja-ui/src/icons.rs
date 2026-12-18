@@ -40,6 +40,7 @@ pub const ICON_LINK_VARIANT: &str = "icons/mdi/link-variant.svg";
 pub const ICON_FILE_IMAGE: &str = "icons/mdi/file-image.svg";
 pub const ICON_VIEW_SPLIT_VERTICAL: &str = "icons/mdi/view-split-vertical.svg";
 pub const ICON_EYE_OUTLINE: &str = "icons/mdi/eye-outline.svg";
+pub const ICON_FILE_DOCUMENT_OUTLINE: &str = "icons/mdi/file-document-outline.svg";
 
 const MDI_ICONS: &[(&str, &[u8])] = &[
     (
@@ -214,6 +215,10 @@ const MDI_ICONS: &[(&str, &[u8])] = &[
         ICON_EYE_OUTLINE,
         include_bytes!("../assets/icons/mdi/eye-outline.svg"),
     ),
+    (
+        ICON_FILE_DOCUMENT_OUTLINE,
+        include_bytes!("../assets/icons/mdi/file-document-outline.svg"),
+    ),
 ];
 
 /// Fuente de assets de Forja ADE que combina los SVG MDI embebidos con los de `gpui_kit::assets::Assets`.
@@ -338,6 +343,7 @@ mod tests {
             ICON_FILE_IMAGE,
             ICON_VIEW_SPLIT_VERTICAL,
             ICON_EYE_OUTLINE,
+            ICON_FILE_DOCUMENT_OUTLINE,
         ] {
             let bytes = ForjaAssets
                 .load(path)

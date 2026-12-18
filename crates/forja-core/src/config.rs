@@ -42,9 +42,19 @@ pub struct DockerServiceConfig {
     pub id: String,
     pub image: String,
     #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default)]
     pub environment: HashMap<String, String>,
     #[serde(default)]
     pub ports: Vec<String>,
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub restart_policy: Option<String>,
+    #[serde(default)]
+    pub extra_args: Option<String>,
     #[serde(default)]
     pub healthcheck: Option<HealthcheckConfig>,
     #[serde(default)]

@@ -271,6 +271,26 @@ impl WorkspaceLayout {
         Err(ForjaError::LayoutNodeNotFound(cell_id))
     }
 
+    /// Si `tab` es una herramienta singleton y ya está abierta en alguna celda o ventana,
+    /// la activa y devuelve `(window_id, cell_id, tab_index)`.
+    pub fn focus_existing_singleton(&mut self, tab: &ToolTab) -> Option<(Uuid, Uuid, usize)> {
+        if !tab.is_singleton() {
+            return None;
+        }
+        for window in self.windows_mut() {
+            let window_id = window.id;
+            for col in &mut window.columns {
+                for cell in &mut col.cells {
+                    if let Some(tab_idx) = cell.tabs.iter().position(|t| t.matches_singleton(tab)) {
+                        cell.active_tab_index = tab_idx;
+                        return Some((window_id, cell.id, tab_idx));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Cierra la pestaña indicada. Si la celda queda vacía y no es la última de `main_window`, la colapsa.
     pub fn close_tab(&mut self, cell_id: Uuid, index: usize) -> Result<()> {
         let total_main_cells: usize = self.main_window.columns.iter().map(|c| c.cells.len()).sum();
@@ -570,6 +590,27 @@ impl WorkspaceLayout {
                         return Ok(true);
                     }
                     return Ok(false);
+                }
+            }
+        }
+        Err(ForjaError::LayoutNodeNotFound(cell_id))
+    }
+
+    /// Contrae todas las carpetas expandidas en la vista de árbol de una pestaña `ToolTab::FileManager`.
+    pub fn collapse_all_file_manager_dirs(
+        &mut self,
+        cell_id: Uuid,
+        tab_index: usize,
+    ) -> Result<()> {
+        for window in self.windows_mut() {
+            for col in &mut window.columns {
+                if let Some(cell) = col.cells.iter_mut().find(|c| c.id == cell_id) {
+                    if let Some(ToolTab::FileManager { expanded_dirs, .. }) =
+                        cell.tabs.get_mut(tab_index)
+                    {
+                        expanded_dirs.clear();
+                    }
+                    return Ok(());
                 }
             }
         }
@@ -1710,6 +1751,24 @@ impl ToolTab {
         }
     }
 
+    /// Indica si la herramienta solo debe tener una instancia abierta en el workspace.
+    pub fn is_singleton(&self) -> bool {
+        matches!(
+            self,
+            Self::ProcessOrchestrator { .. } | Self::GitVisual { .. } | Self::DockerManager
+        )
+    }
+
+    /// Indica si dos pestañas representan la misma herramienta singleton (ignorando sus parámetros).
+    pub fn matches_singleton(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::ProcessOrchestrator { .. }, Self::ProcessOrchestrator { .. })
+                | (Self::GitVisual { .. }, Self::GitVisual { .. })
+                | (Self::DockerManager, Self::DockerManager)
+        )
+    }
+
     pub fn display_title(&self) -> String {
         match self {
             Self::Chat { .. } => "Chat".into(),
@@ -2179,6 +2238,55 @@ mod tests {
     }
 
     #[test]
+    fn collapses_all_file_manager_expanded_dirs() {
+        let mut layout = WorkspaceLayout::default_for_workspace("test", ".");
+        let cell_id = layout.main_window.columns[0].cells[0].id;
+        layout
+            .add_tab(
+                cell_id,
+                ToolTab::FileManager {
+                    current_path: "crates".into(),
+                    view_mode: FileManagerViewMode::Tree,
+                    expanded_dirs: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        layout
+            .toggle_file_manager_expanded_dir(cell_id, 0, "/tmp/src".into())
+            .unwrap();
+        layout
+            .toggle_file_manager_expanded_dir(cell_id, 0, "/tmp/src/nested".into())
+            .unwrap();
+        layout
+            .toggle_file_manager_expanded_dir(cell_id, 1, "/tmp/crates".into())
+            .unwrap();
+
+        layout.collapse_all_file_manager_dirs(cell_id, 0).unwrap();
+
+        let tabs = &layout.main_window.columns[0].cells[0].tabs;
+        assert_eq!(
+            tabs[0],
+            ToolTab::FileManager {
+                current_path: ".".into(),
+                view_mode: FileManagerViewMode::Columns,
+                expanded_dirs: Vec::new(),
+            }
+        );
+        assert_eq!(
+            tabs[1],
+            ToolTab::FileManager {
+                current_path: "crates".into(),
+                view_mode: FileManagerViewMode::Tree,
+                expanded_dirs: vec!["/tmp/crates".into()],
+            }
+        );
+
+        let err = layout.collapse_all_file_manager_dirs(Uuid::new_v4(), 0);
+        assert!(matches!(err, Err(ForjaError::LayoutNodeNotFound(_))));
+    }
+
+    #[test]
     fn persists_terminal_cwd_and_supports_legacy_json() {
         let pty_id = Uuid::new_v4();
         let legacy_json = format!(
@@ -2447,5 +2555,139 @@ mod tests {
         assert_eq!(files, vec!["README.md".to_string()]);
         assert_eq!(active_idx, 0);
         assert_eq!(mode, MarkdownViewMode::Raw);
+    }
+
+    #[test]
+    fn singleton_helpers_identify_single_instance_tools() {
+        let proc_a = ToolTab::ProcessOrchestrator {
+            workspace_id: "ws-a".into(),
+        };
+        let proc_b = ToolTab::ProcessOrchestrator {
+            workspace_id: "ws-b".into(),
+        };
+        let git_a = ToolTab::GitVisual {
+            repository_id: "repo-a".into(),
+        };
+        let git_b = ToolTab::GitVisual {
+            repository_id: "repo-b".into(),
+        };
+        let docker = ToolTab::DockerManager;
+        let terminal = ToolTab::Terminal {
+            pty_id: Uuid::new_v4(),
+            title: "zsh".into(),
+            cwd: None,
+        };
+        let chat = ToolTab::Chat {
+            session_id: Uuid::new_v4(),
+        };
+        let files = ToolTab::FileManager {
+            current_path: ".".into(),
+            view_mode: FileManagerViewMode::Columns,
+            expanded_dirs: Vec::new(),
+        };
+        let rest = ToolTab::RestClient {
+            active_collection_id: None,
+        };
+
+        assert!(proc_a.is_singleton());
+        assert!(git_a.is_singleton());
+        assert!(docker.is_singleton());
+        assert!(!terminal.is_singleton());
+        assert!(!chat.is_singleton());
+        assert!(!files.is_singleton());
+        assert!(!rest.is_singleton());
+
+        assert!(proc_a.matches_singleton(&proc_b));
+        assert!(git_a.matches_singleton(&git_b));
+        assert!(docker.matches_singleton(&ToolTab::DockerManager));
+        assert!(!proc_a.matches_singleton(&git_a));
+        assert!(!git_a.matches_singleton(&docker));
+        assert!(!terminal.matches_singleton(&terminal));
+    }
+
+    #[test]
+    fn focus_existing_singleton_activates_in_main_and_detached_windows() {
+        let mut layout = WorkspaceLayout::default_for_workspace("forja", ".");
+        let main_win_id = layout.main_window.id;
+        let col0 = layout.main_window.columns[0].id;
+        let cell0 = layout.main_window.columns[0].cells[0].id;
+
+        // No singleton open initially
+        assert_eq!(
+            layout.focus_existing_singleton(&ToolTab::DockerManager),
+            None
+        );
+
+        // Add DockerManager and RestClient to a second column, leaving RestClient active
+        let col1 = layout.split_column(col0, ToolTab::DockerManager).unwrap();
+        let cell1 = layout.main_window.columns[1].cells[0].id;
+        layout
+            .add_tab(
+                cell1,
+                ToolTab::RestClient {
+                    active_collection_id: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(layout.main_window.columns[1].cells[0].active_tab_index, 1);
+
+        let found = layout.focus_existing_singleton(&ToolTab::DockerManager);
+        assert_eq!(found, Some((main_win_id, cell1, 0)));
+        assert_eq!(layout.main_window.columns[1].cells[0].active_tab_index, 0);
+
+        // Add ProcessOrchestrator in cell0 and detach a window containing GitVisual
+        let proc_idx = layout
+            .add_tab(
+                cell0,
+                ToolTab::ProcessOrchestrator {
+                    workspace_id: "ws-1".into(),
+                },
+            )
+            .unwrap();
+        layout.select_tab(cell0, 0).unwrap();
+        let found_proc = layout.focus_existing_singleton(&ToolTab::ProcessOrchestrator {
+            workspace_id: "ws-other".into(),
+        });
+        assert_eq!(found_proc, Some((main_win_id, cell0, proc_idx)));
+        assert_eq!(
+            layout.main_window.columns[0].cells[0].active_tab_index,
+            proc_idx
+        );
+
+        // Detached window with GitVisual (inactive behind a Terminal tab)
+        let _col2 = layout
+            .split_column(
+                col1,
+                ToolTab::GitVisual {
+                    repository_id: "repo-1".into(),
+                },
+            )
+            .unwrap();
+        let cell2 = layout.main_window.columns[2].cells[0].id;
+        let detached_id = layout.detach_tab(cell2, 0).unwrap();
+        let detached_cell_id = layout.detached_windows[0].columns[0].cells[0].id;
+        layout
+            .add_tab(
+                detached_cell_id,
+                ToolTab::Terminal {
+                    pty_id: Uuid::new_v4(),
+                    title: "zsh".into(),
+                    cwd: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            layout.detached_windows[0].columns[0].cells[0].active_tab_index,
+            1
+        );
+
+        let found_git = layout.focus_existing_singleton(&ToolTab::GitVisual {
+            repository_id: "repo-2".into(),
+        });
+        assert_eq!(found_git, Some((detached_id, detached_cell_id, 0)));
+        assert_eq!(
+            layout.detached_windows[0].columns[0].cells[0].active_tab_index,
+            0
+        );
     }
 }

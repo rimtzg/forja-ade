@@ -2,14 +2,14 @@ use crate::cdp::{CdpPanelState, CdpPanelTab};
 use crate::chat::ChatHub;
 use crate::database::DatabasePanelState;
 use crate::diff::{DiffLineKind, DiffViewMode, compute_line_diff, to_split_rows};
-use crate::docker::{DockerPanelState, DockerPanelTab};
+use crate::docker::DockerPanelState;
 use crate::editor::{
     CodeEditorBuffer, format_editor_tab_name, is_untitled_path,
 };
 use crate::git::{GitPanelState, UnifiedDiffLineKind, parse_unified_diff};
 use crate::icons::{
-    ICON_CHEVRON_RIGHT, ICON_CODE_TAGS, ICON_CONSOLE, ICON_DOTS_VERTICAL, ICON_EYE_OUTLINE,
-    ICON_FILE_CODE_OUTLINE,
+    ICON_CHEVRON_RIGHT, ICON_CODE_TAGS, ICON_CONSOLE, ICON_DOTS_VERTICAL,
+    ICON_FILE_CODE_OUTLINE, ICON_FILE_DOCUMENT_OUTLINE,
     ICON_FILE_IMAGE, ICON_FILE_MINUS, ICON_FILE_PLUS_OUTLINE, ICON_FILE_TREE,
     ICON_FOLDER_HOME_OUTLINE, ICON_FOLDER_OUTLINE, ICON_FOLDER_PLUS_OUTLINE, ICON_FORMAT_BOLD,
     ICON_FORMAT_ITALIC, ICON_FORMAT_LIST_BULLETED, ICON_FORMAT_LIST_CHECKS,
@@ -19,7 +19,7 @@ use crate::icons::{
     ICON_TABLE, ICON_TRAY_ARROW_DOWN, ICON_TRAY_ARROW_UP, ICON_UNDO, ICON_VIEW_COLUMN_OUTLINE,
     ICON_VIEW_SPLIT_VERTICAL, current_os_icon, git_status_color, git_status_icon_path,
 };
-use crate::markdown::MarkdownBuffer;
+use crate::markdown::{MarkdownBuffer, MarkdownFormatAction, split_markdown_blocks};
 use crate::media::MediaViewerState;
 use crate::mobile::MobilePanelState;
 use crate::palette::{PaletteCommandAction, PaletteMode, PaletteOverlayState};
@@ -30,17 +30,20 @@ use forja_core::{
     MarkdownViewMode, TextKey, ToolTab, WindowBounds as CoreWindowBounds, WindowPlacementState,
     WorkspaceConfig, WorkspaceLayout, t,
 };
-use forja_core::config::{ProcessConfig, RepositoryConfig};
+use forja_core::config::{DockerServiceConfig, ProcessConfig, RepositoryConfig};
 use forja_storage::{SavedRestRequestRecord, Storage};
 use forja_tools::{
     CdpController, HttpMethod, MediaKind, MobilePlatform, ProcessOrchestrator, ProcessStatus,
     PtyManager, RestRequestSpec, boot_device, build_multi_root_file_tree,
     build_multi_root_miller_columns_with_options, capture_device_logs, capture_screenshot,
-    checkout_branch, commit_file_diff, commit_files, commit_staged, container_action,
+    checkout_branch, clone_repo, commit_file_diff, commit_files, commit_staged, container_action,
     container_logs, create_branch, create_directory_in, create_file_in, delete_file,
-    execute_rest_request, file_diff, format_byte_size, inspect_repo, list_tables,
-    open_in_system_viewer, parse_ansi_lines, pull_repo, push_repo, quote_shell_path, run_query,
-    shutdown_device, squash_and_merge, stage_file, to_virtual_miller_path, unstage_file,
+    execute_rest_request, file_diff, forja_container_name, format_byte_size, init_repo,
+    inspect_docker, inspect_repo, list_docker_networks, list_docker_volumes, list_tables,
+    open_existing_repo, open_in_system_viewer, parse_ansi_lines, pull_repo, push_repo,
+    quote_shell_path, run_configured_service, run_query, shutdown_device, squash_and_merge,
+    stage_file, start_docker_daemon, stop_and_remove_container, to_virtual_miller_path,
+    unstage_file,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::checkbox::Checkbox;
@@ -723,6 +726,7 @@ pub struct SharedAppState {
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub pty_manager: Arc<PtyManager>,
     pub orchestrator: Arc<ProcessOrchestrator>,
+    pub app_started_docker_ids: Arc<Mutex<HashSet<String>>>,
     pub chat_hub: Arc<ChatHub>,
     pub cdp: Arc<CdpController>,
     pub mcp_addr: Option<String>,
@@ -974,6 +978,73 @@ struct ProcessCreateModal {
     error: Option<String>,
 }
 
+struct DockerEnvRow {
+    key_input: Entity<InputState>,
+    value_input: Entity<InputState>,
+}
+
+struct DockerVolumeRow {
+    source_input: Entity<InputState>,
+    target_input: Entity<InputState>,
+    dropdown_open: bool,
+}
+
+struct DockerCreateModal {
+    cell_id: Uuid,
+    editing_service_id: Option<String>,
+    was_running: bool,
+    existing_container_id: Option<String>,
+    name_input: Entity<InputState>,
+    image_input: Entity<InputState>,
+    auto_start: bool,
+    show_advanced: bool,
+    env_rows: Vec<DockerEnvRow>,
+    volume_rows: Vec<DockerVolumeRow>,
+    available_volumes: Vec<String>,
+    network_options: Vec<String>,
+    selected_network_index: usize,
+    network_dropdown_open: bool,
+    host_port_input: Entity<InputState>,
+    container_port_input: Entity<InputState>,
+    restart_options: Vec<&'static str>,
+    selected_restart_index: usize,
+    restart_dropdown_open: bool,
+    extra_args_input: Entity<InputState>,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct DockerContextMenu {
+    cell_id: Uuid,
+    service_id: String,
+    container_id: Option<String>,
+    is_running: bool,
+    position: Point<Pixels>,
+}
+
+#[derive(Clone)]
+struct DockerDeleteConfirmModal {
+    cell_id: Uuid,
+    service_id: String,
+    container_id: Option<String>,
+    is_running: bool,
+}
+
+#[derive(Clone)]
+struct GitRepoMenu {
+    cell_id: Uuid,
+    position: Point<Pixels>,
+}
+
+struct GitCloneRepoModal {
+    cell_id: Uuid,
+    source_url_input: Entity<InputState>,
+    repo_name_input: Entity<InputState>,
+    dest_path_input: Entity<InputState>,
+    cloning: bool,
+    error: Option<String>,
+}
+
 struct ProcessLogSelection {
     process_id: String,
     anchor: usize,
@@ -1026,6 +1097,11 @@ pub struct TilingGridView {
     process_log_focus_handles: HashMap<String, FocusHandle>,
     process_log_selection: Option<ProcessLogSelection>,
     process_create_modal: Option<ProcessCreateModal>,
+    docker_create_modal: Option<DockerCreateModal>,
+    docker_context_menu: Option<DockerContextMenu>,
+    docker_delete_confirm: Option<DockerDeleteConfirmModal>,
+    git_repo_menu: Option<GitRepoMenu>,
+    git_clone_modal: Option<GitCloneRepoModal>,
     active_resize: Option<ActiveResize>,
     status_message: String,
 }
@@ -1103,6 +1179,161 @@ impl TilingGridView {
         })
         .detach();
 
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(1500)).await;
+                let mut visible_panels: Vec<(Uuid, Option<String>, bool, String, HashSet<String>)> =
+                    Vec::new();
+                let alive = this
+                    .update(cx, |view, _| {
+                        if view.docker_panels.is_empty() {
+                            return;
+                        }
+                        let visible_docker_cells: HashSet<Uuid> = {
+                            let guard = view.state.layout.lock().expect("mutex layout envenenado");
+                            guard
+                                .window_by_id(view.target_window_id)
+                                .map(|win| {
+                                    win.columns
+                                        .iter()
+                                        .flat_map(|col| col.cells.iter())
+                                        .filter(|c| {
+                                            let idx = c
+                                                .active_tab_index
+                                                .min(c.tabs.len().saturating_sub(1));
+                                            matches!(c.tabs.get(idx), Some(ToolTab::DockerManager))
+                                        })
+                                        .map(|c| c.id)
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        for (cell_id, panel) in &view.docker_panels {
+                            if visible_docker_cells.contains(cell_id) {
+                                let started_ids = panel
+                                    .app_started_ids
+                                    .lock()
+                                    .expect("mutex app_started_docker_ids envenenado")
+                                    .clone();
+                                visible_panels.push((
+                                    *cell_id,
+                                    panel.selected_container_id.clone(),
+                                    panel.auto_refresh_logs,
+                                    panel.workspace_id.clone(),
+                                    started_ids,
+                                ));
+                            }
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+                if visible_panels.is_empty() {
+                    continue;
+                }
+                let (new_snapshot, updates) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let snap = inspect_docker();
+                        let panel_updates: Vec<(
+                            Uuid,
+                            bool,
+                            Option<String>,
+                            Option<Result<String, String>>,
+                        )> = visible_panels
+                            .into_iter()
+                            .map(|(cell_id, sel_cid, auto_logs, ws_id, started_ids)| {
+                                let was_none = sel_cid.is_none();
+                                let effective_cid = sel_cid.or_else(|| {
+                                    snap.containers
+                                        .iter()
+                                        .find(|c| {
+                                            let is_ours = started_ids.iter().any(|id| {
+                                                !id.is_empty()
+                                                    && (c.id == *id
+                                                        || c.id.starts_with(id)
+                                                        || id.starts_with(&c.id))
+                                            }) || (c.managed_by_app
+                                                && c.workspace_id
+                                                    .as_deref()
+                                                    .is_none_or(|w| w == ws_id));
+                                            is_ours && c.state.eq_ignore_ascii_case("running")
+                                        })
+                                        .map(|c| c.id.clone())
+                                });
+                                let log_res = if (auto_logs || was_none)
+                                    && let Some(cid) = effective_cid.as_deref()
+                                {
+                                    Some(container_logs(cid, 120).map_err(|e| e.to_string()))
+                                } else {
+                                    None
+                                };
+                                (cell_id, was_none, effective_cid, log_res)
+                            })
+                            .collect();
+                        (snap, panel_updates)
+                    })
+                    .await;
+                let alive = this
+                    .update(cx, |view, cx| {
+                        let mut changed = false;
+                        for (cell_id, was_none, effective_cid, log_res) in updates {
+                            let Some(panel) = view.docker_panels.get_mut(&cell_id) else {
+                                continue;
+                            };
+                            if panel.snapshot != new_snapshot {
+                                panel.snapshot = new_snapshot.clone();
+                                changed = true;
+                            }
+                            if was_none
+                                && panel.selected_container_id.is_none()
+                                && let Some(cid) = effective_cid.as_ref()
+                            {
+                                panel.selected_container_id = Some(cid.clone());
+                                panel.pending_scroll_to_bottom = true;
+                                changed = true;
+                            }
+                            if let (Some(cid), Some(res)) = (effective_cid, log_res)
+                                && panel.selected_container_id.as_deref() == Some(cid.as_str())
+                            {
+                                match res {
+                                    Ok(logs) => {
+                                        if panel.selected_logs != logs {
+                                            let should_follow = panel.pending_scroll_to_bottom
+                                                || panel.is_logs_at_bottom();
+                                            panel.selected_logs = logs;
+                                            if should_follow {
+                                                panel.pending_scroll_to_bottom = true;
+                                            }
+                                            changed = true;
+                                        }
+                                        if panel.last_error.is_some() {
+                                            panel.last_error = None;
+                                            changed = true;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if panel.last_error.as_deref() != Some(err.as_str()) {
+                                            panel.last_error = Some(err);
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let initial_status = if is_main_window {
             t(state.locale, TextKey::StatusLayoutLoaded)
         } else {
@@ -1152,9 +1383,53 @@ impl TilingGridView {
             process_log_focus_handles: HashMap::new(),
             process_log_selection: None,
             process_create_modal: None,
+            docker_create_modal: None,
+            docker_context_menu: None,
+            docker_delete_confirm: None,
+            git_repo_menu: None,
+            git_clone_modal: None,
             active_resize: None,
             status_message: initial_status.into(),
         }
+    }
+
+    fn add_folder_to_workspace(&mut self, dir: PathBuf) -> PathBuf {
+        let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let mut new_entry: Option<(String, PathBuf)> = None;
+        if let Ok(mut folders) = self.state.workspace_folders.lock() {
+            if !folders.iter().any(|(_, p)| {
+                std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon
+            }) {
+                let base_label = canon
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("repo")
+                    .to_string();
+                let mut label = base_label.clone();
+                let mut suffix = 2usize;
+                while folders.iter().any(|(l, _)| l == &label) {
+                    label = format!("{base_label}-{suffix}");
+                    suffix += 1;
+                }
+                folders.push((label.clone(), canon.clone()));
+                new_entry = Some((label, canon.clone()));
+            }
+        }
+        if let Some((id, path)) = new_entry {
+            if let Some(cfg_path) = &self.state.workspace_config_path
+                && let Ok(mut cfg) = WorkspaceConfig::load_from_file(cfg_path)
+            {
+                cfg.repositories.push(RepositoryConfig {
+                    id,
+                    path: path.to_string_lossy().into_owned(),
+                    base_branch: "main".into(),
+                    pr_target_branch: None,
+                });
+                let _ = cfg.save_to_file(cfg_path);
+            }
+            self.state.layout_revision.fetch_add(1, Ordering::Relaxed);
+        }
+        canon
     }
 
     fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -1577,6 +1852,11 @@ impl TilingGridView {
         let new_md_editor_id = tab.markdown_editor_id();
 
         let new_active = self.mutate_layout(format!("Tool abierto: {title}"), cx, |layout| {
+            if let Some((found_window_id, found_cell_id, _)) = layout.focus_existing_singleton(&tab)
+            {
+                return Ok((found_window_id, found_cell_id));
+            }
+
             let win = layout
                 .window_by_id(target_window_id)
                 .ok_or(forja_core::ForjaError::LayoutNodeNotFound(target_window_id))?;
@@ -1597,37 +1877,38 @@ impl TilingGridView {
                 })
                 .ok_or(forja_core::ForjaError::LayoutNodeNotFound(target_window_id))?;
 
-            match placement {
+            let result_cell_id = match placement {
                 ToolPlacement::ActiveTab => {
                     layout.add_tab(cell_id, tab)?;
-                    Ok(cell_id)
+                    cell_id
                 }
                 ToolPlacement::ColumnLeft => {
                     let new_col_id = layout.split_column_left(col_id, tab)?;
-                    let new_cell = layout
+                    layout
                         .window_by_id(target_window_id)
                         .and_then(|w| w.columns.iter().find(|c| c.id == new_col_id))
                         .and_then(|c| c.cells.first())
                         .map(|c| c.id)
-                        .unwrap_or(cell_id);
-                    Ok(new_cell)
+                        .unwrap_or(cell_id)
                 }
-                ToolPlacement::RowBelow => layout.split_cell(cell_id, tab),
+                ToolPlacement::RowBelow => layout.split_cell(cell_id, tab)?,
                 ToolPlacement::ColumnRight => {
                     let new_col_id = layout.split_column(col_id, tab)?;
-                    let new_cell = layout
+                    layout
                         .window_by_id(target_window_id)
                         .and_then(|w| w.columns.iter().find(|c| c.id == new_col_id))
                         .and_then(|c| c.cells.first())
                         .map(|c| c.id)
-                        .unwrap_or(cell_id);
-                    Ok(new_cell)
+                        .unwrap_or(cell_id)
                 }
-            }
+            };
+            Ok((target_window_id, result_cell_id))
         });
 
-        if let Some(cell_id) = new_active {
-            self.active_cell_id = Some(cell_id);
+        if let Some((win_id, cell_id)) = new_active {
+            if win_id == target_window_id {
+                self.active_cell_id = Some(cell_id);
+            }
             if let Some(editor_id) = new_editor_id {
                 self.set_last_active_code_editor(editor_id);
             }
@@ -2588,10 +2869,18 @@ impl TilingGridView {
                             .rounded(px(4.0))
                             .hover(move |s| s.bg(hover_btn_bg))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mutate_layout("Directorio raíz", cx, |layout| {
-                                    layout.set_file_manager_path(cell_id, tab_index, ".".into())
-                                });
+                            .on_click(cx.listener(move |this, _, _, cx| match view_mode {
+                                FileManagerViewMode::Columns => {
+                                    this.mutate_layout("Directorio raíz", cx, |layout| {
+                                        layout.set_file_manager_path(cell_id, tab_index, ".".into())
+                                    });
+                                }
+                                FileManagerViewMode::Tree => {
+                                    this.mutate_layout("Carpetas contraídas", cx, |layout| {
+                                        layout.collapse_all_file_manager_dirs(cell_id, tab_index)?;
+                                        layout.set_file_manager_path(cell_id, tab_index, ".".into())
+                                    });
+                                }
                             }))
                             .child(
                                 svg()
@@ -5099,17 +5388,141 @@ impl TilingGridView {
             ));
         }
 
+        let is_es = self.state.locale == Locale::Es;
+        let build_col1_header = |count: usize, cx: &mut Context<Self>| -> AnyElement {
+            let title = if is_es {
+                format!("Repositorios ({count})")
+            } else {
+                format!("Repositories ({count})")
+            };
+            let add_btn_group: SharedString = format!("git-add-repo-btn-{cell_id}").into();
+            let hover_btn_bg = theme.secondary;
+            let hover_btn_color = theme.foreground;
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name(add_btn_group.clone()))
+                        .group(add_btn_group.clone())
+                        .px_1()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .hover(move |s| s.bg(hover_btn_bg))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.git_repo_menu = Some(GitRepoMenu {
+                                    cell_id,
+                                    position: event.position,
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            svg()
+                                .path(ICON_FOLDER_PLUS_OUTLINE)
+                                .size(px(15.0))
+                                .flex_shrink_0()
+                                .text_color(theme.muted_foreground)
+                                .group_hover(add_btn_group, move |s| {
+                                    s.text_color(hover_btn_color)
+                                }),
+                        ),
+                )
+                .into_any_element()
+        };
+
         if repos.is_empty() {
+            let empty_err = self
+                .git_panels
+                .get(&cell_id)
+                .and_then(|p| p.last_error.clone());
+            let empty_msg = if is_es {
+                "No se encontraron repositorios Git en las carpetas del workspace."
+            } else {
+                "No Git repositories found in the workspace folders."
+            };
+            let header = build_col1_header(0, cx);
             return div()
-                .v_flex()
+                .h_flex()
                 .flex_1()
                 .size_full()
-                .p_4()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child("No se encontraron repositorios Git en las carpetas del workspace.")
+                .min_h_0()
+                .child(
+                    div()
+                        .v_flex()
+                        .w(px(210.0))
+                        .min_w(px(170.0))
+                        .flex_shrink_0()
+                        .h_full()
+                        .border_r_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .child(header),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .flex_1()
+                        .size_full()
+                        .p_4()
+                        .gap_2()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(empty_msg)
+                        .when_some(empty_err, |el, err| {
+                            el.child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(theme.danger)
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .text_color(theme.danger)
+                                    .child(err)
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("git-empty-err-close-{cell_id}").into(),
+                                            ))
+                                            .cursor_pointer()
+                                            .px_1()
+                                            .text_color(theme.muted_foreground)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                                    p.last_error = None;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("✕"),
+                                    ),
+                            )
+                        }),
+                )
                 .into_any_element();
         }
 
@@ -5651,6 +6064,8 @@ impl TilingGridView {
             }
         }
 
+        let col1_header = build_col1_header(repos.len(), cx);
+        let col1_err = last_error.clone();
         let col1_repos = div()
             .v_flex()
             .w(px(210.0))
@@ -5660,17 +6075,40 @@ impl TilingGridView {
             .border_r_1()
             .border_color(theme.border)
             .bg(theme.background)
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Repositorios ({})", repos.len())),
-            )
+            .child(col1_header)
+            .when_some(col1_err, |el, err| {
+                el.child(
+                    div()
+                        .h_flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(div().flex_1().min_w_0().child(err))
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("git-col1-err-close-{cell_id}").into(),
+                                ))
+                                .cursor_pointer()
+                                .px_1()
+                                .text_color(theme.muted_foreground)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(p) = this.git_panels.get_mut(&cell_id) {
+                                        p.last_error = None;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("✕"),
+                        ),
+                )
+            })
             .child(
                 div()
                     .relative()
@@ -7319,16 +7757,39 @@ impl TilingGridView {
     fn render_docker_manager_body(&mut self, cell_id: Uuid, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         if !self.docker_panels.contains_key(&cell_id) {
-            self.docker_panels.insert(cell_id, DockerPanelState::new());
+            self.docker_panels.insert(
+                cell_id,
+                DockerPanelState::new(
+                    self.state.workspace_id.clone(),
+                    self.state.workspace_config_path.clone(),
+                    Arc::clone(&self.state.app_started_docker_ids),
+                ),
+            );
         }
-        let Some(panel) = self.docker_panels.get(&cell_id) else {
+        let Some(panel) = self.docker_panels.get_mut(&cell_id) else {
             return div().into_any_element();
         };
-        let active_tab = panel.active_tab;
+        if panel.pending_scroll_to_bottom {
+            panel.logs_scroll.scroll_to_bottom();
+            panel.pending_scroll_to_bottom = false;
+        }
         let snapshot = panel.snapshot.clone();
+        let workspace_id = panel.workspace_id.clone();
+        let configured_services = panel.configured_services.clone();
+        let busy_services = panel.busy_services.clone();
+        let running_count = panel.app_running_containers().len();
+        let app_started_ids_snapshot: HashSet<String> = panel
+            .app_started_ids
+            .lock()
+            .expect("mutex app_started_docker_ids envenenado")
+            .clone();
         let selected_id = panel.selected_container_id.clone();
         let selected_logs = panel.selected_logs.clone();
         let last_error = panel.last_error.clone();
+        let logs_scroll = panel.logs_scroll.clone();
+        let auto_refresh_logs = panel.auto_refresh_logs;
+        let starting_daemon = panel.starting_daemon;
+        let is_es = self.state.locale == Locale::Es;
 
         let daemon_color = if snapshot.daemon_available {
             Hsla::from(rgb(0x22c55e))
@@ -7338,6 +7799,7 @@ impl TilingGridView {
 
         let top_bar = div()
             .h_flex()
+            .flex_shrink_0()
             .items_center()
             .justify_between()
             .gap_2()
@@ -7348,252 +7810,580 @@ impl TilingGridView {
             .bg(theme.secondary)
             .child(
                 div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(daemon_color)
+                    .child(if snapshot.daemon_available {
+                        "● Docker Ready"
+                    } else {
+                        "● Docker Offline"
+                    }),
+            );
+
+        let left_tabs = div()
+            .h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.foreground)
+                    .child(if is_es {
+                        format!("Contenedores ({running_count})")
+                    } else {
+                        format!("Containers ({running_count})")
+                    }),
+            )
+            .child(
+                div()
                     .h_flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(daemon_color)
-                            .child(if snapshot.daemon_available {
-                                "● Docker Ready"
-                            } else {
-                                "● Docker Offline"
-                            }),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("dk-tab-c-{cell_id}").into()))
+                        Button::new(ElementId::Name(format!("dk-add-{cell_id}").into()))
+                            .icon(IconName::Plus)
                             .xsmall()
-                            .label(format!("Contenedores ({})", snapshot.containers.len()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(p) = this.docker_panels.get_mut(&cell_id) {
-                                    p.active_tab = DockerPanelTab::Containers;
-                                }
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let name_ph = if is_es { "Nombre (ej. mongodb)" } else { "Name (e.g. mongodb)" };
+                                let img_ph = if is_es { "Imagen (ej. mongo:latest)" } else { "Image (e.g. mongo:latest)" };
+                                let host_ph = if is_es { "Puerto host" } else { "Host port" };
+                                let client_ph = if is_es { "Puerto cliente" } else { "Container port" };
+                                let extra_ph = if is_es { "Ej. --cpus 1.5 --privileged" } else { "e.g. --cpus 1.5 --privileged" };
+                                let name_input = cx.new(|cx| InputState::new(window, cx).placeholder(name_ph));
+                                let image_input = cx.new(|cx| InputState::new(window, cx).placeholder(img_ph));
+                                let host_port_input = cx.new(|cx| InputState::new(window, cx).placeholder(host_ph));
+                                let container_port_input = cx.new(|cx| InputState::new(window, cx).placeholder(client_ph));
+                                let extra_args_input = cx.new(|cx| InputState::new(window, cx).placeholder(extra_ph));
+                                this.docker_create_modal = Some(DockerCreateModal {
+                                    cell_id,
+                                    editing_service_id: None,
+                                    was_running: false,
+                                    existing_container_id: None,
+                                    name_input,
+                                    image_input,
+                                    auto_start: false,
+                                    show_advanced: false,
+                                    env_rows: Vec::new(),
+                                    volume_rows: Vec::new(),
+                                    available_volumes: Vec::new(),
+                                    network_options: vec![
+                                        "bridge".to_string(),
+                                        "host".to_string(),
+                                        "none".to_string(),
+                                    ],
+                                    selected_network_index: 0,
+                                    network_dropdown_open: false,
+                                    host_port_input,
+                                    container_port_input,
+                                    restart_options: vec![
+                                        "no",
+                                        "always",
+                                        "unless-stopped",
+                                        "on-failure",
+                                    ],
+                                    selected_restart_index: 0,
+                                    restart_dropdown_open: false,
+                                    extra_args_input,
+                                    error: None,
+                                });
                                 cx.notify();
+                                cx.spawn(async move |this, cx| {
+                                    let (volumes, networks) = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            (list_docker_volumes(), list_docker_networks())
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |view, cx| {
+                                        if let Some(m) = view.docker_create_modal.as_mut() {
+                                            m.available_volumes = volumes;
+                                            if !networks.is_empty() {
+                                                let current = m
+                                                    .network_options
+                                                    .get(m.selected_network_index)
+                                                    .cloned();
+                                                m.network_options = networks;
+                                                if let Some(cur) = current
+                                                    && let Some(pos) =
+                                                        m.network_options.iter().position(|n| n == &cur)
+                                                {
+                                                    m.selected_network_index = pos;
+                                                }
+                                            }
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
                             })),
                     )
                     .child(
-                        Button::new(ElementId::Name(format!("dk-tab-i-{cell_id}").into()))
+                        Button::new(ElementId::Name(format!("dk-refresh-{cell_id}").into()))
                             .xsmall()
-                            .label(format!("Imágenes ({})", snapshot.images.len()))
+                            .ghost()
+                            .child(
+                                svg()
+                                    .path(ICON_RESTART)
+                                    .size(px(16.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.foreground),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(p) = this.docker_panels.get_mut(&cell_id) {
-                                    p.active_tab = DockerPanelTab::Images;
+                                    p.refresh();
                                 }
                                 cx.notify();
                             })),
                     ),
-            )
-            .child(
-                Button::new(ElementId::Name(format!("dk-refresh-{cell_id}").into()))
-                    .xsmall()
-                    .outline()
-                    .label("↻ Refresh")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.docker_panels.get_mut(&cell_id) {
-                            p.refresh();
-                        }
-                        cx.notify();
-                    })),
             );
 
-        let body: AnyElement = match active_tab {
-            DockerPanelTab::Containers => {
-                let rows: Vec<AnyElement> = snapshot
-                    .containers
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, c)| {
-                        let cid_select = c.id.clone();
-                        let cid_toggle = c.id.clone();
-                        let cid_restart = c.id.clone();
-                        let is_selected = selected_id.as_deref() == Some(c.id.as_str());
-                        let is_running = c.state.eq_ignore_ascii_case("running");
-                        let state_color = if is_running {
-                            Hsla::from(rgb(0x22c55e))
-                        } else {
-                            theme.muted_foreground
-                        };
-                        div()
-                            .id(ElementId::Name(format!("dk-row-{cell_id}-{idx}").into()))
-                            .v_flex()
-                            .gap_1()
-                            .p_2()
-                            .rounded(px(4.0))
-                            .bg(if is_selected {
-                                theme.secondary
+        let left_rows: Vec<AnyElement> = if configured_services.is_empty() {
+            vec![
+                div()
+                    .p_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if is_es {
+                        "No hay imágenes/servicios Docker configurados en este workspace."
+                    } else {
+                        "No Docker services configured in this workspace."
+                    })
+                    .into_any_element(),
+            ]
+        } else {
+            configured_services
+                .iter()
+                .enumerate()
+                .map(|(idx, svc)| {
+                    let matching = snapshot.containers.iter().find(|c| {
+                        let is_ours = app_started_ids_snapshot
+                            .iter()
+                            .any(|id| !id.is_empty() && (c.id == *id || c.id.starts_with(id) || id.starts_with(&c.id)))
+                            || (c.managed_by_app
+                                && c.workspace_id
+                                    .as_deref()
+                                    .is_none_or(|ws| ws == workspace_id));
+                        is_ours && c.service_id.as_deref() == Some(svc.id.as_str())
+                    });
+                            let is_running = matching
+                                .is_some_and(|c| c.state.eq_ignore_ascii_case("running"));
+                            let is_busy = busy_services.contains(&svc.id);
+                            let is_selected = matching.is_some_and(|c| {
+                                selected_id.as_deref() == Some(c.id.as_str())
+                            });
+                            let state_color = if is_running {
+                                Hsla::from(rgb(0x22c55e))
                             } else {
-                                theme.transparent
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(p) = this.docker_panels.get_mut(&cell_id) {
-                                    p.selected_container_id = Some(cid_select.clone());
-                                    match container_logs(&cid_select, 120) {
-                                        Ok(logs) => {
-                                            p.selected_logs = logs;
-                                            p.last_error = None;
+                                theme.muted_foreground
+                            };
+                            let svc_for_start = svc.clone();
+                            let svc_id_start = svc.id.clone();
+                            let ws_id_start = workspace_id.clone();
+                            let cid_select = matching.map(|c| c.id.clone());
+                            let cid_stop = matching.map(|c| c.id.clone());
+                            let cid_restart = matching.map(|c| c.id.clone());
+                            let svc_id_menu = svc.id.clone();
+                            let cid_menu = matching.map(|c| c.id.clone());
+                            let ports_text = svc.ports.join(", ");
+
+                            div()
+                                .id(ElementId::Name(format!("dk-cfg-{cell_id}-{idx}").into()))
+                                .v_flex()
+                                .gap_1()
+                                .p_2()
+                                .rounded(px(4.0))
+                                .bg(if is_selected {
+                                    theme.secondary
+                                } else {
+                                    theme.transparent
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.docker_context_menu = Some(DockerContextMenu {
+                                            cell_id,
+                                            service_id: svc_id_menu.clone(),
+                                            container_id: cid_menu.clone(),
+                                            is_running,
+                                            position: event.position,
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(cid) = cid_select.clone() {
+                                        if let Some(p) = this.docker_panels.get_mut(&cell_id) {
+                                            p.selected_container_id = Some(cid.clone());
+                                            p.pending_scroll_to_bottom = true;
+                                            match container_logs(&cid, 120) {
+                                                Ok(logs) => {
+                                                    p.selected_logs = logs;
+                                                    p.last_error = None;
+                                                }
+                                                Err(err) => {
+                                                    p.last_error = Some(err.to_string());
+                                                }
+                                            }
                                         }
-                                        Err(err) => {
-                                            p.last_error = Some(err.to_string());
-                                        }
+                                        cx.notify();
                                     }
-                                }
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(state_color)
-                                                    .child("●"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(theme.foreground)
-                                                    .truncate()
-                                                    .child(c.name.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                Button::new(ElementId::Name(
-                                                    format!("dk-act-{cell_id}-{idx}").into(),
-                                                ))
-                                                .xsmall()
-                                                .outline()
-                                                .label(if is_running { "Stop" } else { "Start" })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    let action =
-                                                        if is_running { "stop" } else { "start" };
-                                                    let res =
-                                                        container_action(&cid_toggle, action);
-                                                    if let Some(p) =
-                                                        this.docker_panels.get_mut(&cell_id)
-                                                    {
-                                                        if let Err(err) = res {
-                                                            p.last_error = Some(err.to_string());
-                                                        } else {
-                                                            p.refresh();
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                            )
-                                            .child(
-                                                Button::new(ElementId::Name(
-                                                    format!("dk-rst-{cell_id}-{idx}").into(),
-                                                ))
-                                                .xsmall()
-                                                .ghost()
-                                                .label("↻")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    let res =
-                                                        container_action(&cid_restart, "restart");
-                                                    if let Some(p) =
-                                                        this.docker_panels.get_mut(&cell_id)
-                                                    {
-                                                        if let Err(err) = res {
-                                                            p.last_error = Some(err.to_string());
-                                                        } else {
-                                                            p.refresh();
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(format!("{} · {}", c.image, c.status)),
-                            )
-                            .when(!c.ports.is_empty(), |el| {
-                                el.child(
+                                }))
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(state_color)
+                                                        .child("●"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(svc.id.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .when(is_running, |row| {
+                                                    let cid_s = cid_stop.clone();
+                                                    let cid_r = cid_restart.clone();
+                                                    row.child(
+                                                        Button::new(ElementId::Name(
+                                                            format!("dk-cfg-stop-{cell_id}-{idx}")
+                                                                .into(),
+                                                        ))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .child(
+                                                            svg()
+                                                                .path(ICON_STOP)
+                                                                .size(px(16.0))
+                                                                .flex_shrink_0()
+                                                                .text_color(Hsla::from(rgb(
+                                                                    0xef4444,
+                                                                ))),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(cid) = cid_s.as_deref()
+                                                                {
+                                                                    let res = container_action(
+                                                                        cid, "stop",
+                                                                    );
+                                                                    if let Some(p) = this
+                                                                        .docker_panels
+                                                                        .get_mut(&cell_id)
+                                                                    {
+                                                                        if let Err(err) = res {
+                                                                            p.last_error = Some(
+                                                                                err.to_string(),
+                                                                            );
+                                                                        } else {
+                                                                            p.refresh();
+                                                                        }
+                                                                    }
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        Button::new(ElementId::Name(
+                                                            format!("dk-cfg-rst-{cell_id}-{idx}")
+                                                                .into(),
+                                                        ))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .child(
+                                                            svg()
+                                                                .path(ICON_RESTART)
+                                                                .size(px(16.0))
+                                                                .flex_shrink_0()
+                                                                .text_color(theme.foreground),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(cid) = cid_r.as_deref()
+                                                                {
+                                                                    let res = container_action(
+                                                                        cid, "restart",
+                                                                    );
+                                                                    if let Some(p) = this
+                                                                        .docker_panels
+                                                                        .get_mut(&cell_id)
+                                                                    {
+                                                                        if let Err(err) = res {
+                                                                            p.last_error = Some(
+                                                                                err.to_string(),
+                                                                            );
+                                                                        } else {
+                                                                            p.refresh();
+                                                                        }
+                                                                    }
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .when(!is_running, |row| {
+                                                    let start_btn = Button::new(ElementId::Name(
+                                                        format!("dk-cfg-start-{cell_id}-{idx}")
+                                                            .into(),
+                                                    ))
+                                                    .xsmall()
+                                                    .ghost();
+                                                    let start_btn = if is_busy {
+                                                        start_btn.label("...")
+                                                    } else {
+                                                        start_btn.child(
+                                                            svg()
+                                                                .path(ICON_PLAY)
+                                                                .size(px(16.0))
+                                                                .flex_shrink_0()
+                                                                .text_color(Hsla::from(rgb(
+                                                                    0x22c55e,
+                                                                ))),
+                                                        )
+                                                    };
+                                                    row.child(start_btn.on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(p) = this
+                                                                    .docker_panels
+                                                                    .get_mut(&cell_id)
+                                                                {
+                                                                    if p.busy_services
+                                                                        .contains(&svc_id_start)
+                                                                    {
+                                                                        return;
+                                                                    }
+                                                                    p.busy_services
+                                                                        .insert(svc_id_start.clone());
+                                                                    p.last_error = None;
+                                                                }
+                                                                cx.notify();
+                                                                let svc_bg = svc_for_start.clone();
+                                                                let svc_id_bg = svc_id_start.clone();
+                                                                let ws_id_bg = ws_id_start.clone();
+                                                                cx.spawn(async move |this, cx| {
+                                                                    let res = cx
+                                                                        .background_executor()
+                                                                        .spawn(async move {
+                                                                            let cid =
+                                                                                run_configured_service(
+                                                                                    &ws_id_bg,
+                                                                                    &svc_bg,
+                                                                                )
+                                                                                .map_err(|e| {
+                                                                                    e.to_string()
+                                                                                })?;
+                                                                            let snap =
+                                                                                inspect_docker();
+                                                                            let logs =
+                                                                                container_logs(
+                                                                                    &cid, 120,
+                                                                                )
+                                                                                .unwrap_or_default();
+                                                                            Ok::<_, String>((
+                                                                                cid, snap, logs,
+                                                                            ))
+                                                                        })
+                                                                        .await;
+                                                                    let _ = this.update(
+                                                                        cx,
+                                                                        |view, cx| {
+                                                                            if let Some(p) = view
+                                                                                .docker_panels
+                                                                                .get_mut(&cell_id)
+                                                                            {
+                                                                                p.busy_services
+                                                                                    .remove(
+                                                                                        &svc_id_bg,
+                                                                                    );
+                                                                                match res {
+                                                                                    Ok((
+                                                                                        cid,
+                                                                                        snap,
+                                                                                        logs,
+                                                                                    )) => {
+                                                                                        p.record_started_container(&cid);
+                                                                                        p.snapshot =
+                                                                                            snap;
+                                                                                        p.selected_container_id =
+                                                                                            Some(cid);
+                                                                                        p.selected_logs =
+                                                                                            logs;
+                                                                                        p.last_error =
+                                                                                            None;
+                                                                                        p.pending_scroll_to_bottom =
+                                                                                            true;
+                                                                                    }
+                                                                                    Err(err) => {
+                                                                                        p.last_error =
+                                                                                            Some(
+                                                                                                err,
+                                                                                            );
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    );
+                                                                })
+                                                                .detach();
+                                                            },
+                                                        )),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(
                                     div()
                                         .text_xs()
-                                        .text_color(theme.primary)
+                                        .text_color(theme.muted_foreground)
                                         .truncate()
-                                        .child(c.ports.clone()),
+                                        .child(svc.image.clone()),
                                 )
-                            })
-                            .into_any_element()
-                    })
-                    .collect();
+                                .when(!ports_text.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.primary)
+                                            .truncate()
+                                            .child(ports_text),
+                                    )
+                                })
+                                .into_any_element()
+                        })
+                        .collect()
+        };
 
-                let logs_text = if selected_logs.trim().is_empty() {
-                    "Selecciona un contenedor para ver sus logs.".to_string()
-                } else {
-                    selected_logs
-                };
+        let logs_text = if selected_logs.trim().is_empty() {
+            if is_es {
+                "Selecciona un contenedor para ver sus logs.".to_string()
+            } else {
+                "Select a container to view its logs.".to_string()
+            }
+        } else {
+            selected_logs
+        };
 
+        let body: AnyElement = div()
+            .h_flex()
+            .items_stretch()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
                 div()
-                    .h_flex()
-                    .flex_1()
+                    .v_flex()
+                    .flex_shrink_0()
+                    .w(px(300.0))
+                    .min_w(px(240.0))
+                    .h_full()
                     .min_h_0()
+                    .border_r_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .child(left_tabs)
                     .child(
                         div()
                             .id(ElementId::Name(format!("dk-c-scroll-{cell_id}").into()))
                             .v_flex()
-                            .w(px(300.0))
-                            .min_w(px(240.0))
-                            .h_full()
+                            .flex_1()
+                            .min_h_0()
                             .overflow_y_scroll()
                             .p_2()
                             .gap_1()
-                            .border_r_1()
-                            .border_color(theme.border)
-                            .bg(theme.background)
-                            .children(rows),
-                    )
+                            .children(left_rows),
+                    ),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
                     .child(
                         div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
+                            .h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_between()
+                            .px_2()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .bg(theme.secondary)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!(
+                                        "Logs ({})",
+                                        selected_id.as_deref().unwrap_or(if is_es {
+                                            "ninguno"
+                                        } else {
+                                            "none"
+                                        })
+                                    )),
+                            )
                             .child(
                                 div()
                                     .h_flex()
                                     .items_center()
-                                    .justify_between()
-                                    .px_2()
-                                    .py_1()
-                                    .border_b_1()
-                                    .border_color(theme.border)
-                                    .bg(theme.secondary)
+                                    .gap_1()
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!(
-                                                "Logs ({})",
-                                                selected_id.as_deref().unwrap_or("ninguno")
-                                            )),
+                                        Button::new(ElementId::Name(
+                                            format!("dk-logs-auto-{cell_id}").into(),
+                                        ))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if auto_refresh_logs {
+                                            "● Auto"
+                                        } else {
+                                            "○ Auto"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(p) = this.docker_panels.get_mut(&cell_id) {
+                                                p.auto_refresh_logs = !p.auto_refresh_logs;
+                                            }
+                                            cx.notify();
+                                        })),
                                     )
                                     .child(
                                         Button::new(ElementId::Name(
@@ -7609,91 +8399,178 @@ impl TilingGridView {
                                             cx.notify();
                                         })),
                                     ),
-                            )
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .size_full()
+                            .min_h_0()
+                            .overflow_hidden()
                             .child(
                                 div()
-                                    .id(ElementId::Name(format!("dk-logs-scroll-{cell_id}").into()))
-                                    .v_flex()
+                                    .id(ElementId::Name(
+                                        format!("dk-logs-scroll-{cell_id}").into(),
+                                    ))
+                                    .track_scroll(&logs_scroll)
                                     .flex_1()
+                                    .size_full()
                                     .min_h_0()
                                     .overflow_y_scroll()
                                     .p_2()
+                                    .pr_3()
                                     .bg(rgb(0x111318))
+                                    .font_family("Menlo")
                                     .text_xs()
                                     .text_color(rgb(0xe5e7eb))
-                                    .child(logs_text),
-                            ),
-                    )
-                    .into_any_element()
-            }
-            DockerPanelTab::Images => {
-                let img_rows: Vec<AnyElement> = snapshot
-                    .images
-                    .iter()
-                    .map(|img| {
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .px_3()
-                            .py_2()
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .text_xs()
-                            .child(
-                                div()
-                                    .font_semibold()
-                                    .text_color(theme.foreground)
-                                    .child(format!("{}:{}", img.repository, img.tag)),
+                                    .child(div().w_full().child(logs_text)),
                             )
                             .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .text_color(theme.muted_foreground)
-                                            .child(img.id.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(theme.primary)
-                                            .child(img.size.clone()),
+                                gpui_kit::component::scroll::Scrollbar::vertical(&logs_scroll)
+                                    .id(ElementId::Name(format!("dk-logs-vbar-{cell_id}").into()))
+                                    .mode(
+                                        gpui_kit::component::scroll::ScrollbarMode::Scrolling,
                                     ),
-                            )
-                            .into_any_element()
-                    })
-                    .collect();
-                div()
-                    .id(ElementId::Name(format!("dk-img-scroll-{cell_id}").into()))
-                    .v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .bg(theme.background)
-                    .children(img_rows)
-                    .into_any_element()
-            }
-        };
+                            ),
+                    ),
+            )
+            .into_any_element();
+
+        let daemon_available = snapshot.daemon_available;
+        let banner_msg = snapshot
+            .daemon_error
+            .clone()
+            .or(last_error)
+            .or_else(|| (!daemon_available).then(|| "El daemon de Docker no está activo.".to_string()));
 
         div()
             .v_flex()
             .flex_1()
             .size_full()
             .min_h_0()
+            .overflow_hidden()
             .child(top_bar)
-            .when_some(snapshot.daemon_error.or(last_error), |el, msg| {
+            .when_some(banner_msg, |el, msg| {
+                let start_btn = {
+                    let btn = Button::new(ElementId::Name(
+                        format!("dk-start-daemon-{cell_id}").into(),
+                    ))
+                    .xsmall()
+                    .label(if starting_daemon {
+                        "Iniciando Docker..."
+                    } else {
+                        "▶ Iniciar Docker"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let already_starting = this
+                            .docker_panels
+                            .get(&cell_id)
+                            .is_some_and(|p| p.starting_daemon);
+                        if already_starting {
+                            return;
+                        }
+                        if let Some(p) = this.docker_panels.get_mut(&cell_id) {
+                            p.starting_daemon = true;
+                            p.last_error = None;
+                        }
+                        cx.notify();
+                        let ws_for_daemon = workspace_id.clone();
+                        cx.spawn(async move |this, cx| {
+                            let start_res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    start_docker_daemon().map_err(|e| e.to_string())
+                                })
+                                .await;
+                            if let Err(err) = start_res {
+                                let _ = this.update(cx, |view, cx| {
+                                    if let Some(p) = view.docker_panels.get_mut(&cell_id) {
+                                        p.starting_daemon = false;
+                                        p.last_error = Some(err);
+                                    }
+                                    cx.notify();
+                                });
+                                return;
+                            }
+                            for attempt in 0..20 {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(1500))
+                                    .await;
+                                let ws_for_poll = ws_for_daemon.clone();
+                                let (new_snapshot, first_id, first_logs) = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        let snap = inspect_docker();
+                                        let first = if snap.daemon_available {
+                                            snap.containers
+                                                .iter()
+                                                .find(|c| {
+                                                    c.managed_by_app
+                                                        && c.workspace_id
+                                                            .as_deref()
+                                                            .is_none_or(|ws| ws == ws_for_poll)
+                                                        && c.state.eq_ignore_ascii_case("running")
+                                                })
+                                                .map(|c| c.id.clone())
+                                        } else {
+                                            None
+                                        };
+                                        let logs = first
+                                            .as_deref()
+                                            .and_then(|id| container_logs(id, 120).ok())
+                                            .unwrap_or_default();
+                                        (snap, first, logs)
+                                    })
+                                    .await;
+                                if new_snapshot.daemon_available || attempt == 19 {
+                                    let _ = this.update(cx, |view, cx| {
+                                        if let Some(p) = view.docker_panels.get_mut(&cell_id) {
+                                            let available = new_snapshot.daemon_available;
+                                            p.snapshot = new_snapshot;
+                                            if available {
+                                                p.selected_container_id = first_id;
+                                                p.selected_logs = first_logs;
+                                                p.last_error = None;
+                                                p.pending_scroll_to_bottom = true;
+                                            }
+                                            p.starting_daemon = false;
+                                        }
+                                        cx.notify();
+                                    });
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    }));
+                    if starting_daemon {
+                        btn.outline()
+                    } else {
+                        btn.primary()
+                    }
+                };
                 el.child(
                     div()
+                        .h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .px_2()
                         .py_1()
                         .border_b_1()
                         .border_color(theme.border)
                         .bg(theme.secondary)
-                        .text_xs()
-                        .text_color(theme.danger)
-                        .child(msg),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(msg),
+                        )
+                        .when(!daemon_available, |row| row.child(start_btn)),
                 )
             })
             .child(body)
@@ -8730,12 +9607,36 @@ impl TilingGridView {
         let key = (editor_id, active_path.clone());
 
         if !self.markdown_editors.contains_key(&key) {
-            let buf = if is_untitled_path(&active_path) {
+            let mut buf = if is_untitled_path(&active_path) {
                 let display_name = format_editor_tab_name(&active_path, locale);
                 MarkdownBuffer::open_untitled(&display_name, window, cx)
             } else {
                 MarkdownBuffer::open(&workspace_root, &active_path, window, cx)
             };
+            let obs_key = key.clone();
+            let sub = cx.observe(&buf.editor_state, move |this, _, cx| {
+                let is_split = {
+                    let guard = this.state.layout.lock().expect("mutex layout envenenado");
+                    std::iter::once(&guard.main_window)
+                        .chain(guard.detached_windows.iter())
+                        .flat_map(|w| &w.columns)
+                        .flat_map(|c| &c.cells)
+                        .flat_map(|cell| &cell.tabs)
+                        .find_map(|tab| {
+                            tab.markdown_editor_files()
+                                .filter(|(id, _, _, _)| *id == editor_id)
+                                .map(|(_, _, _, m)| m == MarkdownViewMode::Split)
+                        })
+                        .unwrap_or(false)
+                };
+                if is_split
+                    && let Some(buf) = this.markdown_editors.get_mut(&obs_key)
+                    && buf.sync_preview_to_cursor_line(cx)
+                {
+                    cx.notify();
+                }
+            });
+            buf._cursor_sync_subscription = Some(sub);
             self.markdown_editors.insert(key.clone(), buf);
         }
 
@@ -8825,6 +9726,12 @@ impl TilingGridView {
             .overflow_x_scroll()
             .children(file_tab_elements);
 
+        if mode == MarkdownViewMode::Split
+            && let Some(buf) = self.markdown_editors.get_mut(&key)
+        {
+            buf.sync_preview_to_cursor_line(cx);
+        }
+
         let (content, editor_state, preview_scroll) = {
             let buf = self
                 .markdown_editors
@@ -8856,23 +9763,39 @@ impl TilingGridView {
         let undo_group = SharedString::from(format!("md-undo-{editor_id}"));
         let redo_group = SharedString::from(format!("md-redo-{editor_id}"));
 
-        let snippet_buttons: [(&str, &str, &str); 12] = [
-            (ICON_FORMAT_BOLD, "Bold", "**bold**"),
-            (ICON_FORMAT_ITALIC, "Italic", "*italic*"),
-            (ICON_FORMAT_SIZE, "Heading", "# "),
-            (ICON_FORMAT_STRIKETHROUGH, "Strikethrough", "~~strikethrough~~"),
-            (ICON_FORMAT_LIST_BULLETED, "Bulleted list", "- "),
-            (ICON_FORMAT_LIST_NUMBERED, "Numbered list", "1. "),
-            (ICON_FORMAT_LIST_CHECKS, "Checklist", "- [ ] "),
-            (ICON_FORMAT_QUOTE_CLOSE, "Quote", "> "),
-            (ICON_CODE_TAGS, "Code", "```\n\n```"),
+        let format_buttons: [(&str, &str, MarkdownFormatAction); 12] = [
+            (ICON_FORMAT_BOLD, "Bold", MarkdownFormatAction::Bold),
+            (ICON_FORMAT_ITALIC, "Italic", MarkdownFormatAction::Italic),
+            (ICON_FORMAT_SIZE, "Heading", MarkdownFormatAction::Heading),
             (
-                ICON_TABLE,
-                "Table",
-                "| Column 1 | Column 2 |\n| --- | --- |\n| Cell 1 | Cell 2 |",
+                ICON_FORMAT_STRIKETHROUGH,
+                "Strikethrough",
+                MarkdownFormatAction::Strikethrough,
             ),
-            (ICON_LINK_VARIANT, "Link", "[text](url)"),
-            (ICON_FILE_IMAGE, "Image", "![alt](image.png)"),
+            (
+                ICON_FORMAT_LIST_BULLETED,
+                "Bulleted list",
+                MarkdownFormatAction::BulletedList,
+            ),
+            (
+                ICON_FORMAT_LIST_NUMBERED,
+                "Numbered list",
+                MarkdownFormatAction::NumberedList,
+            ),
+            (
+                ICON_FORMAT_LIST_CHECKS,
+                "Checklist",
+                MarkdownFormatAction::Checklist,
+            ),
+            (
+                ICON_FORMAT_QUOTE_CLOSE,
+                "Quote",
+                MarkdownFormatAction::Quote,
+            ),
+            (ICON_CODE_TAGS, "Code", MarkdownFormatAction::Code),
+            (ICON_TABLE, "Table", MarkdownFormatAction::Table),
+            (ICON_LINK_VARIANT, "Link", MarkdownFormatAction::Link),
+            (ICON_FILE_IMAGE, "Image", MarkdownFormatAction::Image),
         ];
 
         let mut fmt_row = div()
@@ -8937,7 +9860,7 @@ impl TilingGridView {
             )
             .child(make_divider());
 
-        for (btn_idx, (icon_path, label, snippet)) in snippet_buttons.into_iter().enumerate() {
+        for (btn_idx, (icon_path, label, action)) in format_buttons.into_iter().enumerate() {
             if btn_idx == 4 || btn_idx == 7 {
                 fmt_row = fmt_row.child(make_divider());
             }
@@ -8955,7 +9878,7 @@ impl TilingGridView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_last_active_markdown_editor(editor_id);
                         if let Some(buf) = this.markdown_editors.get(&key_fmt) {
-                            buf.insert_format_snippet(snippet, window, cx);
+                            buf.apply_format_action(action, window, cx);
                             this.status_message = format!("Formato aplicado: {label}");
                             cx.notify();
                         }
@@ -8983,7 +9906,7 @@ impl TilingGridView {
                 MarkdownViewMode::Preview,
                 "preview",
                 "Preview",
-                ICON_EYE_OUTLINE,
+                ICON_FILE_DOCUMENT_OUTLINE,
             ),
         ];
         let mut mode_toggle_group = div()
@@ -9097,9 +10020,26 @@ impl TilingGridView {
             .expect("mutex appearance envenenado");
         let md_theme = build_markdown_theme(appearance, window, cx);
 
+        let preview_blocks = split_markdown_blocks(&content);
+        let preview_style = TextViewStyle {
+            highlight_theme: md_theme.highlight_theme.clone(),
+            table: StyleRefinement::default().bg(md_theme.table),
+            is_dark: md_theme.mode.is_dark(),
+            ..Default::default()
+        };
+
+        let viewport_h = preview_scroll.bounds().size.height;
+        let bottom_spacer_h = if viewport_h > px(0.0) {
+            viewport_h * 0.65
+        } else {
+            px(320.0)
+        };
+
         let preview_pane = div()
             .id(ElementId::Name(format!("md-preview-{editor_id}").into()))
             .track_scroll(&preview_scroll)
+            .v_flex()
+            .gap_3()
             .flex_1()
             .size_full()
             .min_w_0()
@@ -9108,18 +10048,16 @@ impl TilingGridView {
             .bg(md_theme.background)
             .text_color(md_theme.foreground)
             .overflow_y_scroll()
-            .child(
-                TextView::markdown(
-                    ElementId::Name(format!("md-tv-{editor_id}").into()),
-                    content,
+            .children(preview_blocks.into_iter().enumerate().map(|(block_idx, block)| {
+                div().w_full().child(
+                    TextView::markdown(
+                        ElementId::Name(format!("md-tv-{editor_id}-{block_idx}").into()),
+                        block.markdown,
+                    )
+                    .style(preview_style.clone()),
                 )
-                .style(TextViewStyle {
-                    highlight_theme: md_theme.highlight_theme.clone(),
-                    table: StyleRefinement::default().bg(md_theme.table),
-                    is_dark: md_theme.mode.is_dark(),
-                    ..Default::default()
-                }),
-            );
+            }))
+            .child(div().w_full().h(bottom_spacer_h).flex_shrink_0());
 
         let editor_pane = div()
             .flex_1()
@@ -12127,6 +13065,2169 @@ impl Render for TilingGridView {
                     .into_any_element()
             });
 
+        let docker_create_overlay: Option<AnyElement> =
+            self.docker_create_modal.as_ref().map(|modal| {
+                let is_es = self.state.locale == Locale::Es;
+                let cell_id = modal.cell_id;
+                let is_editing = modal.editing_service_id.is_some();
+                let name_input = modal.name_input.clone();
+                let image_input = modal.image_input.clone();
+                let host_port_input = modal.host_port_input.clone();
+                let container_port_input = modal.container_port_input.clone();
+                let extra_args_input = modal.extra_args_input.clone();
+                let auto_start = modal.auto_start;
+                let show_advanced = modal.show_advanced;
+                let err_msg = modal.error.clone();
+                let available_volumes = modal.available_volumes.clone();
+                let network_options = modal.network_options.clone();
+                let selected_network_index = modal.selected_network_index;
+                let network_dropdown_open = modal.network_dropdown_open;
+                let restart_options = modal.restart_options.clone();
+                let selected_restart_index = modal.selected_restart_index;
+                let restart_dropdown_open = modal.restart_dropdown_open;
+
+                let current_network = network_options
+                    .get(selected_network_index)
+                    .cloned()
+                    .unwrap_or_else(|| "bridge".to_string());
+                let current_restart = restart_options
+                    .get(selected_restart_index)
+                    .copied()
+                    .unwrap_or("no");
+
+                let env_row_elements: Vec<AnyElement> = modal
+                    .env_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, row)| {
+                        let k_in = row.key_input.clone();
+                        let v_in = row.value_input.clone();
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().flex_1().min_w_0().child(Input::new(&k_in)))
+                            .child(div().flex_1().min_w_0().child(Input::new(&v_in)))
+                            .child(
+                                Button::new(ElementId::Name(format!("dk-env-rm-{idx}").into()))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("×")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(m) = this.docker_create_modal.as_mut()
+                                            && idx < m.env_rows.len()
+                                        {
+                                            m.env_rows.remove(idx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                let volume_row_elements: Vec<AnyElement> = modal
+                    .volume_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, row)| {
+                        let src_in = row.source_input.clone();
+                        let tgt_in = row.target_input.clone();
+                        let is_open = row.dropdown_open;
+                        let vol_opts = available_volumes.clone();
+                        let src_for_select = src_in.clone();
+                        let hover_bg = theme.secondary;
+
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().flex_1().min_w_0().child(Input::new(&src_in)))
+                                    .child(
+                                        Button::new(ElementId::Name(
+                                            format!("dk-vol-dd-{idx}").into(),
+                                        ))
+                                        .xsmall()
+                                        .outline()
+                                        .label("▾")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(m) = this.docker_create_modal.as_mut()
+                                                && let Some(r) = m.volume_rows.get_mut(idx)
+                                            {
+                                                r.dropdown_open = !r.dropdown_open;
+                                            }
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(Input::new(&tgt_in)))
+                                    .child(
+                                        Button::new(ElementId::Name(
+                                            format!("dk-vol-rm-{idx}").into(),
+                                        ))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("×")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(m) = this.docker_create_modal.as_mut()
+                                                && idx < m.volume_rows.len()
+                                            {
+                                                m.volume_rows.remove(idx);
+                                            }
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            .when(is_open, |el| {
+                                let opts_el: Vec<AnyElement> = if vol_opts.is_empty() {
+                                    vec![
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(if is_es {
+                                                "No hay volúmenes existentes"
+                                            } else {
+                                                "No existing volumes"
+                                            })
+                                            .into_any_element(),
+                                    ]
+                                } else {
+                                    vol_opts
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(v_idx, vol_name)| {
+                                            let src_target = src_for_select.clone();
+                                            let vol_val = vol_name.clone();
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("dk-vol-opt-{idx}-{v_idx}").into(),
+                                                ))
+                                                .px_2()
+                                                .py_1()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        src_target.update(cx, |st, cx| {
+                                                            st.set_value(&vol_val, window, cx);
+                                                        });
+                                                        if let Some(m) =
+                                                            this.docker_create_modal.as_mut()
+                                                            && let Some(r) =
+                                                                m.volume_rows.get_mut(idx)
+                                                        {
+                                                            r.dropdown_open = false;
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child(vol_name)
+                                                .into_any_element()
+                                        })
+                                        .collect()
+                                };
+                                el.child(
+                                    div()
+                                        .id(ElementId::Name(format!("dk-vol-list-{idx}").into()))
+                                        .v_flex()
+                                        .max_h(px(140.0))
+                                        .overflow_y_scroll()
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.background)
+                                        .children(opts_el),
+                                )
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+
+                let hover_net_bg = theme.secondary;
+                let hover_rst_bg = theme.secondary;
+
+                div()
+                    .id("dk-create-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.docker_create_modal = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("dk-create-modal")
+                            .occlude()
+                            .v_flex()
+                            .w(px(540.0))
+                            .max_h(px(620.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(if is_editing {
+                                        if is_es {
+                                            "Editar contenedor Docker"
+                                        } else {
+                                            "Edit Docker Container"
+                                        }
+                                    } else if is_es {
+                                        "Agregar contenedor Docker"
+                                    } else {
+                                        "Add Docker Container"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("dk-create-scroll-body")
+                                    .v_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .gap_3()
+                                    .pr_1()
+                                    .child(
+                                        div()
+                                            .v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(if is_es { "Nombre" } else { "Name" }),
+                                            )
+                                            .child(Input::new(&name_input)),
+                                    )
+                                    .child(
+                                        div()
+                                            .v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(if is_es {
+                                                        "Imagen (ej. mongo:latest)"
+                                                    } else {
+                                                        "Image (e.g. mongo:latest)"
+                                                    }),
+                                            )
+                                            .child(Input::new(&image_input)),
+                                    )
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Checkbox::new("dk-create-autostart")
+                                                    .checked(auto_start)
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            if let Some(m) =
+                                                                this.docker_create_modal.as_mut()
+                                                            {
+                                                                m.auto_start = *checked;
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.foreground)
+                                                    .child("Autostart"),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("dk-create-adv-toggle")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if show_advanced {
+                                                if is_es {
+                                                    "▾ Avanzado"
+                                                } else {
+                                                    "▾ Advanced"
+                                                }
+                                            } else if is_es {
+                                                "▸ Avanzado"
+                                            } else {
+                                                "▸ Advanced"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.docker_create_modal.as_mut() {
+                                                    m.show_advanced = !m.show_advanced;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(show_advanced, |adv| {
+                                        adv.child(
+                                            div()
+                                                .v_flex()
+                                                .gap_3()
+                                                .p_3()
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .bg(theme.secondary)
+                                                .child(
+                                                    div()
+                                                        .v_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .h_flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_semibold()
+                                                                        .text_color(
+                                                                            theme.foreground,
+                                                                        )
+                                                                        .child(if is_es {
+                                                                            "Variables de entorno"
+                                                                        } else {
+                                                                            "Environment variables"
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    Button::new("dk-env-add")
+                                                                        .xsmall()
+                                                                        .outline()
+                                                                        .label(if is_es {
+                                                                            "+ Agregar"
+                                                                        } else {
+                                                                            "+ Add"
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, window, cx| {
+                                                                                let k = cx.new(
+                                                                                    |cx| {
+                                                                                        InputState::new(
+                                                                                            window,
+                                                                                            cx,
+                                                                                        )
+                                                                                        .placeholder(
+                                                                                            if this.state.locale == Locale::Es {
+                                                                                                "Variable"
+                                                                                            } else {
+                                                                                                "Key"
+                                                                                            },
+                                                                                        )
+                                                                                    },
+                                                                                );
+                                                                                let v = cx.new(
+                                                                                    |cx| {
+                                                                                        InputState::new(
+                                                                                            window,
+                                                                                            cx,
+                                                                                        )
+                                                                                        .placeholder(
+                                                                                            if this.state.locale == Locale::Es {
+                                                                                                "Valor"
+                                                                                            } else {
+                                                                                                "Value"
+                                                                                            },
+                                                                                        )
+                                                                                    },
+                                                                                );
+                                                                                if let Some(m) = this
+                                                                                    .docker_create_modal
+                                                                                    .as_mut()
+                                                                                {
+                                                                                    m.env_rows.push(
+                                                                                        DockerEnvRow {
+                                                                                            key_input: k,
+                                                                                            value_input: v,
+                                                                                        },
+                                                                                    );
+                                                                                }
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .when(!env_row_elements.is_empty(), |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .h_flex()
+                                                                    .gap_1()
+                                                                    .pr_5()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .child(if is_es {
+                                                                                "Variable"
+                                                                            } else {
+                                                                                "Key"
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .child(if is_es {
+                                                                                "Valor"
+                                                                            } else {
+                                                                                "Value"
+                                                                            }),
+                                                                    ),
+                                                            )
+                                                            .children(env_row_elements)
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .v_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .h_flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_semibold()
+                                                                        .text_color(
+                                                                            theme.foreground,
+                                                                        )
+                                                                        .child(if is_es {
+                                                                            "Volúmenes"
+                                                                        } else {
+                                                                            "Volumes"
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    Button::new("dk-vol-add")
+                                                                        .xsmall()
+                                                                        .outline()
+                                                                        .label(if is_es {
+                                                                            "+ Agregar"
+                                                                        } else {
+                                                                            "+ Add"
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, window, cx| {
+                                                                                let is_es_l = this
+                                                                                    .state
+                                                                                    .locale
+                                                                                    == Locale::Es;
+                                                                                let src = cx.new(
+                                                                                    |cx| {
+                                                                                        InputState::new(
+                                                                                            window,
+                                                                                            cx,
+                                                                                        )
+                                                                                        .placeholder(
+                                                                                            if is_es_l {
+                                                                                                "Volumen o ruta host"
+                                                                                            } else {
+                                                                                                "Volume or host path"
+                                                                                            },
+                                                                                        )
+                                                                                    },
+                                                                                );
+                                                                                let tgt = cx.new(
+                                                                                    |cx| {
+                                                                                        InputState::new(
+                                                                                            window,
+                                                                                            cx,
+                                                                                        )
+                                                                                        .placeholder(
+                                                                                            "/data/db",
+                                                                                        )
+                                                                                    },
+                                                                                );
+                                                                                if let Some(m) = this
+                                                                                    .docker_create_modal
+                                                                                    .as_mut()
+                                                                                {
+                                                                                    m.volume_rows
+                                                                                        .push(
+                                                                                            DockerVolumeRow {
+                                                                                                source_input: src,
+                                                                                                target_input: tgt,
+                                                                                                dropdown_open: false,
+                                                                                            },
+                                                                                        );
+                                                                                }
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .children(volume_row_elements),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .v_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(if is_es {
+                                                                    "Tipo de red"
+                                                                } else {
+                                                                    "Network type"
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new("dk-net-select")
+                                                                .xsmall()
+                                                                .outline()
+                                                                .label(format!(
+                                                                    "{current_network} ▾"
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        if let Some(m) = this
+                                                                            .docker_create_modal
+                                                                            .as_mut()
+                                                                        {
+                                                                            m.network_dropdown_open =
+                                                                                !m.network_dropdown_open;
+                                                                            m.restart_dropdown_open =
+                                                                                false;
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .when(network_dropdown_open, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .id("dk-net-list")
+                                                                    .v_flex()
+                                                                    .max_h(px(120.0))
+                                                                    .overflow_y_scroll()
+                                                                    .rounded(px(4.0))
+                                                                    .border_1()
+                                                                    .border_color(theme.border)
+                                                                    .bg(theme.background)
+                                                                    .children(
+                                                                        network_options
+                                                                            .iter()
+                                                                            .enumerate()
+                                                                            .map(|(n_idx, net)| {
+                                                                                div()
+                                                                                    .id(
+                                                                                        ElementId::Name(
+                                                                                            format!("dk-net-opt-{n_idx}").into(),
+                                                                                        ),
+                                                                                    )
+                                                                                    .px_2()
+                                                                                    .py_1()
+                                                                                    .text_xs()
+                                                                                    .cursor_pointer()
+                                                                                    .hover(move |s| {
+                                                                                        s.bg(hover_net_bg)
+                                                                                    })
+                                                                                    .on_click(
+                                                                                        cx.listener(
+                                                                                            move |this, _, _, cx| {
+                                                                                                if let Some(m) = this
+                                                                                                    .docker_create_modal
+                                                                                                    .as_mut()
+                                                                                                {
+                                                                                                    m.selected_network_index = n_idx;
+                                                                                                    m.network_dropdown_open = false;
+                                                                                                }
+                                                                                                cx.notify();
+                                                                                            },
+                                                                                        ),
+                                                                                    )
+                                                                                    .child(net.clone())
+                                                                            }),
+                                                                    ),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .h_flex()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .v_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            theme.muted_foreground,
+                                                                        )
+                                                                        .child(if is_es {
+                                                                            "Puerto host"
+                                                                        } else {
+                                                                            "Host port"
+                                                                        }),
+                                                                )
+                                                                .child(Input::new(&host_port_input)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .v_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            theme.muted_foreground,
+                                                                        )
+                                                                        .child(if is_es {
+                                                                            "Puerto cliente"
+                                                                        } else {
+                                                                            "Container port"
+                                                                        }),
+                                                                )
+                                                                .child(Input::new(
+                                                                    &container_port_input,
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .v_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child("Restart"),
+                                                        )
+                                                        .child(
+                                                            Button::new("dk-rst-select")
+                                                                .xsmall()
+                                                                .outline()
+                                                                .label(format!(
+                                                                    "{current_restart} ▾"
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        if let Some(m) = this
+                                                                            .docker_create_modal
+                                                                            .as_mut()
+                                                                        {
+                                                                            m.restart_dropdown_open =
+                                                                                !m.restart_dropdown_open;
+                                                                            m.network_dropdown_open =
+                                                                                false;
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .when(restart_dropdown_open, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .v_flex()
+                                                                    .rounded(px(4.0))
+                                                                    .border_1()
+                                                                    .border_color(theme.border)
+                                                                    .bg(theme.background)
+                                                                    .children(
+                                                                        restart_options
+                                                                            .iter()
+                                                                            .enumerate()
+                                                                            .map(|(r_idx, pol)| {
+                                                                                div()
+                                                                                    .id(
+                                                                                        ElementId::Name(
+                                                                                            format!("dk-rst-opt-{r_idx}").into(),
+                                                                                        ),
+                                                                                    )
+                                                                                    .px_2()
+                                                                                    .py_1()
+                                                                                    .text_xs()
+                                                                                    .cursor_pointer()
+                                                                                    .hover(move |s| {
+                                                                                        s.bg(hover_rst_bg)
+                                                                                    })
+                                                                                    .on_click(
+                                                                                        cx.listener(
+                                                                                            move |this, _, _, cx| {
+                                                                                                if let Some(m) = this
+                                                                                                    .docker_create_modal
+                                                                                                    .as_mut()
+                                                                                                {
+                                                                                                    m.selected_restart_index = r_idx;
+                                                                                                    m.restart_dropdown_open = false;
+                                                                                                }
+                                                                                                cx.notify();
+                                                                                            },
+                                                                                        ),
+                                                                                    )
+                                                                                    .child(*pol)
+                                                                            }),
+                                                                    ),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .v_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(if is_es {
+                                                                    "Más comandos"
+                                                                } else {
+                                                                    "Extra commands"
+                                                                }),
+                                                        )
+                                                        .child(Input::new(&extra_args_input)),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .when_some(err_msg, |el, err| {
+                                el.child(div().text_xs().text_color(theme.danger).child(err))
+                            })
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("dk-create-cancel")
+                                            .small()
+                                            .ghost()
+                                            .label(if is_es { "Cancelar" } else { "Cancel" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.docker_create_modal = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("dk-create-submit")
+                                            .small()
+                                            .primary()
+                                            .label(if is_editing {
+                                                if is_es { "Guardar" } else { "Save" }
+                                            } else if is_es {
+                                                "Agregar"
+                                            } else {
+                                                "Add"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let Some(m) = this.docker_create_modal.as_ref()
+                                                else {
+                                                    return;
+                                                };
+                                                let editing_id = m.editing_service_id.clone();
+                                                let was_running = m.was_running;
+                                                let existing_cid = m.existing_container_id.clone();
+                                                let name = m
+                                                    .name_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                let image = m
+                                                    .image_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if name.is_empty() || image.is_empty() {
+                                                    let msg = if this.state.locale == Locale::Es {
+                                                        "Nombre e imagen son obligatorios."
+                                                    } else {
+                                                        "Name and image are required."
+                                                    };
+                                                    if let Some(m_mut) =
+                                                        this.docker_create_modal.as_mut()
+                                                    {
+                                                        m_mut.error = Some(msg.to_string());
+                                                    }
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                let duplicate = this
+                                                    .docker_panels
+                                                    .get(&cell_id)
+                                                    .is_some_and(|p| {
+                                                        p.configured_services.iter().any(|s| {
+                                                            s.id == name
+                                                                && editing_id.as_deref()
+                                                                    != Some(s.id.as_str())
+                                                        })
+                                                    });
+                                                if duplicate {
+                                                    let msg = if this.state.locale == Locale::Es {
+                                                        format!("Ya existe un contenedor llamado \"{name}\".")
+                                                    } else {
+                                                        format!("A container named \"{name}\" already exists.")
+                                                    };
+                                                    if let Some(m_mut) =
+                                                        this.docker_create_modal.as_mut()
+                                                    {
+                                                        m_mut.error = Some(msg);
+                                                    }
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                let mut environment = HashMap::new();
+                                                for row in &m.env_rows {
+                                                    let k = row
+                                                        .key_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_string();
+                                                    let v = row
+                                                        .value_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .to_string();
+                                                    if !k.is_empty() {
+                                                        environment.insert(k, v);
+                                                    }
+                                                }
+                                                let mut volumes = Vec::new();
+                                                for row in &m.volume_rows {
+                                                    let src = row
+                                                        .source_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_string();
+                                                    let tgt = row
+                                                        .target_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_string();
+                                                    if !src.is_empty() && !tgt.is_empty() {
+                                                        volumes.push(format!("{src}:{tgt}"));
+                                                    } else if !src.is_empty() {
+                                                        volumes.push(src);
+                                                    }
+                                                }
+                                                let host_port = m
+                                                    .host_port_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                let container_port = m
+                                                    .container_port_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                let mut ports = Vec::new();
+                                                if !host_port.is_empty()
+                                                    && !container_port.is_empty()
+                                                {
+                                                    ports.push(format!(
+                                                        "{host_port}:{container_port}"
+                                                    ));
+                                                } else if !container_port.is_empty() {
+                                                    ports.push(container_port);
+                                                }
+                                                let network = m
+                                                    .network_options
+                                                    .get(m.selected_network_index)
+                                                    .cloned()
+                                                    .filter(|n| !n.trim().is_empty());
+                                                let restart_policy = m
+                                                    .restart_options
+                                                    .get(m.selected_restart_index)
+                                                    .map(|s| s.to_string())
+                                                    .filter(|p| p != "no");
+                                                let extra_args = {
+                                                    let raw = m
+                                                        .extra_args_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_string();
+                                                    (!raw.is_empty()).then_some(raw)
+                                                };
+                                                let should_autostart = m.auto_start;
+
+                                                let svc = DockerServiceConfig {
+                                                    id: name.clone(),
+                                                    image,
+                                                    auto_start: should_autostart,
+                                                    environment,
+                                                    ports,
+                                                    volumes,
+                                                    network,
+                                                    restart_policy,
+                                                    extra_args,
+                                                    healthcheck: None,
+                                                    depends_on: Vec::new(),
+                                                };
+
+                                                if let Some(cfg_path) =
+                                                    &this.state.workspace_config_path
+                                                    && let Ok(mut cfg) =
+                                                        WorkspaceConfig::load_from_file(cfg_path)
+                                                {
+                                                    if let Some(old_id) = editing_id.as_deref() {
+                                                        if let Some(pos) = cfg
+                                                            .services
+                                                            .docker
+                                                            .iter()
+                                                            .position(|s| s.id == old_id)
+                                                        {
+                                                            cfg.services.docker[pos] = svc.clone();
+                                                        } else {
+                                                            cfg.services.docker.push(svc.clone());
+                                                        }
+                                                    } else {
+                                                        cfg.services.docker.push(svc.clone());
+                                                    }
+                                                    let _ = cfg.save_to_file(cfg_path);
+                                                }
+
+                                                let ws_id = this.state.workspace_id.clone();
+                                                let should_restart =
+                                                    if editing_id.is_some() {
+                                                        was_running || should_autostart
+                                                    } else {
+                                                        should_autostart
+                                                    };
+                                                if let Some(p) =
+                                                    this.docker_panels.get_mut(&cell_id)
+                                                {
+                                                    if let Some(old_id) = editing_id.as_deref() {
+                                                        if let Some(pos) = p
+                                                            .configured_services
+                                                            .iter()
+                                                            .position(|s| s.id == old_id)
+                                                        {
+                                                            p.configured_services[pos] =
+                                                                svc.clone();
+                                                        } else {
+                                                            p.configured_services.push(svc.clone());
+                                                        }
+                                                    } else {
+                                                        p.configured_services.push(svc.clone());
+                                                    }
+                                                    if should_restart || editing_id.is_some() {
+                                                        p.busy_services.insert(name.clone());
+                                                        p.last_error = None;
+                                                    }
+                                                }
+                                                this.docker_create_modal = None;
+                                                cx.notify();
+
+                                                if let Some(old_id) = editing_id {
+                                                    let old_target = existing_cid
+                                                        .clone()
+                                                        .unwrap_or_else(|| {
+                                                            forja_container_name(&ws_id, &old_id)
+                                                        });
+                                                    let old_cid_remove = existing_cid.clone();
+                                                    let new_name_target =
+                                                        forja_container_name(&ws_id, &name);
+                                                    cx.spawn(async move |this, cx| {
+                                                        let res = cx
+                                                            .background_executor()
+                                                            .spawn(async move {
+                                                                let _ = stop_and_remove_container(
+                                                                    &old_target,
+                                                                );
+                                                                if new_name_target != old_target {
+                                                                    let _ =
+                                                                        stop_and_remove_container(
+                                                                            &new_name_target,
+                                                                        );
+                                                                }
+                                                                if should_restart {
+                                                                    let cid =
+                                                                        run_configured_service(
+                                                                            &ws_id, &svc,
+                                                                        )
+                                                                        .map_err(|e| {
+                                                                            e.to_string()
+                                                                        })?;
+                                                                    let snap = inspect_docker();
+                                                                    let logs =
+                                                                        container_logs(&cid, 120)
+                                                                            .unwrap_or_default();
+                                                                    Ok::<_, String>((
+                                                                        Some(cid),
+                                                                        snap,
+                                                                        logs,
+                                                                    ))
+                                                                } else {
+                                                                    let snap = inspect_docker();
+                                                                    Ok::<_, String>((
+                                                                        None,
+                                                                        snap,
+                                                                        String::new(),
+                                                                    ))
+                                                                }
+                                                            })
+                                                            .await;
+                                                        let _ = this.update(cx, |view, cx| {
+                                                            if let Some(p) =
+                                                                view.docker_panels.get_mut(&cell_id)
+                                                            {
+                                                                p.busy_services.remove(&name);
+                                                                if let Some(old_cid) =
+                                                                    old_cid_remove.as_deref()
+                                                                {
+                                                                    p.remove_started_container(
+                                                                        old_cid,
+                                                                    );
+                                                                }
+                                                                match res {
+                                                                    Ok((
+                                                                        Some(cid),
+                                                                        snap,
+                                                                        logs,
+                                                                    )) => {
+                                                                        p.record_started_container(
+                                                                            &cid,
+                                                                        );
+                                                                        p.snapshot = snap;
+                                                                        p.selected_container_id =
+                                                                            Some(cid);
+                                                                        p.selected_logs = logs;
+                                                                        p.last_error = None;
+                                                                        p.pending_scroll_to_bottom =
+                                                                            true;
+                                                                    }
+                                                                    Ok((None, snap, _)) => {
+                                                                        p.snapshot = snap;
+                                                                        if old_cid_remove.is_some()
+                                                                            && p.selected_container_id
+                                                                                == old_cid_remove
+                                                                        {
+                                                                            p.selected_container_id =
+                                                                                None;
+                                                                            p.selected_logs.clear();
+                                                                        }
+                                                                    }
+                                                                    Err(err) => {
+                                                                        p.last_error = Some(err);
+                                                                    }
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .detach();
+                                                } else if should_autostart {
+                                                    cx.spawn(async move |this, cx| {
+                                                        let res = cx
+                                                            .background_executor()
+                                                            .spawn(async move {
+                                                                let cid = run_configured_service(
+                                                                    &ws_id, &svc,
+                                                                )
+                                                                .map_err(|e| e.to_string())?;
+                                                                let snap = inspect_docker();
+                                                                let logs =
+                                                                    container_logs(&cid, 120)
+                                                                        .unwrap_or_default();
+                                                                Ok::<_, String>((cid, snap, logs))
+                                                            })
+                                                            .await;
+                                                        let _ = this.update(cx, |view, cx| {
+                                                            if let Some(p) =
+                                                                view.docker_panels.get_mut(&cell_id)
+                                                            {
+                                                                p.busy_services.remove(&name);
+                                                                match res {
+                                                                    Ok((cid, snap, logs)) => {
+                                                                        p.record_started_container(
+                                                                            &cid,
+                                                                        );
+                                                                        p.snapshot = snap;
+                                                                        p.selected_container_id =
+                                                                            Some(cid);
+                                                                        p.selected_logs = logs;
+                                                                        p.last_error = None;
+                                                                        p.pending_scroll_to_bottom =
+                                                                            true;
+                                                                    }
+                                                                    Err(err) => {
+                                                                        p.last_error = Some(err);
+                                                                    }
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .detach();
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let docker_context_menu_overlay: Option<AnyElement> =
+            self.docker_context_menu.as_ref().map(|menu| {
+                let pos = menu.position;
+                let cell_id = menu.cell_id;
+                let service_id = menu.service_id.clone();
+                let container_id = menu.container_id.clone();
+                let is_running = menu.is_running;
+                let hover_item_bg = theme.secondary;
+                let menu_x = f32::from(pos.x).max(8.0);
+                let menu_y = f32::from(pos.y) + 4.0;
+                let is_es = self.state.locale == Locale::Es;
+                let lbl_edit = if is_es { "Editar" } else { "Edit" };
+                let lbl_delete = if is_es { "Eliminar" } else { "Delete" };
+                let svc_for_edit = service_id.clone();
+                let cid_for_edit = container_id.clone();
+                let svc_for_del = service_id;
+                let cid_for_del = container_id;
+
+                div()
+                    .id("dk-ctx-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.docker_context_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.docker_context_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("dk-ctx-menu")
+                            .occlude()
+                            .absolute()
+                            .left(px(menu_x))
+                            .top(px(menu_y))
+                            .w(px(150.0))
+                            .v_flex()
+                            .p_1()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .id("dk-ctx-edit")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.docker_context_menu = None;
+                                        let Some(svc) = this
+                                            .docker_panels
+                                            .get(&cell_id)
+                                            .and_then(|p| {
+                                                p.configured_services
+                                                    .iter()
+                                                    .find(|s| s.id == svc_for_edit)
+                                                    .cloned()
+                                            })
+                                        else {
+                                            cx.notify();
+                                            return;
+                                        };
+                                        let is_es_l = this.state.locale == Locale::Es;
+                                        let name_ph = if is_es_l { "Nombre (ej. mongodb)" } else { "Name (e.g. mongodb)" };
+                                        let img_ph = if is_es_l { "Imagen (ej. mongo:latest)" } else { "Image (e.g. mongo:latest)" };
+                                        let host_ph = if is_es_l { "Puerto host" } else { "Host port" };
+                                        let client_ph = if is_es_l { "Puerto cliente" } else { "Container port" };
+                                        let extra_ph = if is_es_l { "Ej. --cpus 1.5 --privileged" } else { "e.g. --cpus 1.5 --privileged" };
+
+                                        let name_input = cx.new(|cx| {
+                                            let mut st = InputState::new(window, cx).placeholder(name_ph);
+                                            st.set_value(&svc.id, window, cx);
+                                            st
+                                        });
+                                        let image_input = cx.new(|cx| {
+                                            let mut st = InputState::new(window, cx).placeholder(img_ph);
+                                            st.set_value(&svc.image, window, cx);
+                                            st
+                                        });
+                                        let (host_port_val, client_port_val) = svc
+                                            .ports
+                                            .first()
+                                            .map(|p| {
+                                                if let Some((h, c)) = p.split_once(':') {
+                                                    (h.trim().to_string(), c.trim().to_string())
+                                                } else {
+                                                    (String::new(), p.trim().to_string())
+                                                }
+                                            })
+                                            .unwrap_or_default();
+                                        let host_port_input = cx.new(|cx| {
+                                            let mut st = InputState::new(window, cx).placeholder(host_ph);
+                                            st.set_value(&host_port_val, window, cx);
+                                            st
+                                        });
+                                        let container_port_input = cx.new(|cx| {
+                                            let mut st = InputState::new(window, cx).placeholder(client_ph);
+                                            st.set_value(&client_port_val, window, cx);
+                                            st
+                                        });
+                                        let extra_val = svc.extra_args.clone().unwrap_or_default();
+                                        let extra_args_input = cx.new(|cx| {
+                                            let mut st = InputState::new(window, cx).placeholder(extra_ph);
+                                            st.set_value(&extra_val, window, cx);
+                                            st
+                                        });
+
+                                        let mut env_pairs: Vec<(String, String)> =
+                                            svc.environment.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                                        env_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                                        let env_rows: Vec<DockerEnvRow> = env_pairs
+                                            .into_iter()
+                                            .map(|(k, v)| DockerEnvRow {
+                                                key_input: cx.new(|cx| {
+                                                    let mut st = InputState::new(window, cx).placeholder(if is_es_l { "Variable" } else { "Key" });
+                                                    st.set_value(&k, window, cx);
+                                                    st
+                                                }),
+                                                value_input: cx.new(|cx| {
+                                                    let mut st = InputState::new(window, cx).placeholder(if is_es_l { "Valor" } else { "Value" });
+                                                    st.set_value(&v, window, cx);
+                                                    st
+                                                }),
+                                            })
+                                            .collect();
+
+                                        let volume_rows: Vec<DockerVolumeRow> = svc
+                                            .volumes
+                                            .iter()
+                                            .map(|vol| {
+                                                let (src_v, tgt_v) = if let Some((s, t)) = vol.split_once(':') {
+                                                    (s.trim().to_string(), t.trim().to_string())
+                                                } else {
+                                                    (vol.trim().to_string(), String::new())
+                                                };
+                                                DockerVolumeRow {
+                                                    source_input: cx.new(|cx| {
+                                                        let mut st = InputState::new(window, cx).placeholder(if is_es_l { "Volumen o ruta host" } else { "Volume or host path" });
+                                                        st.set_value(&src_v, window, cx);
+                                                        st
+                                                    }),
+                                                    target_input: cx.new(|cx| {
+                                                        let mut st = InputState::new(window, cx).placeholder("/data/db");
+                                                        st.set_value(&tgt_v, window, cx);
+                                                        st
+                                                    }),
+                                                    dropdown_open: false,
+                                                }
+                                            })
+                                            .collect();
+
+                                        let mut network_options = vec![
+                                            "bridge".to_string(),
+                                            "host".to_string(),
+                                            "none".to_string(),
+                                        ];
+                                        let selected_network_index = if let Some(net) = svc.network.as_deref() {
+                                            if let Some(pos) = network_options.iter().position(|n| n == net) {
+                                                pos
+                                            } else {
+                                                network_options.push(net.to_string());
+                                                network_options.len() - 1
+                                            }
+                                        } else {
+                                            0
+                                        };
+                                        let restart_options = vec![
+                                            "no",
+                                            "always",
+                                            "unless-stopped",
+                                            "on-failure",
+                                        ];
+                                        let selected_restart_index = svc
+                                            .restart_policy
+                                            .as_deref()
+                                            .and_then(|p| restart_options.iter().position(|r| *r == p))
+                                            .unwrap_or(0);
+                                        let has_advanced = !env_rows.is_empty()
+                                            || !volume_rows.is_empty()
+                                            || !svc.ports.is_empty()
+                                            || svc.network.as_deref().is_some_and(|n| n != "bridge")
+                                            || svc.restart_policy.as_deref().is_some_and(|r| r != "no")
+                                            || svc.extra_args.as_deref().is_some_and(|e| !e.trim().is_empty());
+
+                                        this.docker_create_modal = Some(DockerCreateModal {
+                                            cell_id,
+                                            editing_service_id: Some(svc.id.clone()),
+                                            was_running: is_running,
+                                            existing_container_id: cid_for_edit.clone(),
+                                            name_input,
+                                            image_input,
+                                            auto_start: svc.auto_start,
+                                            show_advanced: has_advanced,
+                                            env_rows,
+                                            volume_rows,
+                                            available_volumes: Vec::new(),
+                                            network_options,
+                                            selected_network_index,
+                                            network_dropdown_open: false,
+                                            host_port_input,
+                                            container_port_input,
+                                            restart_options,
+                                            selected_restart_index,
+                                            restart_dropdown_open: false,
+                                            extra_args_input,
+                                            error: None,
+                                        });
+                                        cx.notify();
+                                        cx.spawn(async move |this, cx| {
+                                            let (volumes, networks) = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    (list_docker_volumes(), list_docker_networks())
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |view, cx| {
+                                                if let Some(m) = view.docker_create_modal.as_mut() {
+                                                    m.available_volumes = volumes;
+                                                    if !networks.is_empty() {
+                                                        let current = m
+                                                            .network_options
+                                                            .get(m.selected_network_index)
+                                                            .cloned();
+                                                        m.network_options = networks;
+                                                        if let Some(cur) = current {
+                                                            if let Some(pos) = m
+                                                                .network_options
+                                                                .iter()
+                                                                .position(|n| n == &cur)
+                                                            {
+                                                                m.selected_network_index = pos;
+                                                            } else {
+                                                                m.network_options.push(cur);
+                                                                m.selected_network_index =
+                                                                    m.network_options.len() - 1;
+                                                            }
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .detach();
+                                    }))
+                                    .child(lbl_edit),
+                            )
+                            .child(
+                                div()
+                                    .id("dk-ctx-delete")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.danger)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.docker_context_menu = None;
+                                        this.docker_delete_confirm =
+                                            Some(DockerDeleteConfirmModal {
+                                                cell_id,
+                                                service_id: svc_for_del.clone(),
+                                                container_id: cid_for_del.clone(),
+                                                is_running,
+                                            });
+                                        cx.notify();
+                                    }))
+                                    .child(lbl_delete),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let docker_delete_confirm_overlay: Option<AnyElement> =
+            self.docker_delete_confirm.as_ref().map(|confirm| {
+                let cell_id = confirm.cell_id;
+                let service_id = confirm.service_id.clone();
+                let container_id = confirm.container_id.clone();
+                let is_running = confirm.is_running;
+                let is_es = self.state.locale == Locale::Es;
+                let title = if is_es {
+                    "Eliminar contenedor"
+                } else {
+                    "Delete container"
+                };
+                let prompt = if is_es {
+                    if is_running {
+                        format!(
+                            "¿Deseas eliminar \"{service_id}\"? El contenedor está corriendo y se detendrá."
+                        )
+                    } else {
+                        format!("¿Deseas eliminar \"{service_id}\" del workspace?")
+                    }
+                } else if is_running {
+                    format!(
+                        "Do you want to delete \"{service_id}\"? The running container will be stopped."
+                    )
+                } else {
+                    format!("Do you want to delete \"{service_id}\" from the workspace?")
+                };
+
+                div()
+                    .id("dk-del-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.docker_delete_confirm = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("dk-del-modal")
+                            .occlude()
+                            .v_flex()
+                            .w(px(380.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(prompt),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("dk-del-cancel")
+                                            .small()
+                                            .ghost()
+                                            .label(if is_es { "Cancelar" } else { "Cancel" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.docker_delete_confirm = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("dk-del-confirm")
+                                            .small()
+                                            .danger()
+                                            .label(if is_es { "Eliminar" } else { "Delete" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.docker_delete_confirm = None;
+                                                if let Some(cfg_path) =
+                                                    &this.state.workspace_config_path
+                                                    && let Ok(mut cfg) =
+                                                        WorkspaceConfig::load_from_file(cfg_path)
+                                                {
+                                                    cfg.services
+                                                        .docker
+                                                        .retain(|s| s.id != service_id);
+                                                    let _ = cfg.save_to_file(cfg_path);
+                                                }
+                                                let ws_id = this.state.workspace_id.clone();
+                                                let target = container_id
+                                                    .clone()
+                                                    .unwrap_or_else(|| {
+                                                        forja_container_name(&ws_id, &service_id)
+                                                    });
+                                                let cid_removed = container_id.clone();
+                                                if let Some(p) =
+                                                    this.docker_panels.get_mut(&cell_id)
+                                                {
+                                                    p.configured_services
+                                                        .retain(|s| s.id != service_id);
+                                                    p.busy_services.remove(&service_id);
+                                                    if let Some(cid) = cid_removed.as_deref() {
+                                                        p.remove_started_container(cid);
+                                                    }
+                                                    if cid_removed.is_some()
+                                                        && p.selected_container_id == cid_removed
+                                                    {
+                                                        p.selected_container_id = None;
+                                                        p.selected_logs.clear();
+                                                    }
+                                                }
+                                                cx.notify();
+                                                cx.spawn(async move |this, cx| {
+                                                    let snap = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            let _ =
+                                                                stop_and_remove_container(&target);
+                                                            inspect_docker()
+                                                        })
+                                                        .await;
+                                                    let _ = this.update(cx, |view, cx| {
+                                                        if let Some(p) =
+                                                            view.docker_panels.get_mut(&cell_id)
+                                                        {
+                                                            p.snapshot = snap;
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let git_repo_menu_overlay: Option<AnyElement> = self.git_repo_menu.as_ref().map(|menu| {
+            let pos = menu.position;
+            let cell_id = menu.cell_id;
+            let hover_item_bg = theme.secondary;
+            let menu_w = 210.0_f32;
+            let menu_x = f32::from(pos.x).max(8.0);
+            let menu_y = f32::from(pos.y) + 12.0;
+            let is_es = self.state.locale == Locale::Es;
+            let lbl_new = if is_es {
+                "Nuevo repositorio"
+            } else {
+                "New repository"
+            };
+            let lbl_open = if is_es {
+                "Abrir repositorio"
+            } else {
+                "Open repository"
+            };
+            let lbl_clone = if is_es {
+                "Clonar repositorio"
+            } else {
+                "Clone repository"
+            };
+
+            div()
+                .id("git-repo-menu-backdrop")
+                .occlude()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.git_repo_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.git_repo_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("git-repo-menu")
+                        .occlude()
+                        .v_flex()
+                        .absolute()
+                        .left(px(menu_x))
+                        .top(px(menu_y))
+                        .w(px(menu_w))
+                        .p_1()
+                        .gap_0p5()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .shadow_md()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .id("git-menu-new-repo")
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .hover(move |s| s.bg(hover_item_bg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.git_repo_menu = None;
+                                    let prompt = if is_es {
+                                        "Seleccionar carpeta para nuevo repositorio"
+                                    } else {
+                                        "Select folder for new repository"
+                                    };
+                                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                                        files: false,
+                                        directories: true,
+                                        multiple: false,
+                                        prompt: Some(prompt.into()),
+                                    });
+                                    cx.spawn_in(window, async move |view, cx| {
+                                        if let Ok(Ok(Some(paths))) = rx.await
+                                            && let Some(dir) = paths.into_iter().next()
+                                        {
+                                            let _ = view.update_in(cx, |this, _, cx| {
+                                                match init_repo(&dir) {
+                                                    Ok(()) => {
+                                                        let canon =
+                                                            this.add_folder_to_workspace(dir);
+                                                        if let Some(p) =
+                                                            this.git_panels.get_mut(&cell_id)
+                                                        {
+                                                            p.selected_repo_path = Some(canon);
+                                                            p.selected_commit_id = None;
+                                                            p.selected_file = None;
+                                                            p.last_error = None;
+                                                        }
+                                                        this.status_message = if is_es {
+                                                            "Repositorio inicializado y agregado al workspace".into()
+                                                        } else {
+                                                            "Repository initialized and added to workspace".into()
+                                                        };
+                                                    }
+                                                    Err(err) => {
+                                                        if let Some(p) =
+                                                            this.git_panels.get_mut(&cell_id)
+                                                        {
+                                                            p.last_error = Some(err.to_string());
+                                                        }
+                                                    }
+                                                }
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg()
+                                        .path(ICON_FOLDER_PLUS_OUTLINE)
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme.foreground),
+                                )
+                                .child(lbl_new),
+                        )
+                        .child(
+                            div()
+                                .id("git-menu-open-repo")
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .hover(move |s| s.bg(hover_item_bg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.git_repo_menu = None;
+                                    let prompt = if is_es {
+                                        "Abrir repositorio Git"
+                                    } else {
+                                        "Open Git repository"
+                                    };
+                                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                                        files: false,
+                                        directories: true,
+                                        multiple: false,
+                                        prompt: Some(prompt.into()),
+                                    });
+                                    cx.spawn_in(window, async move |view, cx| {
+                                        if let Ok(Ok(Some(paths))) = rx.await
+                                            && let Some(dir) = paths.into_iter().next()
+                                        {
+                                            let _ = view.update_in(cx, |this, _, cx| {
+                                                match open_existing_repo(&dir) {
+                                                    Ok(canon) => {
+                                                        let canon =
+                                                            this.add_folder_to_workspace(canon);
+                                                        if let Some(p) =
+                                                            this.git_panels.get_mut(&cell_id)
+                                                        {
+                                                            p.selected_repo_path = Some(canon);
+                                                            p.selected_commit_id = None;
+                                                            p.selected_file = None;
+                                                            p.last_error = None;
+                                                        }
+                                                        this.status_message = if is_es {
+                                                            "Repositorio abierto y agregado al workspace".into()
+                                                        } else {
+                                                            "Repository opened and added to workspace".into()
+                                                        };
+                                                    }
+                                                    Err(err) => {
+                                                        if let Some(p) =
+                                                            this.git_panels.get_mut(&cell_id)
+                                                        {
+                                                            p.last_error = Some(err.to_string());
+                                                        }
+                                                    }
+                                                }
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg()
+                                        .path(ICON_FOLDER_OUTLINE)
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme.foreground),
+                                )
+                                .child(lbl_open),
+                        )
+                        .child(
+                            div()
+                                .id("git-menu-clone-repo")
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .hover(move |s| s.bg(hover_item_bg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.git_repo_menu = None;
+                                    let default_dest = if this
+                                        .state
+                                        .workspace_root
+                                        .join(".git")
+                                        .exists()
+                                    {
+                                        this.state
+                                            .workspace_root
+                                            .parent()
+                                            .unwrap_or(&this.state.workspace_root)
+                                            .to_path_buf()
+                                    } else {
+                                        this.state.workspace_root.clone()
+                                    };
+                                    let source_url_input = cx.new(|cx| {
+                                        InputState::new(window, cx)
+                                            .placeholder("https://github.com/org/repo.git")
+                                    });
+                                    let repo_name_input = cx.new(|cx| {
+                                        InputState::new(window, cx)
+                                            .placeholder(if is_es { "Opcional (se deduce de la URL)" } else { "Optional (auto-detected from URL)" })
+                                    });
+                                    let dest_str = default_dest.to_string_lossy().into_owned();
+                                    let dest_path_input = cx.new(|cx| {
+                                        let mut st = InputState::new(window, cx);
+                                        st.set_value(&dest_str, window, cx);
+                                        st
+                                    });
+                                    this.git_clone_modal = Some(GitCloneRepoModal {
+                                        cell_id,
+                                        source_url_input,
+                                        repo_name_input,
+                                        dest_path_input,
+                                        cloning: false,
+                                        error: None,
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg()
+                                        .path(ICON_TRAY_ARROW_DOWN)
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme.foreground),
+                                )
+                                .child(lbl_clone),
+                        ),
+                )
+                .into_any_element()
+        });
+
+        let git_clone_modal_overlay: Option<AnyElement> =
+            self.git_clone_modal.as_ref().map(|modal| {
+                let is_es = self.state.locale == Locale::Es;
+                let title = if is_es {
+                    "Clonar repositorio"
+                } else {
+                    "Clone Repository"
+                };
+                let lbl_source = "Source URL";
+                let lbl_name = "Repository Name";
+                let lbl_dest = "Destination Path";
+                let lbl_cancel = t(self.state.locale, TextKey::BtnCancel);
+                let lbl_clone = if modal.cloning {
+                    if is_es { "Clonando..." } else { "Cloning..." }
+                } else {
+                    "Clone"
+                };
+
+                let cell_id = modal.cell_id;
+                let source_url_input = modal.source_url_input.clone();
+                let repo_name_input = modal.repo_name_input.clone();
+                let dest_path_input = modal.dest_path_input.clone();
+                let dest_path_browse = dest_path_input.clone();
+                let source_url_submit = source_url_input.clone();
+                let repo_name_submit = repo_name_input.clone();
+                let dest_path_submit = dest_path_input.clone();
+                let cloning = modal.cloning;
+                let err_msg = modal.error.clone();
+
+                div()
+                    .id("git-clone-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.git_clone_modal.as_ref().is_some_and(|m| m.cloning) {
+                                this.git_clone_modal = None;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.git_clone_modal.as_ref().is_some_and(|m| m.cloning) {
+                                this.git_clone_modal = None;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("git-clone-modal")
+                            .occlude()
+                            .v_flex()
+                            .w(px(520.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(125.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(lbl_source),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(Input::new(&source_url_input).small())),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(125.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(lbl_name),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(Input::new(&repo_name_input).small())),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(125.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(lbl_dest),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(Input::new(&dest_path_input).small()))
+                                    .child(
+                                        Button::new("git-clone-browse")
+                                            .small()
+                                            .label("...")
+                                            .on_click(cx.listener(move |_, _, window, cx| {
+                                                let prompt = if is_es {
+                                                    "Seleccionar carpeta destino"
+                                                } else {
+                                                    "Select destination folder"
+                                                };
+                                                let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                    files: false,
+                                                    directories: true,
+                                                    multiple: false,
+                                                    prompt: Some(prompt.into()),
+                                                });
+                                                let input_ref = dest_path_browse.clone();
+                                                cx.spawn_in(window, async move |_, cx| {
+                                                    if let Ok(Ok(Some(paths))) = rx.await
+                                                        && let Some(dir) = paths.into_iter().next()
+                                                    {
+                                                        let dir_str =
+                                                            dir.to_string_lossy().into_owned();
+                                                        let _ = cx.update(|window, cx| {
+                                                            input_ref.update(cx, |st, cx| {
+                                                                st.set_value(&dir_str, window, cx);
+                                                            });
+                                                        });
+                                                    }
+                                                })
+                                                .detach();
+                                            })),
+                                    ),
+                            )
+                            .when_some(err_msg, |el, err| {
+                                el.child(div().text_xs().text_color(theme.danger).child(err))
+                            })
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("git-clone-cancel")
+                                            .ghost()
+                                            .small()
+                                            .label(lbl_cancel)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this
+                                                    .git_clone_modal
+                                                    .as_ref()
+                                                    .is_some_and(|m| m.cloning)
+                                                {
+                                                    this.git_clone_modal = None;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("git-clone-submit")
+                                            .primary()
+                                            .small()
+                                            .label(lbl_clone)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if cloning {
+                                                    return;
+                                                }
+                                                let source_url = source_url_submit
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                let repo_name = repo_name_submit
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                let dest_path = dest_path_submit
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if source_url.is_empty() || dest_path.is_empty() {
+                                                    if let Some(m) = this.git_clone_modal.as_mut() {
+                                                        m.error = Some(if is_es {
+                                                            "Source URL y Destination Path son obligatorios.".into()
+                                                        } else {
+                                                            "Source URL and Destination Path are required.".into()
+                                                        });
+                                                    }
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                if let Some(m) = this.git_clone_modal.as_mut() {
+                                                    m.cloning = true;
+                                                    m.error = None;
+                                                }
+                                                cx.notify();
+
+                                                let dest_buf = PathBuf::from(&dest_path);
+                                                let opt_name = if repo_name.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(repo_name)
+                                                };
+                                                let task = cx.background_executor().spawn(
+                                                    async move {
+                                                        clone_repo(
+                                                            &source_url,
+                                                            &dest_buf,
+                                                            opt_name.as_deref(),
+                                                        )
+                                                    },
+                                                );
+                                                cx.spawn_in(window, async move |view, cx| {
+                                                    let res = task.await;
+                                                    let _ = view.update_in(cx, |this, _, cx| {
+                                                        match res {
+                                                            Ok(canon) => {
+                                                                let canon = this
+                                                                    .add_folder_to_workspace(canon);
+                                                                if let Some(p) = this
+                                                                    .git_panels
+                                                                    .get_mut(&cell_id)
+                                                                {
+                                                                    p.selected_repo_path =
+                                                                        Some(canon);
+                                                                    p.selected_commit_id = None;
+                                                                    p.selected_file = None;
+                                                                    p.last_error = None;
+                                                                }
+                                                                this.git_clone_modal = None;
+                                                                this.status_message = if is_es {
+                                                                    "Repositorio clonado y agregado al workspace".into()
+                                                                } else {
+                                                                    "Repository cloned and added to workspace".into()
+                                                                };
+                                                            }
+                                                            Err(err) => {
+                                                                if let Some(m) =
+                                                                    this.git_clone_modal.as_mut()
+                                                                {
+                                                                    m.cloning = false;
+                                                                    m.error =
+                                                                        Some(err.to_string());
+                                                                }
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
         div()
             .id(ElementId::Name(
                 format!("win-root-{}", self.target_window_id).into(),
@@ -12171,10 +15272,27 @@ impl Render for TilingGridView {
                 if this.markdown_editor_options_menu.take().is_some() {
                     changed = true;
                 }
+                if this.git_repo_menu.take().is_some() {
+                    changed = true;
+                }
+                if !this.git_clone_modal.as_ref().is_some_and(|m| m.cloning)
+                    && this.git_clone_modal.take().is_some()
+                {
+                    changed = true;
+                }
                 if this.markdown_editor_save_confirm.take().is_some() {
                     changed = true;
                 }
                 if this.process_create_modal.take().is_some() {
+                    changed = true;
+                }
+                if this.docker_create_modal.take().is_some() {
+                    changed = true;
+                }
+                if this.docker_context_menu.take().is_some() {
+                    changed = true;
+                }
+                if this.docker_delete_confirm.take().is_some() {
                     changed = true;
                 }
                 if changed {
@@ -12290,6 +15408,11 @@ impl Render for TilingGridView {
                 el.child(overlay)
             })
             .when_some(process_create_overlay, |el, overlay| el.child(overlay))
+            .when_some(docker_create_overlay, |el, overlay| el.child(overlay))
+            .when_some(docker_context_menu_overlay, |el, overlay| el.child(overlay))
+            .when_some(docker_delete_confirm_overlay, |el, overlay| el.child(overlay))
+            .when_some(git_repo_menu_overlay, |el, overlay| el.child(overlay))
+            .when_some(git_clone_modal_overlay, |el, overlay| el.child(overlay))
     }
 }
 

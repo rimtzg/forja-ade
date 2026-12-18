@@ -18,7 +18,9 @@ use chat::ChatHub;
 use forja_core::{Locale, PortAllocator, WorkspaceConfig};
 use forja_mcp::{ForjaWorkspaceBackend, McpServer, bind_and_serve};
 use forja_storage::{Storage, default_db_path};
-use forja_tools::{CdpController, ProcessOrchestrator, PtyManager};
+use forja_tools::{
+    CdpController, ProcessOrchestrator, PtyManager, run_configured_service, stop_containers_sync,
+};
 use gpui_kit::{App, KeyBinding};
 use grid::{
     AppearancePreference, AppearanceSettings, AppearanceTarget, CloseActiveTab,
@@ -28,9 +30,21 @@ use grid::{
     install_custom_themes, open_window_for_state,
 };
 use launcher::{LauncherContext, WorkspaceOpenRequest, open_launcher_window};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+fn stop_all_docker_containers_sync(ids: &Arc<Mutex<HashSet<String>>>) {
+    let drained: Vec<String> = ids
+        .lock()
+        .expect("mutex active_docker_ids envenenado")
+        .drain()
+        .collect();
+    if !drained.is_empty() {
+        stop_containers_sync(&drained);
+    }
+}
 
 fn parse_workspace_arg<I>(args: I) -> Option<PathBuf>
 where
@@ -173,10 +187,36 @@ fn launch_workspace_session(
     if let Some(prev) = prev_orch {
         prev.stop_all_sync();
     }
+    stop_all_docker_containers_sync(&ctx.active_docker_ids);
     let orch_start = Arc::clone(&orchestrator);
     ctx.runtime.spawn(async move {
         let _ = orch_start.start_auto_processes().await;
     });
+
+    let app_started_docker_ids = Arc::clone(&ctx.active_docker_ids);
+    if let Some(cfg) = &config_opt {
+        let auto_docker: Vec<_> = cfg
+            .services
+            .docker
+            .iter()
+            .filter(|s| s.auto_start)
+            .cloned()
+            .collect();
+        if !auto_docker.is_empty() {
+            let ws_id_docker = workspace_id.clone();
+            let started_ids_bg = Arc::clone(&app_started_docker_ids);
+            ctx.runtime.spawn_blocking(move || {
+                for svc in auto_docker {
+                    if let Ok(cid) = run_configured_service(&ws_id_docker, &svc) {
+                        started_ids_bg
+                            .lock()
+                            .expect("mutex app_started_docker_ids envenenado")
+                            .insert(cid);
+                    }
+                }
+            });
+        }
+    }
 
     let main_window_id = layout.main_window.id;
     let detached_ids: Vec<_> = layout.detached_windows.iter().map(|w| w.id).collect();
@@ -229,6 +269,7 @@ fn launch_workspace_session(
         runtime: Arc::clone(&ctx.runtime),
         pty_manager,
         orchestrator,
+        app_started_docker_ids,
         chat_hub,
         cdp,
         mcp_addr,
@@ -337,6 +378,7 @@ fn main() -> anyhow::Result<()> {
         is_quitting: Arc::new(AtomicBool::new(false)),
         is_switching_workspace: Arc::new(AtomicBool::new(false)),
         active_orchestrator: Arc::new(Mutex::new(None)),
+        active_docker_ids: Arc::new(Mutex::new(HashSet::new())),
     };
 
     gpui_kit::application()
@@ -361,6 +403,7 @@ fn main() -> anyhow::Result<()> {
 
             let is_quitting_for_action = Arc::clone(&launcher_ctx.is_quitting);
             let orch_for_quit_action = Arc::clone(&launcher_ctx.active_orchestrator);
+            let docker_for_quit_action = Arc::clone(&launcher_ctx.active_docker_ids);
             cx.on_action(move |_: &QuitApp, cx| {
                 is_quitting_for_action.store(true, Ordering::SeqCst);
                 if let Some(orch) = orch_for_quit_action
@@ -370,19 +413,23 @@ fn main() -> anyhow::Result<()> {
                 {
                     orch.stop_all_sync();
                 }
+                stop_all_docker_containers_sync(&docker_for_quit_action);
                 cx.quit();
             });
 
             let orch_for_app_quit = Arc::clone(&launcher_ctx.active_orchestrator);
+            let docker_for_app_quit = Arc::clone(&launcher_ctx.active_docker_ids);
             cx.on_app_quit(move |_cx| {
                 let orch = orch_for_app_quit
                     .lock()
                     .expect("mutex active_orchestrator envenenado")
                     .take();
+                let docker_ids = Arc::clone(&docker_for_app_quit);
                 async move {
                     if let Some(orch) = orch {
                         orch.stop_all_sync();
                     }
+                    stop_all_docker_containers_sync(&docker_ids);
                 }
             })
             .detach();
@@ -474,6 +521,7 @@ fn main() -> anyhow::Result<()> {
             cx.set_menus(build_app_menus(locale, initial_appearance));
             let is_switching_for_close = Arc::clone(&launcher_ctx.is_switching_workspace);
             let orch_for_close = Arc::clone(&launcher_ctx.active_orchestrator);
+            let docker_for_close = Arc::clone(&launcher_ctx.active_docker_ids);
             cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() && !is_switching_for_close.load(Ordering::SeqCst) {
                     if let Some(orch) = orch_for_close
@@ -483,6 +531,7 @@ fn main() -> anyhow::Result<()> {
                     {
                         orch.stop_all_sync();
                     }
+                    stop_all_docker_containers_sync(&docker_for_close);
                     cx.quit();
                 }
             })

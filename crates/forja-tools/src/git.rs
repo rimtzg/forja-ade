@@ -4,7 +4,7 @@ use git2::{
     BranchType, DiffFormat, DiffOptions, IndexAddOption, Repository, Signature, Status, StatusOptions,
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Cambio de archivo detectado en el árbol de trabajo o en el índice (*staging*).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -478,6 +478,100 @@ pub fn push_repo(repo_path: &Path) -> anyhow::Result<String> {
     )
 }
 
+/// Inicializa un nuevo repositorio Git en `repo_path` (creando la carpeta si no existe).
+pub fn init_repo(repo_path: &Path) -> anyhow::Result<()> {
+    if !repo_path.exists() {
+        std::fs::create_dir_all(repo_path)
+            .with_context(|| format!("No se pudo crear la carpeta {:?}", repo_path))?;
+    } else if !repo_path.is_dir() {
+        anyhow::bail!("La ruta {:?} no es una carpeta válida.", repo_path);
+    }
+    Repository::init(repo_path)
+        .with_context(|| format!("No se pudo inicializar el repositorio Git en {:?}", repo_path))?;
+    Ok(())
+}
+
+/// Verifica que `repo_path` sea un repositorio Git ya inicializado (sin escalar a carpetas padre).
+pub fn open_existing_repo(repo_path: &Path) -> anyhow::Result<PathBuf> {
+    if !repo_path.is_dir() {
+        anyhow::bail!("La carpeta {:?} no existe.", repo_path);
+    }
+    Repository::open(repo_path).map_err(|_| {
+        anyhow::anyhow!(
+            "No se encontró un repositorio Git inicializado en {:?}",
+            repo_path
+        )
+    })?;
+    Ok(std::fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf()))
+}
+
+/// Extrae el nombre sugerido de carpeta a partir de una URL Git (HTTPS, SSH, etc.).
+pub fn derive_repo_name_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last_segment = trimmed
+        .rsplit(['/', ':'])
+        .next()
+        .map(str::trim)
+        .unwrap_or("");
+    let name = last_segment
+        .strip_suffix(".git")
+        .unwrap_or(last_segment)
+        .trim();
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// Clona un repositorio Git desde `source_url` dentro de `dest_parent`, usando `repo_name` si se especifica.
+pub fn clone_repo(
+    source_url: &str,
+    dest_parent: &Path,
+    repo_name: Option<&str>,
+) -> anyhow::Result<PathBuf> {
+    let url = source_url.trim();
+    if url.is_empty() {
+        anyhow::bail!("La URL de origen no puede estar vacía.");
+    }
+
+    let folder_name = match repo_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => name.to_string(),
+        None => derive_repo_name_from_url(url)
+            .ok_or_else(|| anyhow::anyhow!("No se pudo deducir el nombre del repositorio desde la URL."))?,
+    };
+    if folder_name.contains('/') || folder_name.contains('\\') || folder_name == "." || folder_name == ".." {
+        anyhow::bail!("Nombre de repositorio inválido: {folder_name}");
+    }
+
+    if !dest_parent.exists() {
+        std::fs::create_dir_all(dest_parent)
+            .with_context(|| format!("No se pudo crear la carpeta destino {:?}", dest_parent))?;
+    } else if !dest_parent.is_dir() {
+        anyhow::bail!("La ruta de destino {:?} no es una carpeta válida.", dest_parent);
+    }
+
+    let target_dir = dest_parent.join(&folder_name);
+    if target_dir.exists() {
+        anyhow::bail!("La carpeta de destino {:?} ya existe.", target_dir);
+    }
+
+    let output = std::process::Command::new("git")
+        .args(["clone", "--", url, &target_dir.to_string_lossy()])
+        .output()
+        .context("Error ejecutando git clone")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "{}",
+            summarize_git_output(&output.stderr, &output.stdout, "Error cloning repository")
+        );
+    }
+
+    Ok(std::fs::canonicalize(&target_dir).unwrap_or(target_dir))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,5 +652,71 @@ mod tests {
         let snap = inspect_repo(dir.path(), 10).unwrap();
         assert_eq!(snap.current_branch, "feat/new-login");
         assert!(snap.branches.iter().any(|b| b.name == "feat/new-login" && b.is_head));
+    }
+
+    #[test]
+    fn init_and_open_existing_repo_behavior() {
+        let dir = tempdir().unwrap();
+        let non_git = dir.path().join("plain-folder");
+        std::fs::create_dir_all(&non_git).unwrap();
+
+        assert!(open_existing_repo(&non_git).is_err());
+        assert!(open_existing_repo(&dir.path().join("missing")).is_err());
+
+        init_repo(&non_git).unwrap();
+        let opened = open_existing_repo(&non_git).unwrap();
+        assert!(opened.ends_with("plain-folder"));
+
+        let snap = inspect_repo(&opened, 10).unwrap();
+        assert!(snap.staged.is_empty());
+
+        // Subcarpeta sin inicializar dentro de un repo padre debe fallar con open_existing_repo
+        let nested = non_git.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(open_existing_repo(&nested).is_err());
+    }
+
+    #[test]
+    fn derive_repo_name_from_url_handles_common_formats() {
+        assert_eq!(
+            derive_repo_name_from_url("https://github.com/org/my-repo.git"),
+            Some("my-repo".to_string())
+        );
+        assert_eq!(
+            derive_repo_name_from_url("https://github.com/org/my-repo/"),
+            Some("my-repo".to_string())
+        );
+        assert_eq!(
+            derive_repo_name_from_url("git@github.com:org/ssh-repo.git"),
+            Some("ssh-repo".to_string())
+        );
+        assert_eq!(derive_repo_name_from_url("   "), None);
+        assert_eq!(derive_repo_name_from_url("https://github.com/org/.git"), None);
+    }
+
+    #[test]
+    fn clone_repo_clones_local_repo_with_derived_and_explicit_names() {
+        let src = tempdir().unwrap();
+        let repo = Repository::init(src.path()).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Tester").unwrap();
+        cfg.set_str("user.email", "tester@forja.local").unwrap();
+        std::fs::write(src.path().join("README.md"), "hello\n").unwrap();
+        stage_file(src.path(), "README.md").unwrap();
+        commit_staged(src.path(), "init").unwrap();
+
+        let dest = tempdir().unwrap();
+        let src_url = src.path().to_string_lossy().to_string();
+
+        // Nombre explícito
+        let cloned_explicit = clone_repo(&src_url, dest.path(), Some("custom-name")).unwrap();
+        assert!(cloned_explicit.ends_with("custom-name"));
+        assert!(open_existing_repo(&cloned_explicit).is_ok());
+
+        // Nombre derivado de la URL
+        let cloned_derived = clone_repo(&src_url, dest.path(), None).unwrap();
+        let expected_name = derive_repo_name_from_url(&src_url).unwrap();
+        assert!(cloned_derived.ends_with(&expected_name));
+        assert!(open_existing_repo(&cloned_derived).is_ok());
     }
 }

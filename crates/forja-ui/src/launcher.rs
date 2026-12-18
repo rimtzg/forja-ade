@@ -6,6 +6,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,6 +39,7 @@ pub struct LauncherContext {
     pub is_quitting: Arc<AtomicBool>,
     pub is_switching_workspace: Arc<AtomicBool>,
     pub active_orchestrator: Arc<Mutex<Option<Arc<forja_tools::ProcessOrchestrator>>>>,
+    pub active_docker_ids: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
