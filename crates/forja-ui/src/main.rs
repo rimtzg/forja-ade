@@ -270,6 +270,7 @@ fn launch_workspace_session(
         pty_manager,
         orchestrator,
         app_started_docker_ids,
+        db_pools: forja_tools::DbPoolManager::new(),
         chat_hub,
         cdp,
         mcp_addr,

@@ -24,7 +24,7 @@ anyhow = "1.0"
 thiserror = "2.0"
 uuid = { version = "1.29", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "migrate"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "chrono", "uuid", "json", "migrate"] }
 git2 = { version = "0.20", default-features = false }
 portable-pty = "0.9"
 directories = "6.0"

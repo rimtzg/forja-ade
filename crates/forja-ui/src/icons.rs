@@ -46,6 +46,12 @@ pub const ICON_TAG_EDIT_OUTLINE: &str = "icons/mdi/tag-edit-outline.svg";
 pub const ICON_IMPORT: &str = "icons/mdi/import.svg";
 pub const ICON_EXPAND_ALL_OUTLINE: &str = "icons/mdi/expand-all-outline.svg";
 pub const ICON_COLLAPSE_ALL_OUTLINE: &str = "icons/mdi/collapse-all-outline.svg";
+pub const ICON_CONNECTION: &str = "icons/mdi/connection.svg";
+pub const ICON_PLUS: &str = "icons/mdi/plus.svg";
+pub const ICON_CHEVRON_DOWN: &str = "icons/mdi/chevron-down.svg";
+pub const ICON_DATABASE: &str = "icons/mdi/database.svg";
+pub const ICON_SERVER: &str = "icons/mdi/server.svg";
+pub const ICON_POWER_PLUG_OFF: &str = "icons/mdi/power-plug-off.svg";
 
 const MDI_ICONS: &[(&str, &[u8])] = &[
     (
@@ -244,6 +250,30 @@ const MDI_ICONS: &[(&str, &[u8])] = &[
         ICON_COLLAPSE_ALL_OUTLINE,
         include_bytes!("../assets/icons/mdi/collapse-all-outline.svg"),
     ),
+    (
+        ICON_CONNECTION,
+        include_bytes!("../assets/icons/mdi/connection.svg"),
+    ),
+    (
+        ICON_PLUS,
+        include_bytes!("../assets/icons/mdi/plus.svg"),
+    ),
+    (
+        ICON_CHEVRON_DOWN,
+        include_bytes!("../assets/icons/mdi/chevron-down.svg"),
+    ),
+    (
+        ICON_DATABASE,
+        include_bytes!("../assets/icons/mdi/database.svg"),
+    ),
+    (
+        ICON_SERVER,
+        include_bytes!("../assets/icons/mdi/server.svg"),
+    ),
+    (
+        ICON_POWER_PLUG_OFF,
+        include_bytes!("../assets/icons/mdi/power-plug-off.svg"),
+    ),
 ];
 
 /// Fuente de assets de Forja ADE que combina los SVG MDI embebidos con los de `gpui_kit::assets::Assets`.
@@ -369,6 +399,12 @@ mod tests {
             ICON_VIEW_SPLIT_VERTICAL,
             ICON_EYE_OUTLINE,
             ICON_FILE_DOCUMENT_OUTLINE,
+            ICON_CONNECTION,
+            ICON_PLUS,
+            ICON_CHEVRON_DOWN,
+            ICON_DATABASE,
+            ICON_SERVER,
+            ICON_POWER_PLUG_OFF,
         ] {
             let bytes = ForjaAssets
                 .load(path)

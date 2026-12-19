@@ -562,6 +562,7 @@ mod tests {
             agents: None,
             permissions: None,
             rest_client: RestClientConfig::default(),
+            databases: Vec::new(),
         }
     }
 

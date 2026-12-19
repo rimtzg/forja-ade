@@ -138,7 +138,12 @@ pub enum ToolTab {
         #[serde(default)]
         expanded_dirs: Vec<String>,
     },
-    DatabaseClient { connection_id: String },
+    DatabaseClient {
+        #[serde(default = "Uuid::new_v4")]
+        instance_id: Uuid,
+        #[serde(default)]
+        connection_id: String,
+    },
     DockerManager,
     MediaPdfViewer { path: String },
     RestClient { active_collection_id: Option<Uuid> },
@@ -1780,7 +1785,7 @@ impl ToolTab {
             Self::ChromiumBrowser { debug_port, .. } => format!("Browser :{debug_port}"),
             Self::MobileEmulator { platform, .. } => format!("Mobile ({platform})"),
             Self::FileManager { .. } => "Archivos".into(),
-            Self::DatabaseClient { connection_id } => format!("DB: {connection_id}"),
+            Self::DatabaseClient { .. } => "Bases de datos".into(),
             Self::DockerManager => "Docker".into(),
             Self::MediaPdfViewer { path } => format!("Media: {}", short_name(path)),
             Self::RestClient { .. } => "REST Client".into(),
@@ -1837,7 +1842,9 @@ impl ToolTab {
                 format!("Emulador {platform}: {device_id}")
             }
             Self::FileManager { current_path, .. } => format!("Directorio activo: {current_path}"),
-            Self::DatabaseClient { connection_id } => format!("Conexión de BD: {connection_id}"),
+            Self::DatabaseClient { connection_id, .. } => {
+                format!("Conexión de BD: {connection_id}")
+            }
             Self::DockerManager => "Orquestador de contenedores Docker/Compose".into(),
             Self::MediaPdfViewer { path } => format!("Visualizador multimedia/PDF: {path}"),
             Self::RestClient { active_collection_id } => match active_collection_id {

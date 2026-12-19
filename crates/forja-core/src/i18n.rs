@@ -253,7 +253,7 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::Es, TextKey::ToolRestClient) => "Cliente REST",
 
         (Locale::En, TextKey::ToolDatabase) => "Databases",
-        (Locale::Es, TextKey::ToolDatabase) => "Bases de Datos",
+        (Locale::Es, TextKey::ToolDatabase) => "Bases de datos",
 
         (Locale::En, TextKey::ToolDocker) => "Docker Manager",
         (Locale::Es, TextKey::ToolDocker) => "Gestor Docker",

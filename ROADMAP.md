@@ -41,7 +41,7 @@ This document tracks the phase-by-phase progress of **Forja ADE** (*Agentic Deve
 ## Phase 4 — Completed
 
 - **Part 4.1:** **Docker container and image manager** (`forja-tools/docker` + `forja-ui/docker`) with container/image listing, `start`/`stop`/`restart` actions, log viewer, and MCP tools (`docker_list`, `docker_logs`).
-- **Part 4.2:** **SQLite database client** (`forja-tools/database` + `forja-ui/database`): table/view explorer, SQL editor, results grid, read-only mode by default (opt-in write), and read-only MCP tools (`db_list_tables`, `db_query`).
+- **Part 4.2:** **SQLite + PostgreSQL database client** (`forja-tools/database` + `forja-ui/database`): connections persisted in `workspace.json` (`databases`) with color and autoconnect, multiple simultaneous connections per tool instance (independent per tab via `instance_id`) sharing pooled connections (`DbPoolManager`), explorer tree (connection → database → table; PostgreSQL lists server databases when the URI has none), per-table result tabs (double-click opens/focuses), SQL editor, scrollable results grid, "Add table" modal (type/default selects, `+` constraints, schema select), read-only mode by default (opt-in write), and read-only MCP tools (`db_list_tables`, `db_query`).
 - **Part 4.3:** **Mobile simulators/emulators panel (iOS & Android)** (`forja-tools/mobile` + `forja-ui/mobile`): detection of `xcrun simctl` simulators and `adb`/`emulator` AVDs/devices, boot/shutdown, screenshot capture, log viewer, and MCP tools (`mobile_list_devices`, `mobile_logs`).
 - **Part 4.4:** **Native Media/PDF viewer** (`forja-tools/media` + `forja-ui/media`): image preview (`png`, `jpg`, `webp`, `svg`, `gif`, `bmp`) and paginated PDF rendering (`pdftoppm` / `sips`), zoom controls, and direct opening from Miller Columns.
 
@@ -49,7 +49,7 @@ This document tracks the phase-by-phase progress of **Forja ADE** (*Agentic Deve
 
 - **Part 5.1 (Completed):** **Command Palette (`Cmd/Ctrl+K`) and File Quick Open (`Cmd/Ctrl+P`)** (`forja-tools/files` + `forja-ui/palette`) with relevance-ranked *fuzzy* search, direct execution of tools/themes/layouts, and instant opening in the active grid.
 - **Recent UI, Terminal & Explorer Improvements:** file explorer view modes (`FileManagerViewMode`), per-tab terminal working directory (`cwd`), and styled ANSI terminal view (`StyledTerminalView`).
-- **Pending — Parts 5.2–5.3:** Cross-platform packaging/distribution and final polish (PostgreSQL/MySQL remain as future extensions for the database client).
+- **Pending — Parts 5.2–5.3:** Cross-platform packaging/distribution and final polish (MySQL remains a future extension for the database client).
 
 ## Phase 6 — Pending
 

@@ -1,6 +1,9 @@
 use crate::cdp::{CdpPanelState, CdpPanelTab};
 use crate::chat::ChatHub;
-use crate::database::DatabasePanelState;
+use crate::database::{
+    DB_CONNECTION_COLORS, DatabasePanelState, DatabaseTableTab, OpenDatabaseConnectionState,
+    parse_hex_color,
+};
 use crate::diff::{DiffLineKind, DiffViewMode, compute_line_diff, to_split_rows};
 use crate::docker::DockerPanelState;
 use crate::editor::{
@@ -8,18 +11,18 @@ use crate::editor::{
 };
 use crate::git::{GitPanelState, UnifiedDiffLineKind, parse_unified_diff};
 use crate::icons::{
-    ICON_CHEVRON_RIGHT, ICON_CODE_TAGS, ICON_COLLAPSE_ALL_OUTLINE, ICON_CONSOLE, ICON_DOTS_VERTICAL,
-    ICON_EXPAND_ALL_OUTLINE, ICON_FILE_CODE_OUTLINE, ICON_FILE_DOCUMENT_OUTLINE,
-    ICON_FILE_IMAGE, ICON_FILE_MINUS, ICON_FILE_PLUS_OUTLINE, ICON_FILE_TREE,
-    ICON_FOLDER_HOME_OUTLINE, ICON_FOLDER_OUTLINE, ICON_FOLDER_PLUS_OUTLINE, ICON_FORMAT_BOLD,
-    ICON_FORMAT_ITALIC, ICON_FORMAT_LIST_BULLETED, ICON_FORMAT_LIST_CHECKS,
-    ICON_FORMAT_LIST_NUMBERED, ICON_FORMAT_QUOTE_CLOSE, ICON_FORMAT_SIZE,
-    ICON_FORMAT_STRIKETHROUGH, ICON_IMPORT, ICON_LINK_VARIANT, ICON_PLAY, ICON_POWERLINE_ARROW,
-    ICON_REDO,
-    ICON_RESTART, ICON_SOURCE_BRANCH, ICON_SOURCE_BRANCH_PLUS, ICON_SOURCE_MERGE, ICON_STOP,
-    ICON_TABLE, ICON_TAG_EDIT_OUTLINE, ICON_TRASH_CAN_OUTLINE, ICON_TRAY_ARROW_DOWN,
-    ICON_TRAY_ARROW_UP, ICON_UNDO, ICON_VIEW_COLUMN_OUTLINE,
-    ICON_VIEW_SPLIT_VERTICAL, current_os_icon, git_status_color, git_status_icon_path,
+    ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CODE_TAGS, ICON_COLLAPSE_ALL_OUTLINE,
+    ICON_CONNECTION, ICON_CONSOLE, ICON_DATABASE, ICON_DOTS_VERTICAL, ICON_EXPAND_ALL_OUTLINE,
+    ICON_FILE_CODE_OUTLINE, ICON_FILE_DOCUMENT_OUTLINE, ICON_FILE_IMAGE, ICON_FILE_MINUS,
+    ICON_FILE_PLUS_OUTLINE, ICON_FILE_TREE, ICON_FOLDER_HOME_OUTLINE, ICON_FOLDER_OUTLINE,
+    ICON_FOLDER_PLUS_OUTLINE, ICON_FORMAT_BOLD, ICON_FORMAT_ITALIC, ICON_FORMAT_LIST_BULLETED,
+    ICON_FORMAT_LIST_CHECKS, ICON_FORMAT_LIST_NUMBERED, ICON_FORMAT_QUOTE_CLOSE, ICON_FORMAT_SIZE,
+    ICON_FORMAT_STRIKETHROUGH, ICON_IMPORT, ICON_LINK_VARIANT, ICON_PLAY, ICON_PLUS,
+    ICON_POWERLINE_ARROW, ICON_POWER_PLUG_OFF, ICON_REDO, ICON_RESTART, ICON_SERVER, ICON_SOURCE_BRANCH,
+    ICON_SOURCE_BRANCH_PLUS, ICON_SOURCE_MERGE, ICON_STOP, ICON_TABLE, ICON_TAG_EDIT_OUTLINE,
+    ICON_TRASH_CAN_OUTLINE, ICON_TRAY_ARROW_DOWN, ICON_TRAY_ARROW_UP, ICON_UNDO,
+    ICON_VIEW_COLUMN_OUTLINE, ICON_VIEW_SPLIT_VERTICAL, current_os_icon, git_status_color,
+    git_status_icon_path,
 };
 use crate::markdown::{MarkdownBuffer, MarkdownFormatAction, split_markdown_blocks};
 use crate::media::MediaViewerState;
@@ -36,24 +39,27 @@ use forja_core::{
     WorkspaceConfig, WorkspaceLayout, t,
 };
 use forja_core::config::{
-    DockerServiceConfig, ProcessConfig, RepositoryConfig, RestClientConfig, RestFormFieldConfig,
-    RestGroupConfig, RestHeaderConfig, RestOpenApiSourceConfig, RestRequestConfig,
+    DatabaseConnectionConfig, DatabaseConnectionKind, DockerServiceConfig, ProcessConfig,
+    RepositoryConfig, RestClientConfig, RestFormFieldConfig, RestGroupConfig, RestHeaderConfig,
+    RestOpenApiSourceConfig, RestRequestConfig,
 };
 use forja_storage::{
     RestHistoryRecord, RestVariableRecord, RestVariableStoreRecord, Storage,
 };
 use forja_tools::{
-    COMMON_HTTP_HEADERS, CdpController, HttpMethod, MediaKind, MobilePlatform, OpenApiImportResult,
-    ProcessOrchestrator, ProcessStatus, PtyManager, RestBodyKind, RestFormField, RestGroup,
-    RestHeader, RestOpenApiSource, RestRequestSpec, boot_device, build_multi_root_file_tree,
+    COMMON_HTTP_HEADERS, CdpController, ColumnDefaultSpec, CreateTableColumnSpec, CreateTableSpec,
+    DbPoolManager, HttpMethod, MediaKind, MobilePlatform, OpenApiImportResult, ProcessOrchestrator,
+    ProcessStatus,
+    PtyManager, RestBodyKind, RestFormField, RestGroup, RestHeader, RestOpenApiSource,
+    RestRequestSpec, boot_device, build_create_table_sql, build_multi_root_file_tree,
     build_multi_root_miller_columns_with_options, capture_device_logs, capture_screenshot,
     checkout_branch, clone_repo, commit_file_diff, commit_files, commit_staged, container_action,
     container_logs, create_branch, create_directory_in, create_file_in, delete_file,
     execute_rest_request, file_diff, forja_container_name, format_byte_size, format_json_body,
     format_xml_body, import_openapi_from_url, init_repo,
-    inspect_docker, inspect_repo, list_docker_networks, list_docker_volumes, list_tables,
-    open_existing_repo, open_in_system_viewer, parse_ansi_lines, pull_repo, push_repo,
-    quote_shell_path, run_configured_service, run_query, shutdown_device, squash_and_merge,
+    inspect_docker, inspect_repo, list_docker_networks, list_docker_volumes, open_existing_repo,
+    open_in_system_viewer, parse_ansi_lines, postgres_uri_database_name, pull_repo, push_repo,
+    quote_shell_path, run_configured_service, shutdown_device, squash_and_merge,
     stage_file, start_docker_daemon, stop_and_remove_container, to_virtual_miller_path,
     unstage_file,
 };
@@ -695,7 +701,8 @@ impl ToolKind {
                 active_collection_id: None,
             },
             Self::DatabaseClient => ToolTab::DatabaseClient {
-                connection_id: "postgres-dev".into(),
+                instance_id: Uuid::new_v4(),
+                connection_id: String::new(),
             },
             Self::DockerManager => ToolTab::DockerManager,
             Self::MobileEmulator => ToolTab::MobileEmulator {
@@ -739,6 +746,7 @@ pub struct SharedAppState {
     pub pty_manager: Arc<PtyManager>,
     pub orchestrator: Arc<ProcessOrchestrator>,
     pub app_started_docker_ids: Arc<Mutex<HashSet<String>>>,
+    pub db_pools: DbPoolManager,
     pub chat_hub: Arc<ChatHub>,
     pub cdp: Arc<CdpController>,
     pub mcp_addr: Option<String>,
@@ -1088,6 +1096,138 @@ struct DockerContextMenu {
 }
 
 #[derive(Clone)]
+struct DatabaseContextMenu {
+    cell_id: Uuid,
+    connection_id: String,
+    position: Point<Pixels>,
+}
+
+#[derive(Clone)]
+struct DatabaseNodeContextMenu {
+    cell_id: Uuid,
+    connection_id: String,
+    database_name: Option<String>,
+    position: Point<Pixels>,
+}
+
+const PG_COLUMN_TYPES: &[&str] = &[
+    "integer",
+    "bigint",
+    "smallint",
+    "serial",
+    "bigserial",
+    "text",
+    "varchar",
+    "boolean",
+    "numeric",
+    "real",
+    "double precision",
+    "date",
+    "time",
+    "timestamp",
+    "timestamptz",
+    "uuid",
+    "json",
+    "jsonb",
+    "bytea",
+];
+
+const SQLITE_COLUMN_TYPES: &[&str] = &["INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColumnDefaultMode {
+    None,
+    Constant,
+    Expression,
+    GeneratedStored,
+    IdentityAlways,
+    IdentityByDefault,
+    SqliteAutoincrement,
+}
+
+impl ColumnDefaultMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "no default",
+            Self::Constant => "constant",
+            Self::Expression => "expression",
+            Self::GeneratedStored => "generated (stored)",
+            Self::IdentityAlways => "identity",
+            Self::IdentityByDefault => "identity by default",
+            Self::SqliteAutoincrement => "autoincrement",
+        }
+    }
+
+    fn needs_input(self) -> bool {
+        matches!(self, Self::Constant | Self::Expression | Self::GeneratedStored)
+    }
+
+    fn options_for(kind: DatabaseConnectionKind) -> &'static [Self] {
+        match kind {
+            DatabaseConnectionKind::Postgres => &[
+                Self::None,
+                Self::Constant,
+                Self::Expression,
+                Self::GeneratedStored,
+                Self::IdentityAlways,
+                Self::IdentityByDefault,
+            ],
+            DatabaseConnectionKind::SqliteFile => &[
+                Self::None,
+                Self::Constant,
+                Self::Expression,
+                Self::SqliteAutoincrement,
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreateTableOpenMenu {
+    Schema,
+    ColumnType(usize),
+    ColumnDefault(usize),
+    ColumnConstraints(usize),
+}
+
+struct CreateTableColumnDraft {
+    name_input: Entity<InputState>,
+    data_type: String,
+    default_mode: ColumnDefaultMode,
+    default_input: Entity<InputState>,
+    primary_key: bool,
+    not_null: bool,
+    unique: bool,
+}
+
+struct DatabaseCreateTableModal {
+    cell_id: Uuid,
+    connection_id: String,
+    kind: DatabaseConnectionKind,
+    target: String,
+    database_name: Option<String>,
+    table_name_input: Entity<InputState>,
+    selected_schema: String,
+    available_schemas: Vec<String>,
+    open_menu: Option<CreateTableOpenMenu>,
+    columns: Vec<CreateTableColumnDraft>,
+    creating: bool,
+    error: Option<String>,
+}
+
+struct DatabaseConnectionModal {
+    cell_id: Uuid,
+    editing_id: Option<String>,
+    name_input: Entity<InputState>,
+    kind: DatabaseConnectionKind,
+    kind_dropdown_open: bool,
+    target_input: Entity<InputState>,
+    color: Option<String>,
+    autoconnect: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
 struct DockerDeleteConfirmModal {
     cell_id: Uuid,
     service_id: String,
@@ -1173,6 +1313,11 @@ pub struct TilingGridView {
     docker_create_modal: Option<DockerCreateModal>,
     docker_context_menu: Option<DockerContextMenu>,
     docker_delete_confirm: Option<DockerDeleteConfirmModal>,
+    database_context_menu: Option<DatabaseContextMenu>,
+    database_node_context_menu: Option<DatabaseNodeContextMenu>,
+    database_connection_modal: Option<DatabaseConnectionModal>,
+    database_create_table_modal: Option<DatabaseCreateTableModal>,
+    last_database_connection_kind: DatabaseConnectionKind,
     git_repo_menu: Option<GitRepoMenu>,
     git_clone_modal: Option<GitCloneRepoModal>,
     active_resize: Option<ActiveResize>,
@@ -1195,6 +1340,18 @@ impl TilingGridView {
             .and_then(|w| w.columns.first())
             .and_then(|c| c.cells.first())
             .map(|cell| cell.id);
+
+        // Restaura el último tipo de conexión de base de datos seleccionado.
+        let last_database_connection_kind: DatabaseConnectionKind = {
+            let storage = state.storage.clone();
+            state
+                .runtime
+                .block_on(async move { storage.get_setting("db_last_connection_kind").await })
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<DatabaseConnectionKind>(&raw).ok())
+                .unwrap_or_default()
+        };
 
         // Restaura el grid activo guardado si todavía existe en esta ventana.
         let saved_active_cell: Option<Uuid> = {
@@ -1467,6 +1624,11 @@ impl TilingGridView {
             docker_create_modal: None,
             docker_context_menu: None,
             docker_delete_confirm: None,
+            database_context_menu: None,
+            database_node_context_menu: None,
+            database_connection_modal: None,
+            database_create_table_modal: None,
+            last_database_connection_kind,
             git_repo_menu: None,
             git_clone_modal: None,
             active_resize: None,
@@ -1928,7 +2090,10 @@ impl TilingGridView {
     ) {
         let target_window_id = self.target_window_id;
         let preferred_cell = self.active_cell_id;
-        let title = tab.display_title();
+        let title = match &tab {
+            ToolTab::DatabaseClient { .. } => t(self.state.locale, TextKey::ToolDatabase).to_string(),
+            _ => tab.display_title(),
+        };
         let new_editor_id = tab.code_editor_id();
         let new_md_editor_id = tab.markdown_editor_id();
 
@@ -2110,8 +2275,43 @@ impl TilingGridView {
             ToolTab::DockerManager => {
                 self.docker_panels.remove(&cell_id);
             }
-            ToolTab::DatabaseClient { .. } => {
-                self.database_panels.remove(&cell_id);
+            ToolTab::DatabaseClient { instance_id, .. } => {
+                let closed_panel = self.database_panels.remove(instance_id);
+                if let Some(panel) = closed_panel {
+                    for open_id in panel.open_connections.keys() {
+                        if let Some(conn) = panel.connections.iter().find(|c| c.id == *open_id) {
+                            self.maybe_close_database_pool(conn.kind, conn.target.clone());
+                        }
+                    }
+                }
+                if self
+                    .database_context_menu
+                    .as_ref()
+                    .is_some_and(|m| m.cell_id == *instance_id)
+                {
+                    self.database_context_menu = None;
+                }
+                if self
+                    .database_node_context_menu
+                    .as_ref()
+                    .is_some_and(|m| m.cell_id == *instance_id)
+                {
+                    self.database_node_context_menu = None;
+                }
+                if self
+                    .database_connection_modal
+                    .as_ref()
+                    .is_some_and(|m| m.cell_id == *instance_id)
+                {
+                    self.database_connection_modal = None;
+                }
+                if self
+                    .database_create_table_modal
+                    .as_ref()
+                    .is_some_and(|m| m.cell_id == *instance_id)
+                {
+                    self.database_create_table_modal = None;
+                }
             }
             ToolTab::MobileEmulator { .. } => {
                 self.mobile_panels.remove(&cell_id);
@@ -10216,50 +10416,773 @@ impl TilingGridView {
             .into_any_element()
     }
 
-    fn load_database_tables(&mut self, cell_id: Uuid, cx: &mut Context<Self>) {
+    fn sync_database_connections_from_panel(&mut self, source_cell_id: Uuid) {
+        let Some(latest) = self
+            .database_panels
+            .get(&source_cell_id)
+            .map(|p| p.connections.clone())
+        else {
+            return;
+        };
+        for (&cid, panel) in self.database_panels.iter_mut() {
+            if cid != source_cell_id {
+                panel.connections = latest.clone();
+            }
+        }
+    }
+
+    fn maybe_close_database_pool(&mut self, kind: DatabaseConnectionKind, target: String) {
+        let trimmed = target.trim();
+        let still_in_use = self.database_panels.values().any(|panel| {
+            panel.open_connections.keys().any(|open_id| {
+                panel.connections.iter().any(|c| {
+                    c.id == *open_id && c.kind == kind && c.target.trim() == trimmed
+                })
+            })
+        });
+        if !still_in_use {
+            let pools = self.state.db_pools.clone();
+            let target_owned = trimmed.to_string();
+            self.state.runtime.spawn(async move {
+                pools.close_target(kind, &target_owned).await;
+            });
+        }
+    }
+
+    fn connect_database_connection(
+        &mut self,
+        cell_id: Uuid,
+        conn: DatabaseConnectionConfig,
+        cx: &mut Context<Self>,
+    ) {
+        let is_es = self.state.locale == Locale::Es;
+        let open_state = OpenDatabaseConnectionState::new();
+        open_state.connecting.store(true, Ordering::SeqCst);
+        let dbs_slot = Arc::clone(&open_state.databases);
+        let db_tables_slot = Arc::clone(&open_state.database_tables);
+        let err_slot = Arc::clone(&open_state.error);
+        let connecting_flag = Arc::clone(&open_state.connecting);
+        let layout_rev = Arc::clone(&self.state.layout_revision);
+
+        {
+            let Some(panel) = self.database_panels.get_mut(&cell_id) else {
+                return;
+            };
+            panel.open_connections.insert(conn.id.clone(), open_state);
+            panel.selected_connection_id = Some(conn.id.clone());
+            panel.selected_database = None;
+            panel.expanded_connections.insert(conn.id.clone());
+            panel.expanded_databases.retain(|(cid, _)| cid != &conn.id);
+        }
+
+        self.status_message = if is_es {
+            format!("Conectando a '{}'...", conn.name)
+        } else {
+            format!("Connecting to '{}'...", conn.name)
+        };
+
+        let pools = self.state.db_pools.clone();
+        let conn_id = conn.id.clone();
+        let conn_name = conn.name.clone();
+        let kind = conn.kind;
+        let target = conn.target.clone();
+
+        if kind == DatabaseConnectionKind::Postgres {
+            if let Some(db_name) = postgres_uri_database_name(&target) {
+                let db_for_task = db_name.clone();
+                let handle = self.state.runtime.spawn(async move {
+                    pools
+                        .list_tables(DatabaseConnectionKind::Postgres, &target, Some(&db_for_task))
+                        .await
+                });
+                cx.spawn(async move |this, cx| {
+                    let outcome = handle.await;
+                    let _ = this.update(cx, |view, cx| {
+                        connecting_flag.store(false, Ordering::SeqCst);
+                        match outcome {
+                            Ok(Ok(tables)) => {
+                                let count = tables.len();
+                                *dbs_slot.lock().expect("mutex db databases envenenado") =
+                                    vec![db_name.clone()];
+                                db_tables_slot
+                                    .lock()
+                                    .expect("mutex db database_tables envenenado")
+                                    .insert(db_name.clone(), tables);
+                                if let Some(p) = view.database_panels.get_mut(&cell_id) {
+                                    p.selected_connection_id = Some(conn_id.clone());
+                                    p.selected_database = Some(db_name.clone());
+                                    p.expanded_databases.insert((conn_id, db_name));
+                                }
+                                *err_slot.lock().expect("mutex db error envenenado") = None;
+                                view.status_message = if is_es {
+                                    format!("Conectado a '{conn_name}' ({count} tablas)")
+                                } else {
+                                    format!("Connected to '{conn_name}' ({count} tables)")
+                                };
+                            }
+                            Ok(Err(err)) => {
+                                let msg = format!("{err:#}");
+                                dbs_slot.lock().expect("mutex db databases envenenado").clear();
+                                db_tables_slot
+                                    .lock()
+                                    .expect("mutex db database_tables envenenado")
+                                    .clear();
+                                *err_slot.lock().expect("mutex db error envenenado") =
+                                    Some(msg.clone());
+                                view.status_message = if is_es {
+                                    format!("Error al conectar: {msg}")
+                                } else {
+                                    format!("Connection error: {msg}")
+                                };
+                            }
+                            Err(join_err) => {
+                                let msg = join_err.to_string();
+                                dbs_slot.lock().expect("mutex db databases envenenado").clear();
+                                db_tables_slot
+                                    .lock()
+                                    .expect("mutex db database_tables envenenado")
+                                    .clear();
+                                *err_slot.lock().expect("mutex db error envenenado") =
+                                    Some(msg.clone());
+                                view.status_message = if is_es {
+                                    format!("Error al conectar: {msg}")
+                                } else {
+                                    format!("Connection error: {msg}")
+                                };
+                            }
+                        }
+                        layout_rev.fetch_add(1, Ordering::Relaxed);
+                        cx.notify();
+                    });
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+            let handle = self
+                .state
+                .runtime
+                .spawn(async move { pools.list_postgres_databases(&target).await });
+            cx.spawn(async move |this, cx| {
+                let outcome = handle.await;
+                let _ = this.update(cx, |view, cx| {
+                    connecting_flag.store(false, Ordering::SeqCst);
+                    match outcome {
+                        Ok(Ok(dbs)) => {
+                            let count = dbs.len();
+                            *dbs_slot.lock().expect("mutex db databases envenenado") = dbs;
+                            *err_slot.lock().expect("mutex db error envenenado") = None;
+                            view.status_message = if is_es {
+                                format!("Conectado a '{conn_name}' ({count} bases de datos)")
+                            } else {
+                                format!("Connected to '{conn_name}' ({count} databases)")
+                            };
+                        }
+                        Ok(Err(err)) => {
+                            let msg = format!("{err:#}");
+                            dbs_slot.lock().expect("mutex db databases envenenado").clear();
+                            *err_slot.lock().expect("mutex db error envenenado") =
+                                Some(msg.clone());
+                            view.status_message = if is_es {
+                                format!("Error al conectar: {msg}")
+                            } else {
+                                format!("Connection error: {msg}")
+                            };
+                        }
+                        Err(join_err) => {
+                            let msg = join_err.to_string();
+                            dbs_slot.lock().expect("mutex db databases envenenado").clear();
+                            *err_slot.lock().expect("mutex db error envenenado") =
+                                Some(msg.clone());
+                            view.status_message = if is_es {
+                                format!("Error al conectar: {msg}")
+                            } else {
+                                format!("Connection error: {msg}")
+                            };
+                        }
+                    }
+                    layout_rev.fetch_add(1, Ordering::Relaxed);
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        let sqlite_db_name = Path::new(&target)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&target)
+            .to_string();
+        let handle = self
+            .state
+            .runtime
+            .spawn(async move { pools.list_tables(kind, &target, None).await });
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            let _ = this.update(cx, |view, cx| {
+                connecting_flag.store(false, Ordering::SeqCst);
+                match outcome {
+                    Ok(Ok(tables)) => {
+                        let count = tables.len();
+                        *dbs_slot.lock().expect("mutex db databases envenenado") =
+                            vec![sqlite_db_name.clone()];
+                        db_tables_slot
+                            .lock()
+                            .expect("mutex db database_tables envenenado")
+                            .insert(sqlite_db_name.clone(), tables);
+                        if let Some(p) = view.database_panels.get_mut(&cell_id) {
+                            p.selected_connection_id = Some(conn_id.clone());
+                            p.selected_database = Some(sqlite_db_name.clone());
+                            p.expanded_databases.insert((conn_id, sqlite_db_name));
+                        }
+                        *err_slot.lock().expect("mutex db error envenenado") = None;
+                        view.status_message = if is_es {
+                            format!("Conectado a '{conn_name}' ({count} tablas)")
+                        } else {
+                            format!("Connected to '{conn_name}' ({count} tables)")
+                        };
+                    }
+                    Ok(Err(err)) => {
+                        let msg = format!("{err:#}");
+                        dbs_slot.lock().expect("mutex db databases envenenado").clear();
+                        db_tables_slot
+                            .lock()
+                            .expect("mutex db database_tables envenenado")
+                            .clear();
+                        *err_slot.lock().expect("mutex db error envenenado") = Some(msg.clone());
+                        view.status_message = if is_es {
+                            format!("Error al conectar: {msg}")
+                        } else {
+                            format!("Connection error: {msg}")
+                        };
+                    }
+                    Err(join_err) => {
+                        let msg = join_err.to_string();
+                        dbs_slot.lock().expect("mutex db databases envenenado").clear();
+                        db_tables_slot
+                            .lock()
+                            .expect("mutex db database_tables envenenado")
+                            .clear();
+                        *err_slot.lock().expect("mutex db error envenenado") = Some(msg.clone());
+                        view.status_message = if is_es {
+                            format!("Error al conectar: {msg}")
+                        } else {
+                            format!("Connection error: {msg}")
+                        };
+                    }
+                }
+                layout_rev.fetch_add(1, Ordering::Relaxed);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn disconnect_database_connection(
+        &mut self,
+        cell_id: Uuid,
+        connection_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let is_es = self.state.locale == Locale::Es;
+        let removed_conn = if let Some(panel) = self.database_panels.get_mut(&cell_id) {
+            if panel.open_connections.remove(connection_id).is_some() {
+                panel.expanded_connections.remove(connection_id);
+                panel
+                    .expanded_databases
+                    .retain(|(cid, _)| cid != connection_id);
+                panel
+                    .table_tabs
+                    .retain(|t| t.connection_id != connection_id);
+                if panel
+                    .selected_table
+                    .as_ref()
+                    .is_some_and(|(cid, _, _)| cid == connection_id)
+                {
+                    panel.selected_table = None;
+                }
+                if panel
+                    .active_table_tab_id
+                    .is_some_and(|tid| !panel.table_tabs.iter().any(|t| t.id == tid))
+                {
+                    panel.active_table_tab_id = panel.table_tabs.last().map(|t| t.id);
+                }
+                if panel.selected_connection_id.as_deref() == Some(connection_id) {
+                    let next_open = panel.open_connections.keys().next().cloned();
+                    panel.selected_connection_id = next_open;
+                    panel.selected_database = None;
+                }
+                panel
+                    .connections
+                    .iter()
+                    .find(|c| c.id == connection_id)
+                    .cloned()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(conn) = removed_conn {
+            self.maybe_close_database_pool(conn.kind, conn.target);
+            self.status_message = if is_es {
+                format!("Desconectado de '{}'", conn.name)
+            } else {
+                format!("Disconnected from '{}'", conn.name)
+            };
+            cx.notify();
+        }
+    }
+
+    fn load_database_node_tables(
+        &mut self,
+        cell_id: Uuid,
+        connection_id: String,
+        db_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let is_es = self.state.locale == Locale::Es;
         let Some(panel) = self.database_panels.get_mut(&cell_id) else {
             return;
         };
-        panel.loaded = true;
-        let path = PathBuf::from(panel.path_input.read(cx).value().to_string());
-        let tables_slot = Arc::clone(&panel.tables);
-        let err_slot = Arc::clone(&panel.tables_error);
+        let Some((kind, target)) = panel
+            .connections
+            .iter()
+            .find(|c| c.id == connection_id)
+            .map(|c| (c.kind, c.target.clone()))
+        else {
+            return;
+        };
+        let Some(open_state) = panel.open_connections.get_mut(&connection_id) else {
+            return;
+        };
+        if !open_state.loading_databases.insert(db_name.clone()) {
+            return;
+        }
+        open_state
+            .database_errors
+            .lock()
+            .expect("mutex db database_errors envenenado")
+            .remove(&db_name);
+        let db_tables_slot = Arc::clone(&open_state.database_tables);
+        let db_errors_slot = Arc::clone(&open_state.database_errors);
         let layout_rev = Arc::clone(&self.state.layout_revision);
-        self.state.runtime.spawn(async move {
-            match list_tables(&path).await {
-                Ok(tables) => {
-                    *tables_slot.lock().expect("mutex db tables envenenado") = tables;
-                    *err_slot.lock().expect("mutex db error envenenado") = None;
-                }
-                Err(err) => {
-                    tables_slot.lock().expect("mutex db tables envenenado").clear();
-                    *err_slot.lock().expect("mutex db error envenenado") = Some(err.to_string());
-                }
-            }
-            layout_rev.fetch_add(1, Ordering::Relaxed);
+        let pools = self.state.db_pools.clone();
+        let db_for_task = db_name.clone();
+        let handle = self.state.runtime.spawn(async move {
+            let db_opt = if kind == DatabaseConnectionKind::SqliteFile {
+                None
+            } else {
+                Some(db_for_task.as_str())
+            };
+            pools.list_tables(kind, &target, db_opt).await
         });
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(p) = view.database_panels.get_mut(&cell_id)
+                    && let Some(os) = p.open_connections.get_mut(&connection_id)
+                {
+                    os.loading_databases.remove(&db_name);
+                }
+                match outcome {
+                    Ok(Ok(tables)) => {
+                        let count = tables.len();
+                        db_tables_slot
+                            .lock()
+                            .expect("mutex db database_tables envenenado")
+                            .insert(db_name.clone(), tables);
+                        db_errors_slot
+                            .lock()
+                            .expect("mutex db database_errors envenenado")
+                            .remove(&db_name);
+                        view.status_message = if is_es {
+                            format!("Base de datos '{db_name}' ({count} tablas)")
+                        } else {
+                            format!("Database '{db_name}' ({count} tables)")
+                        };
+                    }
+                    Ok(Err(err)) => {
+                        let msg = format!("{err:#}");
+                        db_errors_slot
+                            .lock()
+                            .expect("mutex db database_errors envenenado")
+                            .insert(db_name.clone(), msg.clone());
+                        view.status_message = if is_es {
+                            format!("Error en '{db_name}': {msg}")
+                        } else {
+                            format!("Error in '{db_name}': {msg}")
+                        };
+                    }
+                    Err(join_err) => {
+                        let msg = join_err.to_string();
+                        db_errors_slot
+                            .lock()
+                            .expect("mutex db database_errors envenenado")
+                            .insert(db_name.clone(), msg.clone());
+                        view.status_message = if is_es {
+                            format!("Error en '{db_name}': {msg}")
+                        } else {
+                            format!("Error in '{db_name}': {msg}")
+                        };
+                    }
+                }
+                layout_rev.fetch_add(1, Ordering::Relaxed);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
-    fn run_database_query(&mut self, cell_id: Uuid, sql: String, cx: &mut Context<Self>) {
+    fn open_or_focus_database_table_tab(
+        &mut self,
+        cell_id: Uuid,
+        connection_id: String,
+        database_name: String,
+        table_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing_id = self.database_panels.get_mut(&cell_id).and_then(|panel| {
+            panel.selected_connection_id = Some(connection_id.clone());
+            panel.selected_database = Some(database_name.clone());
+            panel.selected_table = Some((
+                connection_id.clone(),
+                database_name.clone(),
+                table_name.clone(),
+            ));
+            if let Some(tab) = panel.table_tabs.iter().find(|t| {
+                t.connection_id == connection_id
+                    && t.database_name == database_name
+                    && t.table_name == table_name
+            }) {
+                panel.active_table_tab_id = Some(tab.id);
+                Some(tab.id)
+            } else {
+                None
+            }
+        });
+        if existing_id.is_some() {
+            cx.notify();
+            return;
+        }
+
+        let quoted = if let Some((schema, tn)) = table_name.split_once('.') {
+            format!(
+                "\"{}\".\"{}\"",
+                schema.replace('"', "\"\""),
+                tn.replace('"', "\"\"")
+            )
+        } else {
+            format!("\"{}\"", table_name.replace('"', "\"\""))
+        };
+        let sql = format!("SELECT * FROM {quoted} LIMIT 100;");
+        let sql_for_init = sql.clone();
+        let sql_input = cx.new(|cx| {
+            let mut st = gpui_kit::component::input::EditorState::new(window, cx)
+                .placeholder("SELECT * FROM ...;");
+            st.set_value(sql_for_init, window, cx);
+            st
+        });
+        let new_tab_id = Uuid::new_v4();
+        if let Some(panel) = self.database_panels.get_mut(&cell_id) {
+            panel.table_tabs.push(DatabaseTableTab {
+                id: new_tab_id,
+                connection_id,
+                database_name,
+                table_name,
+                sql_input,
+                result: Arc::new(Mutex::new(None)),
+                result_scroll: ScrollHandle::new(),
+                in_flight: Arc::new(AtomicBool::new(false)),
+            });
+            panel.active_table_tab_id = Some(new_tab_id);
+        }
+        self.run_database_query(cell_id, Some(new_tab_id), sql, cx);
+    }
+
+    fn run_database_query(
+        &mut self,
+        cell_id: Uuid,
+        tab_id: Option<Uuid>,
+        sql: String,
+        cx: &mut Context<Self>,
+    ) {
+        let is_es = self.state.locale == Locale::Es;
         let Some(panel) = self.database_panels.get(&cell_id) else {
             return;
         };
-        if panel.in_flight.swap(true, Ordering::SeqCst) {
+        let (conn_id_opt, selected_db, result_slot, in_flight) = if let Some(tid) = tab_id
+            && let Some(tab) = panel.table_tabs.iter().find(|t| t.id == tid)
+        {
+            (
+                Some(tab.connection_id.as_str()),
+                Some(tab.database_name.clone()),
+                Arc::clone(&tab.result),
+                Arc::clone(&tab.in_flight),
+            )
+        } else {
+            (
+                panel.selected_connection_id.as_deref(),
+                panel.selected_database.clone(),
+                Arc::clone(&panel.result),
+                Arc::clone(&panel.in_flight),
+            )
+        };
+        let Some((kind, target)) = conn_id_opt
+            .and_then(|id| panel.connections.iter().find(|c| c.id == id))
+            .map(|c| (c.kind, c.target.clone()))
+        else {
+            *result_slot.lock().expect("mutex db result envenenado") = Some(Err(if is_es {
+                "Conecta y selecciona una base de datos primero.".into()
+            } else {
+                "Connect and select a database first.".into()
+            }));
+            cx.notify();
+            return;
+        };
+        if in_flight.swap(true, Ordering::SeqCst) {
             return;
         }
-        let path = PathBuf::from(panel.path_input.read(cx).value().to_string());
         let read_only = !panel.allow_writes;
-        let result_slot = Arc::clone(&panel.result);
-        let in_flight = Arc::clone(&panel.in_flight);
         let layout_rev = Arc::clone(&self.state.layout_revision);
-        self.status_message = "Ejecutando consulta SQL...".into();
-        self.state.runtime.spawn(async move {
-            let res = run_query(&path, &sql, read_only, 500)
+        let pools = self.state.db_pools.clone();
+        self.status_message = if is_es {
+            "Ejecutando consulta SQL...".into()
+        } else {
+            "Running SQL query...".into()
+        };
+        let handle = self.state.runtime.spawn(async move {
+            pools
+                .run_query(kind, &target, selected_db.as_deref(), &sql, read_only, 500)
                 .await
-                .map_err(|err| err.to_string());
-            *result_slot.lock().expect("mutex db result envenenado") = Some(res);
-            in_flight.store(false, Ordering::SeqCst);
-            layout_rev.fetch_add(1, Ordering::Relaxed);
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            let _ = this.update(cx, |view, cx| {
+                let res = match outcome {
+                    Ok(Ok(data)) => {
+                        view.status_message = if is_es {
+                            "Consulta completada".into()
+                        } else {
+                            "Query completed".into()
+                        };
+                        Ok(data)
+                    }
+                    Ok(Err(err)) => {
+                        let msg = format!("{err:#}");
+                        view.status_message = if is_es {
+                            format!("Error SQL: {msg}")
+                        } else {
+                            format!("SQL error: {msg}")
+                        };
+                        Err(msg)
+                    }
+                    Err(join_err) => {
+                        let msg = join_err.to_string();
+                        view.status_message = if is_es {
+                            format!("Error SQL: {msg}")
+                        } else {
+                            format!("SQL error: {msg}")
+                        };
+                        Err(msg)
+                    }
+                };
+                *result_slot.lock().expect("mutex db result envenenado") = Some(res);
+                in_flight.store(false, Ordering::SeqCst);
+                layout_rev.fetch_add(1, Ordering::Relaxed);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn remember_database_connection_kind(&mut self, kind: DatabaseConnectionKind) {
+        self.last_database_connection_kind = kind;
+        let storage = self.state.storage.clone();
+        if let Ok(json) = serde_json::to_string(&kind) {
+            self.state.runtime.spawn(async move {
+                let _ = storage.set_setting("db_last_connection_kind", &json).await;
+            });
+        }
+    }
+
+    fn database_target_placeholder(kind: DatabaseConnectionKind, is_es: bool) -> &'static str {
+        match kind {
+            DatabaseConnectionKind::SqliteFile => {
+                if is_es {
+                    "/ruta/a/base.db"
+                } else {
+                    "/path/to/database.db"
+                }
+            }
+            DatabaseConnectionKind::Postgres => {
+                "postgresql://postgres:postgres@localhost:5432/postgres"
+            }
+        }
+    }
+
+    fn open_database_create_table_modal(
+        &mut self,
+        cell_id: Uuid,
+        connection_id: String,
+        database_name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_es = self.state.locale == Locale::Es;
+        let Some((kind, target)) = self.database_panels.get(&cell_id).and_then(|p| {
+            p.connections
+                .iter()
+                .find(|c| c.id == connection_id)
+                .map(|c| (c.kind, c.target.clone()))
+        }) else {
+            return;
+        };
+
+        let table_ph = if is_es { "mi_tabla" } else { "my_table" };
+        let table_name_input = cx.new(|cx| InputState::new(window, cx).placeholder(table_ph));
+
+        let id_name = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("id");
+            st.set_value("id", window, cx);
+            st
+        });
+        let id_default = cx.new(|cx| InputState::new(window, cx).placeholder("value"));
+
+        let name_col = cx.new(|cx| InputState::new(window, cx).placeholder("name"));
+        let name_default = cx.new(|cx| InputState::new(window, cx).placeholder("value"));
+
+        let (id_type, id_def_mode, text_type) = match kind {
+            DatabaseConnectionKind::Postgres => (
+                "integer".to_string(),
+                ColumnDefaultMode::IdentityAlways,
+                "text".to_string(),
+            ),
+            DatabaseConnectionKind::SqliteFile => (
+                "INTEGER".to_string(),
+                ColumnDefaultMode::SqliteAutoincrement,
+                "TEXT".to_string(),
+            ),
+        };
+
+        let target_for_schemas = target.clone();
+        let db_for_schemas = database_name.clone();
+        self.database_create_table_modal = Some(DatabaseCreateTableModal {
+            cell_id,
+            connection_id,
+            kind,
+            target,
+            database_name,
+            table_name_input,
+            selected_schema: "public".into(),
+            available_schemas: vec!["public".into()],
+            open_menu: None,
+            columns: vec![
+                CreateTableColumnDraft {
+                    name_input: id_name,
+                    data_type: id_type,
+                    default_mode: id_def_mode,
+                    default_input: id_default,
+                    primary_key: true,
+                    not_null: false,
+                    unique: false,
+                },
+                CreateTableColumnDraft {
+                    name_input: name_col,
+                    data_type: text_type,
+                    default_mode: ColumnDefaultMode::None,
+                    default_input: name_default,
+                    primary_key: false,
+                    not_null: false,
+                    unique: false,
+                },
+            ],
+            creating: false,
+            error: None,
+        });
+        if kind == DatabaseConnectionKind::Postgres {
+            let pools = self.state.db_pools.clone();
+            let handle = self.state.runtime.spawn(async move {
+                pools
+                    .list_postgres_schemas(&target_for_schemas, db_for_schemas.as_deref())
+                    .await
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(schemas)) = handle.await
+                    && !schemas.is_empty()
+                {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(m) = view.database_create_table_modal.as_mut() {
+                            if !schemas.iter().any(|s| s == &m.selected_schema) {
+                                m.selected_schema = schemas[0].clone();
+                            }
+                            m.available_schemas = schemas;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn open_database_connection_modal(
+        &mut self,
+        cell_id: Uuid,
+        editing: Option<DatabaseConnectionConfig>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_es = self.state.locale == Locale::Es;
+        let name_ph = if is_es {
+            "Nombre (ej. Producción, Local SQLite)"
+        } else {
+            "Name (e.g. Production, Local SQLite)"
+        };
+        let (editing_id, init_name, kind, init_target, color, autoconnect) = match editing {
+            Some(c) => (Some(c.id), c.name, c.kind, c.target, c.color, c.autoconnect),
+            None => (
+                None,
+                String::new(),
+                self.last_database_connection_kind,
+                String::new(),
+                None,
+                false,
+            ),
+        };
+        let target_ph = Self::database_target_placeholder(kind, is_es);
+        let name_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder(name_ph);
+            if !init_name.is_empty() {
+                st.set_value(init_name, window, cx);
+            }
+            st
+        });
+        let target_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder(target_ph);
+            if !init_target.is_empty() {
+                st.set_value(init_target, window, cx);
+            }
+            st
+        });
+        self.database_connection_modal = Some(DatabaseConnectionModal {
+            cell_id,
+            editing_id,
+            name_input,
+            kind,
+            kind_dropdown_open: false,
+            target_input,
+            color,
+            autoconnect,
+            error: None,
         });
         cx.notify();
     }
@@ -10271,142 +11194,755 @@ impl TilingGridView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
+        let is_es = self.state.locale == Locale::Es;
         if !self.database_panels.contains_key(&cell_id) {
-            let default_path = self.state.db_path.clone();
+            let cfg_path = self.state.workspace_config_path.clone();
             self.database_panels
-                .insert(cell_id, DatabasePanelState::new(&default_path, window, cx));
+                .insert(cell_id, DatabasePanelState::new(cfg_path, window, cx));
         }
-        if self.database_panels.get(&cell_id).is_some_and(|p| !p.loaded) {
-            self.load_database_tables(cell_id, cx);
+        let autoconnect_targets: Vec<DatabaseConnectionConfig> = self
+            .database_panels
+            .get_mut(&cell_id)
+            .map(|panel| {
+                if panel.autoconnect_applied {
+                    return Vec::new();
+                }
+                panel.autoconnect_applied = true;
+                panel
+                    .connections
+                    .iter()
+                    .filter(|c| c.autoconnect)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for conn in autoconnect_targets {
+            self.connect_database_connection(cell_id, conn, cx);
         }
         let Some(panel) = self.database_panels.get(&cell_id) else {
             return div().into_any_element();
         };
 
-        let path_input = panel.path_input.clone();
-        let sql_input = panel.sql_input.clone();
-        let sql_for_run = sql_input.clone();
-        let allow_writes = panel.allow_writes;
-        let in_flight = panel.in_flight.load(Ordering::Relaxed);
-        let tables = panel.tables.lock().expect("mutex db tables envenenado").clone();
-        let tables_error = panel
-            .tables_error
-            .lock()
-            .expect("mutex db error envenenado")
-            .clone();
-        let result = panel.result.lock().expect("mutex db result envenenado").clone();
-
-        let top_bar = div()
-            .h_flex()
-            .items_center()
-            .gap_2()
-            .p_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.secondary)
-            .child(div().flex_1().min_w_0().child(Input::new(&path_input)))
-            .child(
-                Button::new(ElementId::Name(format!("db-open-{cell_id}").into()))
-                    .small()
-                    .outline()
-                    .label("Abrir")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.load_database_tables(cell_id, cx);
-                        cx.notify();
-                    })),
+        let active_tab_id = panel
+            .active_table_tab_id
+            .filter(|id| panel.table_tabs.iter().any(|t| t.id == *id));
+        let (sql_input, in_flight, result, result_scroll) = if let Some(tid) = active_tab_id
+            && let Some(tab) = panel.table_tabs.iter().find(|t| t.id == tid)
+        {
+            (
+                tab.sql_input.clone(),
+                tab.in_flight.load(Ordering::Relaxed),
+                tab.result.lock().expect("mutex db result envenenado").clone(),
+                tab.result_scroll.clone(),
             )
-            .child(
-                Button::new(ElementId::Name(format!("db-writes-{cell_id}").into()))
-                    .small()
-                    .outline()
-                    .label(if allow_writes {
-                        "Escritura: ON"
-                    } else {
-                        "Escritura: OFF"
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.database_panels.get_mut(&cell_id) {
-                            p.allow_writes = !p.allow_writes;
-                        }
-                        cx.notify();
-                    })),
-            );
-
-        let table_rows: Vec<AnyElement> = tables
+        } else {
+            (
+                panel.sql_input.clone(),
+                panel.in_flight.load(Ordering::Relaxed),
+                panel.result.lock().expect("mutex db result envenenado").clone(),
+                panel.result_scroll.clone(),
+            )
+        };
+        let sql_for_run = sql_input.clone();
+        let connections = panel.connections.clone();
+        let open_connections = panel.open_connections.clone();
+        let selected_connection_id = panel.selected_connection_id.clone();
+        let selected_database = panel.selected_database.clone();
+        let selected_table = panel.selected_table.clone();
+        let expanded_connections = panel.expanded_connections.clone();
+        let expanded_databases = panel.expanded_databases.clone();
+        let table_tabs_meta: Vec<(Uuid, String, String, String)> = panel
+            .table_tabs
             .iter()
-            .enumerate()
-            .map(|(idx, table)| {
-                let name = table.name.clone();
-                let sql_target = sql_input.clone();
-                div()
-                    .id(ElementId::Name(format!("db-table-{cell_id}-{idx}").into()))
-                    .h_flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let sql = format!("SELECT * FROM \"{}\" LIMIT 100;", name.replace('"', "\"\""));
-                        sql_target.update(cx, |st, cx| {
-                            st.set_value(sql.clone(), window, cx);
-                        });
-                        this.run_database_query(cell_id, sql, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(if table.kind == "view" { "V" } else { "T" }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .truncate()
-                            .child(table.name.clone()),
-                    )
-                    .into_any_element()
+            .map(|t| {
+                (
+                    t.id,
+                    t.connection_id.clone(),
+                    t.database_name.clone(),
+                    t.table_name.clone(),
+                )
             })
             .collect();
 
+        let hover_btn_bg = theme.secondary;
+        let connection_rows: Vec<AnyElement> = if connections.is_empty() {
+            vec![
+                div()
+                    .p_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if is_es {
+                        "Sin conexiones. Usa + para agregar una."
+                    } else {
+                        "No connections. Use + to add one."
+                    })
+                    .into_any_element(),
+            ]
+        } else {
+            connections
+                .iter()
+                .enumerate()
+                .map(|(idx, conn)| {
+                    let is_connected = open_connections.contains_key(&conn.id);
+                    let is_selected = selected_connection_id.as_deref() == Some(conn.id.as_str());
+                    let is_expanded = expanded_connections.contains(&conn.id);
+                    let row_bg = conn
+                        .color
+                        .as_deref()
+                        .and_then(|hex| parse_hex_color(hex, 0.28))
+                        .unwrap_or(theme.transparent);
+                    let row_border = if is_selected {
+                        theme.primary
+                    } else {
+                        theme.transparent
+                    };
+                    let conn_id_toggle = conn.id.clone();
+                    let conn_for_connect = conn.clone();
+                    let conn_id_menu = conn.id.clone();
+                    let conn_id_ctx = conn.id.clone();
+                    let kind_icon = match conn.kind {
+                        DatabaseConnectionKind::Postgres => ICON_SERVER,
+                        DatabaseConnectionKind::SqliteFile => ICON_DATABASE,
+                    };
+                    let chevron_icon = if is_expanded {
+                        ICON_CHEVRON_DOWN
+                    } else {
+                        ICON_CHEVRON_RIGHT
+                    };
+                    let connect_icon = if is_connected {
+                        ICON_POWER_PLUG_OFF
+                    } else {
+                        ICON_CONNECTION
+                    };
+                    let connect_color = if is_connected {
+                        theme.danger
+                    } else {
+                        theme.muted_foreground
+                    };
+                    let mut group = div().v_flex().w_full().rounded(px(4.0)).bg(row_bg);
+                    let has_color = conn.color.is_some();
+                    let row = div()
+                        .id(ElementId::Name(format!("db-conn-{cell_id}-{idx}").into()))
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(row_border)
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.database_context_menu = Some(DatabaseContextMenu {
+                                    cell_id,
+                                    connection_id: conn_id_ctx.clone(),
+                                    position: event.position,
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = this.database_panels.get_mut(&cell_id) {
+                                p.selected_connection_id = Some(conn_id_toggle.clone());
+                                if !p.expanded_connections.remove(&conn_id_toggle) {
+                                    p.expanded_connections.insert(conn_id_toggle.clone());
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            svg()
+                                .path(chevron_icon)
+                                .size(px(12.0))
+                                .flex_shrink_0()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            svg()
+                                .path(kind_icon)
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(theme.foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(conn.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("db-conn-connect-{cell_id}-{idx}").into(),
+                                ))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(4.0))
+                                .hover(move |s| s.bg(hover_btn_bg))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if is_connected {
+                                        this.disconnect_database_connection(
+                                            cell_id,
+                                            &conn_for_connect.id,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.connect_database_connection(
+                                            cell_id,
+                                            conn_for_connect.clone(),
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(
+                                    svg()
+                                        .path(connect_icon)
+                                        .size(px(14.0))
+                                        .text_color(connect_color),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("db-conn-menu-{cell_id}-{idx}").into(),
+                                ))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(4.0))
+                                .hover(move |s| s.bg(hover_btn_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.database_context_menu = Some(DatabaseContextMenu {
+                                            cell_id,
+                                            connection_id: conn_id_menu.clone(),
+                                            position: event.position,
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    svg()
+                                        .path(ICON_DOTS_VERTICAL)
+                                        .size(px(14.0))
+                                        .text_color(theme.muted_foreground),
+                                ),
+                        );
+                    group = group.child(row);
+                    if is_expanded
+                        && let Some(open_state) = open_connections.get(&conn.id)
+                    {
+                        let is_connecting = open_state.connecting.load(Ordering::Relaxed);
+                        let conn_error = open_state
+                            .error
+                            .lock()
+                            .expect("mutex db error envenenado")
+                            .clone();
+                        let conn_databases = open_state
+                            .databases
+                            .lock()
+                            .expect("mutex db databases envenenado")
+                            .clone();
+                        let db_tables_map = open_state
+                            .database_tables
+                            .lock()
+                            .expect("mutex db database_tables envenenado")
+                            .clone();
+                        let db_errors_map = open_state
+                            .database_errors
+                            .lock()
+                            .expect("mutex db database_errors envenenado")
+                            .clone();
+
+                        if is_connecting {
+                            group = group.child(
+                                div()
+                                    .pl_6()
+                                    .pr_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(if is_es {
+                                        "Conectando..."
+                                    } else {
+                                        "Connecting..."
+                                    }),
+                            );
+                        } else if let Some(err) = conn_error {
+                            group = group.child(
+                                div()
+                                    .pl_6()
+                                    .pr_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(theme.danger)
+                                    .child(err),
+                            );
+                        } else if !conn_databases.is_empty() {
+                            let hover_db_bg = if has_color {
+                                hsla(0.0, 0.0, 1.0, 0.12)
+                            } else {
+                                theme.secondary
+                            };
+                            let db_rows: Vec<AnyElement> = conn_databases
+                                .iter()
+                                .enumerate()
+                                .map(|(db_idx, db_name)| {
+                                    let db_key = (conn.id.clone(), db_name.clone());
+                                    let is_db_active = is_selected
+                                        && selected_database.as_deref() == Some(db_name.as_str());
+                                    let is_db_expanded = expanded_databases.contains(&db_key);
+                                    let is_db_loading = open_state.loading_databases.contains(db_name);
+                                    let db_chevron = if is_db_expanded {
+                                        ICON_CHEVRON_DOWN
+                                    } else {
+                                        ICON_CHEVRON_RIGHT
+                                    };
+                                    let db_click_name = db_name.clone();
+                                    let db_ctx_name = db_name.clone();
+                                    let db_add_name = db_name.clone();
+                                    let conn_id_for_click = conn.id.clone();
+                                    let conn_id_for_ctx = conn.id.clone();
+                                    let conn_id_for_add = conn.id.clone();
+                                    let mut db_group = div().v_flex().w_full();
+                                    let db_row = div()
+                                        .id(ElementId::Name(
+                                            format!("db-srv-db-{cell_id}-{idx}-{db_idx}").into(),
+                                        ))
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .pl_4()
+                                        .pr_2()
+                                        .py_1()
+                                        .rounded(px(4.0))
+                                        .bg(if is_db_active {
+                                            hover_db_bg
+                                        } else {
+                                            theme.transparent
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_db_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                move |this, event: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.database_context_menu = None;
+                                                    this.database_node_context_menu =
+                                                        Some(DatabaseNodeContextMenu {
+                                                            cell_id,
+                                                            connection_id: conn_id_for_ctx.clone(),
+                                                            database_name: Some(
+                                                                db_ctx_name.clone(),
+                                                            ),
+                                                            position: event.position,
+                                                        });
+                                                    cx.notify();
+                                                },
+                                            ),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let key = (
+                                                conn_id_for_click.clone(),
+                                                db_click_name.clone(),
+                                            );
+                                            let should_load = if let Some(p) =
+                                                this.database_panels.get_mut(&cell_id)
+                                            {
+                                                p.selected_connection_id =
+                                                    Some(conn_id_for_click.clone());
+                                                p.selected_database = Some(db_click_name.clone());
+                                                if p.expanded_databases.remove(&key) {
+                                                    false
+                                                } else {
+                                                    p.expanded_databases.insert(key);
+                                                    p.open_connections
+                                                        .get(&conn_id_for_click)
+                                                        .is_some_and(|os| {
+                                                            let has_cached = os
+                                                                .database_tables
+                                                                .lock()
+                                                                .expect(
+                                                                    "mutex db database_tables envenenado",
+                                                                )
+                                                                .contains_key(&db_click_name);
+                                                            !has_cached
+                                                                && !os
+                                                                    .loading_databases
+                                                                    .contains(&db_click_name)
+                                                        })
+                                                }
+                                            } else {
+                                                false
+                                            };
+                                            if should_load {
+                                                this.load_database_node_tables(
+                                                    cell_id,
+                                                    conn_id_for_click.clone(),
+                                                    db_click_name.clone(),
+                                                    cx,
+                                                );
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(db_chevron)
+                                                .size(px(12.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme.muted_foreground),
+                                        )
+                                        .child(
+                                            svg()
+                                                .path(ICON_DATABASE)
+                                                .size(px(13.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme.muted_foreground),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .truncate()
+                                                .child(db_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!(
+                                                        "db-srv-db-add-{cell_id}-{idx}-{db_idx}"
+                                                    )
+                                                    .into(),
+                                                ))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_shrink_0()
+                                                .w(px(20.0))
+                                                .h(px(20.0))
+                                                .rounded(px(4.0))
+                                                .hover(move |s| s.bg(hover_db_bg))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(
+                                                        move |this,
+                                                              event: &MouseDownEvent,
+                                                              _,
+                                                              cx| {
+                                                            cx.stop_propagation();
+                                                            this.database_context_menu = None;
+                                                            this.database_node_context_menu =
+                                                                Some(DatabaseNodeContextMenu {
+                                                                    cell_id,
+                                                                    connection_id: conn_id_for_add
+                                                                        .clone(),
+                                                                    database_name: Some(
+                                                                        db_add_name.clone(),
+                                                                    ),
+                                                                    position: event.position,
+                                                                });
+                                                            cx.notify();
+                                                        },
+                                                    ),
+                                                )
+                                                .child(
+                                                    svg()
+                                                        .path(ICON_PLUS)
+                                                        .size(px(13.0))
+                                                        .text_color(theme.muted_foreground),
+                                                ),
+                                        );
+                                    db_group = db_group.child(db_row);
+                                    if is_db_expanded {
+                                        if is_db_loading {
+                                            db_group = db_group.child(
+                                                div()
+                                                    .pl_8()
+                                                    .pr_2()
+                                                    .py_1()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(if is_es {
+                                                        "Cargando tablas..."
+                                                    } else {
+                                                        "Loading tables..."
+                                                    }),
+                                            );
+                                        } else if let Some(err) = db_errors_map.get(db_name) {
+                                            db_group = db_group.child(
+                                                div()
+                                                    .pl_8()
+                                                    .pr_2()
+                                                    .py_1()
+                                                    .text_xs()
+                                                    .text_color(theme.danger)
+                                                    .child(err.clone()),
+                                            );
+                                        } else if let Some(db_tables) = db_tables_map.get(db_name) {
+                                            if db_tables.is_empty() {
+                                                db_group = db_group.child(
+                                                    div()
+                                                        .pl_8()
+                                                        .pr_2()
+                                                        .py_1()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(if is_es {
+                                                            "Sin tablas"
+                                                        } else {
+                                                            "No tables"
+                                                        }),
+                                                );
+                                            } else {
+                                                let child_rows: Vec<AnyElement> = db_tables
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(t_idx, table)| {
+                                                        let tbl_name = table.name.clone();
+                                                        let db_for_query = db_name.clone();
+                                                        let conn_id_for_query = conn.id.clone();
+                                                        let is_tbl_selected = selected_table
+                                                            .as_ref()
+                                                            .is_some_and(|(cid, dbn, tn)| {
+                                                                cid == &conn.id
+                                                                    && dbn == db_name
+                                                                    && tn == &table.name
+                                                            });
+                                                        div()
+                                                            .id(ElementId::Name(
+                                                                format!(
+                                                                    "db-srv-tbl-{cell_id}-{idx}-{db_idx}-{t_idx}"
+                                                                )
+                                                                .into(),
+                                                            ))
+                                                            .h_flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .pl_8()
+                                                            .pr_2()
+                                                            .py_1()
+                                                            .rounded(px(4.0))
+                                                            .bg(if is_tbl_selected {
+                                                                hover_db_bg
+                                                            } else {
+                                                                theme.transparent
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(hover_db_bg))
+                                                            .on_click(cx.listener(
+                                                                move |this,
+                                                                      event: &ClickEvent,
+                                                                      window,
+                                                                      cx| {
+                                                                    if event.click_count() >= 2 {
+                                                                        this.open_or_focus_database_table_tab(
+                                                                            cell_id,
+                                                                            conn_id_for_query.clone(),
+                                                                            db_for_query.clone(),
+                                                                            tbl_name.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    } else {
+                                                                        if let Some(p) = this
+                                                                            .database_panels
+                                                                            .get_mut(&cell_id)
+                                                                        {
+                                                                            p.selected_connection_id = Some(
+                                                                                conn_id_for_query.clone(),
+                                                                            );
+                                                                            p.selected_database = Some(
+                                                                                db_for_query.clone(),
+                                                                            );
+                                                                            p.selected_table = Some((
+                                                                                conn_id_for_query.clone(),
+                                                                                db_for_query.clone(),
+                                                                                tbl_name.clone(),
+                                                                            ));
+                                                                            if let Some(tab) = p
+                                                                                .table_tabs
+                                                                                .iter()
+                                                                                .find(|t| {
+                                                                                    t.connection_id
+                                                                                        == conn_id_for_query
+                                                                                        && t.database_name
+                                                                                            == db_for_query
+                                                                                        && t.table_name
+                                                                                            == tbl_name
+                                                                                })
+                                                                            {
+                                                                                p.active_table_tab_id =
+                                                                                    Some(tab.id);
+                                                                            }
+                                                                        }
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .child(
+                                                                        if table.kind == "view" {
+                                                                            "V"
+                                                                        } else {
+                                                                            "T"
+                                                                        },
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(theme.foreground)
+                                                                    .truncate()
+                                                                    .child(table.name.clone()),
+                                                            )
+                                                            .into_any_element()
+                                                    })
+                                                    .collect();
+                                                db_group = db_group.child(
+                                                    div()
+                                                        .v_flex()
+                                                        .gap_0p5()
+                                                        .py_0p5()
+                                                        .children(child_rows),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    db_group.into_any_element()
+                                })
+                                .collect();
+                            group = group.child(
+                                div().v_flex().gap_0p5().py_0p5().children(db_rows),
+                            );
+                        } else {
+                            group = group.child(
+                                div()
+                                    .pl_6()
+                                    .pr_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(if is_es {
+                                        "Conectado (sin tablas)"
+                                    } else {
+                                        "Connected (no tables)"
+                                    }),
+                            );
+                        }
+                    }
+                    group.into_any_element()
+                })
+                .collect()
+        };
+
         let sidebar = div()
             .v_flex()
-            .w(px(220.0))
-            .min_w(px(180.0))
+            .w(px(260.0))
+            .min_w(px(220.0))
             .h_full()
             .border_r_1()
             .border_color(theme.border)
             .bg(theme.background)
             .child(
                 div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
                     .px_2()
                     .py_1()
                     .border_b_1()
                     .border_color(theme.border)
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Tablas ({})", tables.len())),
+                    .bg(theme.secondary)
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(if is_es {
+                                        "Conexiones"
+                                    } else {
+                                        "Connections"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("({})", connections.len())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("db-conn-add-{cell_id}").into()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_btn_bg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_database_connection_modal(cell_id, None, window, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(ICON_PLUS)
+                                    .size(px(14.0))
+                                    .text_color(theme.foreground),
+                            ),
+                    ),
             )
-            .when_some(tables_error, |el, err| {
-                el.child(div().p_2().text_xs().text_color(theme.danger).child(err))
-            })
             .child(
                 div()
-                    .id(ElementId::Name(format!("db-tables-scroll-{cell_id}").into()))
+                    .id(ElementId::Name(format!("db-conns-scroll-{cell_id}").into()))
                     .v_flex()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_1()
-                    .gap_1()
-                    .children(table_rows),
+                    .gap_0p5()
+                    .children(connection_rows),
             );
 
         let editor_panel = div()
             .v_flex()
+            .flex_shrink_0()
+            .w_full()
             .h(px(160.0))
             .min_h(px(120.0))
             .border_b_1()
@@ -10434,17 +11970,28 @@ impl TilingGridView {
                         Button::new(ElementId::Name(format!("db-run-{cell_id}").into()))
                             .small()
                             .primary()
-                            .label(if in_flight { "..." } else { "Ejecutar" })
+                            .label(if in_flight {
+                                "..."
+                            } else if is_es {
+                                "Ejecutar"
+                            } else {
+                                "Run"
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let sql = sql_for_run.read(cx).value().to_string();
-                                this.run_database_query(cell_id, sql, cx);
+                                this.run_database_query(cell_id, active_tab_id, sql, cx);
                             })),
                     ),
             );
 
         let (summary, summary_color, grid): (String, Hsla, AnyElement) = match result {
             None => (
-                "Selecciona una tabla o escribe una consulta SQL.".into(),
+                if is_es {
+                    "Selecciona una tabla o escribe una consulta SQL."
+                } else {
+                    "Select a table or write a SQL query."
+                }
+                .into(),
                 theme.muted_foreground,
                 div().into_any_element(),
             ),
@@ -10456,7 +12003,11 @@ impl TilingGridView {
                         "{} filas · {} ms{}",
                         res.rows.len(),
                         res.elapsed_ms,
-                        if res.truncated { " · resultado truncado" } else { "" }
+                        if res.truncated {
+                            " · resultado truncado"
+                        } else {
+                            ""
+                        }
                     ),
                 };
                 let header = div()
@@ -10498,18 +12049,45 @@ impl TilingGridView {
                             .into_any_element()
                     })
                     .collect();
+                let table_width = px((res.columns.len().max(1) as f32) * 150.0);
                 (
                     summary,
                     theme.muted_foreground,
                     div()
-                        .id(ElementId::Name(format!("db-result-scroll-{cell_id}").into()))
-                        .v_flex()
+                        .relative()
                         .flex_1()
+                        .size_full()
+                        .min_w_0()
                         .min_h_0()
-                        .overflow_scroll()
-                        .bg(theme.background)
-                        .child(header)
-                        .children(body_rows)
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("db-result-scroll-{cell_id}").into()))
+                                .track_scroll(&result_scroll)
+                                .v_flex()
+                                .size_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .overflow_scroll()
+                                .bg(theme.background)
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .w(table_width)
+                                        .min_w_full()
+                                        .child(header)
+                                        .children(body_rows),
+                                ),
+                        )
+                        .child(
+                            gpui_kit::component::scroll::Scrollbar::vertical(&result_scroll)
+                                .id(ElementId::Name(format!("db-result-vbar-{cell_id}").into()))
+                                .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                        )
+                        .child(
+                            gpui_kit::component::scroll::Scrollbar::horizontal(&result_scroll)
+                                .id(ElementId::Name(format!("db-result-hbar-{cell_id}").into()))
+                                .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                        )
                         .into_any_element(),
                 )
             }
@@ -10518,7 +12096,10 @@ impl TilingGridView {
         let result_panel = div()
             .v_flex()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
+            .overflow_hidden()
             .child(
                 div()
                     .px_2()
@@ -10532,27 +12113,149 @@ impl TilingGridView {
             )
             .child(grid);
 
+        let table_tab_bar: Option<AnyElement> = if table_tabs_meta.is_empty() {
+            None
+        } else {
+            let tab_hover_bg = theme.background;
+            let tab_close_hover_bg = theme.secondary;
+            Some(
+                div()
+                    .id(ElementId::Name(format!("db-tbl-tabs-{cell_id}").into()))
+                    .h_flex()
+                    .w_full()
+                    .h(px(32.0))
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .overflow_x_scroll()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .children(table_tabs_meta.into_iter().enumerate().map(
+                        |(t_idx, (tid, t_conn, t_db, t_name))| {
+                            let is_tab_active = active_tab_id == Some(tid);
+                            let close_tid = tid;
+                            let sel_conn = t_conn;
+                            let sel_db = t_db;
+                            let sel_tbl = t_name.clone();
+                            div()
+                                .id(ElementId::Name(
+                                    format!("db-tbl-tab-{cell_id}-{t_idx}").into(),
+                                ))
+                                .h_flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(if is_tab_active {
+                                    theme.border
+                                } else {
+                                    theme.transparent
+                                })
+                                .bg(if is_tab_active {
+                                    theme.background
+                                } else {
+                                    theme.transparent
+                                })
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(tab_hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(p) = this.database_panels.get_mut(&cell_id) {
+                                        p.active_table_tab_id = Some(tid);
+                                        p.selected_connection_id = Some(sel_conn.clone());
+                                        p.selected_database = Some(sel_db.clone());
+                                        p.selected_table = Some((
+                                            sel_conn.clone(),
+                                            sel_db.clone(),
+                                            sel_tbl.clone(),
+                                        ));
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg()
+                                        .path(ICON_TABLE)
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .text_color(if is_tab_active {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if is_tab_active {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(t_name),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("db-tbl-tab-close-{cell_id}-{t_idx}").into(),
+                                        ))
+                                        .px_1()
+                                        .rounded(px(3.0))
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .hover(move |s| s.bg(tab_close_hover_bg))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                            {
+                                                if let Some(pos) =
+                                                    p.table_tabs.iter().position(|t| t.id == close_tid)
+                                                {
+                                                    p.table_tabs.remove(pos);
+                                                    if p.active_table_tab_id == Some(close_tid) {
+                                                        p.active_table_tab_id = p
+                                                            .table_tabs
+                                                            .get(pos.saturating_sub(1))
+                                                            .or_else(|| p.table_tabs.first())
+                                                            .map(|t| t.id);
+                                                    }
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                )
+                        },
+                    ))
+                    .into_any_element(),
+            )
+        };
+
         div()
-            .v_flex()
+            .flex()
+            .flex_row()
+            .items_stretch()
             .flex_1()
             .size_full()
+            .min_w_0()
             .min_h_0()
-            .child(top_bar)
+            .child(sidebar)
             .child(
                 div()
-                    .h_flex()
+                    .v_flex()
+                    .justify_start()
                     .flex_1()
+                    .h_full()
+                    .min_w_0()
                     .min_h_0()
-                    .child(sidebar)
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(editor_panel)
-                            .child(result_panel),
-                    ),
+                    .overflow_hidden()
+                    .when_some(table_tab_bar, |el, bar| el.child(bar))
+                    .child(editor_panel)
+                    .child(result_panel),
             )
             .into_any_element()
     }
@@ -13561,7 +15264,12 @@ impl TilingGridView {
             } else {
                 theme.muted_foreground
             };
-            let tab_title = tab.display_title();
+            let tab_title = match tab {
+                ToolTab::DatabaseClient { .. } => {
+                    t(self.state.locale, TextKey::ToolDatabase).to_string()
+                }
+                _ => tab.display_title(),
+            };
             let drag_tab = DraggedTab {
                 source_cell_id: cell_id,
                 tab_index: idx,
@@ -13753,8 +15461,8 @@ impl TilingGridView {
             }
             Some(ToolTab::GitVisual { .. }) => self.render_git_visual_body(cell_id, window, cx),
             Some(ToolTab::DockerManager) => self.render_docker_manager_body(cell_id, cx),
-            Some(ToolTab::DatabaseClient { .. }) => {
-                self.render_database_body(cell_id, window, cx)
+            Some(ToolTab::DatabaseClient { instance_id, .. }) => {
+                self.render_database_body(instance_id, window, cx)
             }
             Some(ToolTab::MobileEmulator { .. }) => {
                 self.render_mobile_emulator_body(cell_id, cx)
@@ -18783,6 +20491,2047 @@ impl Render for TilingGridView {
                     .into_any_element()
             });
 
+        let database_context_menu_overlay: Option<AnyElement> =
+            self.database_context_menu.as_ref().map(|menu| {
+                let pos = menu.position;
+                let cell_id = menu.cell_id;
+                let connection_id = menu.connection_id.clone();
+                let hover_item_bg = theme.secondary;
+                let menu_x = f32::from(pos.x).max(8.0);
+                let menu_y = f32::from(pos.y) + 4.0;
+                let is_es = self.state.locale == Locale::Es;
+                let lbl_edit = if is_es { "Editar" } else { "Edit" };
+                let lbl_delete = if is_es { "Eliminar" } else { "Delete" };
+                let cid_edit = connection_id.clone();
+                let cid_del = connection_id;
+
+                div()
+                    .id("db-ctx-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.database_context_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.database_context_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("db-ctx-menu")
+                            .occlude()
+                            .absolute()
+                            .left(px(menu_x))
+                            .top(px(menu_y))
+                            .w(px(150.0))
+                            .v_flex()
+                            .p_1()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .id("db-ctx-edit")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.database_context_menu = None;
+                                        let conn = this.database_panels.get(&cell_id).and_then(|p| {
+                                            p.connections
+                                                .iter()
+                                                .find(|c| c.id == cid_edit)
+                                                .cloned()
+                                        });
+                                        if let Some(conn) = conn {
+                                            this.open_database_connection_modal(
+                                                cell_id,
+                                                Some(conn),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(lbl_edit),
+                            )
+                            .child(
+                                div()
+                                    .id("db-ctx-delete")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.danger)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.database_context_menu = None;
+                                        let removed_conn = this
+                                            .database_panels
+                                            .get_mut(&cell_id)
+                                            .and_then(|p| {
+                                                let removed = p
+                                                    .connections
+                                                    .iter()
+                                                    .find(|c| c.id == cid_del)
+                                                    .cloned();
+                                                p.connections.retain(|c| c.id != cid_del);
+                                                p.open_connections.remove(&cid_del);
+                                                p.expanded_connections.remove(&cid_del);
+                                                p.expanded_databases
+                                                    .retain(|(cid, _)| cid != &cid_del);
+                                                p.table_tabs
+                                                    .retain(|t| t.connection_id != cid_del);
+                                                if p.selected_table
+                                                    .as_ref()
+                                                    .is_some_and(|(cid, _, _)| cid == &cid_del)
+                                                {
+                                                    p.selected_table = None;
+                                                }
+                                                if p.active_table_tab_id.is_some_and(|tid| {
+                                                    !p.table_tabs.iter().any(|t| t.id == tid)
+                                                }) {
+                                                    p.active_table_tab_id =
+                                                        p.table_tabs.last().map(|t| t.id);
+                                                }
+                                                if p.selected_connection_id.as_deref()
+                                                    == Some(cid_del.as_str())
+                                                {
+                                                    p.selected_connection_id = None;
+                                                    p.selected_database = None;
+                                                }
+                                                p.save_connections();
+                                                removed
+                                            });
+                                        this.sync_database_connections_from_panel(cell_id);
+                                        if let Some(conn) = removed_conn {
+                                            this.maybe_close_database_pool(
+                                                conn.kind,
+                                                conn.target,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(lbl_delete),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let database_connection_modal_overlay: Option<AnyElement> =
+            self.database_connection_modal.as_ref().map(|modal| {
+                let is_es = self.state.locale == Locale::Es;
+                let is_editing = modal.editing_id.is_some();
+                let title = if is_editing {
+                    if is_es { "Editar conexión" } else { "Edit Connection" }
+                } else if is_es {
+                    "Nueva conexión"
+                } else {
+                    "New Connection"
+                };
+                let cell_id = modal.cell_id;
+                let name_input = modal.name_input.clone();
+                let target_input = modal.target_input.clone();
+                let name_for_save = name_input.clone();
+                let target_for_save = target_input.clone();
+                let current_kind = modal.kind;
+                let kind_dropdown_open = modal.kind_dropdown_open;
+                let current_color = modal.color.clone();
+                let autoconnect = modal.autoconnect;
+                let err_msg = modal.error.clone();
+                let target_for_browse = target_input.clone();
+                let target_for_sqlite = target_input.clone();
+                let target_for_postgres = target_input.clone();
+                let hover_opt_bg = theme.secondary;
+                let sqlite_label = if is_es {
+                    "Archivo SQLite"
+                } else {
+                    "SQLite File"
+                };
+                let postgres_label = "PostgreSQL";
+                let kind_label = match current_kind {
+                    DatabaseConnectionKind::SqliteFile => sqlite_label,
+                    DatabaseConnectionKind::Postgres => postgres_label,
+                };
+
+                let mut color_row = div().h_flex().items_center().gap_2();
+                let none_selected = current_color.is_none();
+                color_row = color_row.child(
+                    div()
+                        .id("db-color-none")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded(px(999.0))
+                        .border_1()
+                        .border_color(if none_selected {
+                            theme.primary
+                        } else {
+                            theme.border
+                        })
+                        .bg(theme.background)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(m) = this.database_connection_modal.as_mut() {
+                                m.color = None;
+                            }
+                            cx.notify();
+                        })),
+                );
+                for (label, hex) in DB_CONNECTION_COLORS {
+                    let is_selected = current_color.as_deref() == Some(*hex);
+                    let hex_owned = (*hex).to_string();
+                    let swatch_color = parse_hex_color(hex, 1.0).unwrap_or(theme.primary);
+                    color_row = color_row.child(
+                        div()
+                            .id(ElementId::Name(format!("db-color-{label}").into()))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(999.0))
+                            .border_2()
+                            .border_color(if is_selected {
+                                theme.foreground
+                            } else {
+                                theme.transparent
+                            })
+                            .bg(swatch_color)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(m) = this.database_connection_modal.as_mut() {
+                                    m.color = Some(hex_owned.clone());
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+
+                div()
+                    .id("db-conn-modal-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.database_connection_modal = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("db-conn-modal")
+                            .occlude()
+                            .v_flex()
+                            .w(px(440.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(m) = this.database_connection_modal.as_mut()
+                                        && m.kind_dropdown_open
+                                    {
+                                        m.kind_dropdown_open = false;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(if is_es { "Nombre" } else { "Name" }),
+                                    )
+                                    .child(Input::new(&name_input)),
+                            )
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(if is_es {
+                                                "Tipo de base de datos"
+                                            } else {
+                                                "Database type"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .child(
+                                                div()
+                                                    .id("db-kind-select")
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(px(4.0))
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .bg(theme.background)
+                                                    .text_xs()
+                                                    .text_color(theme.foreground)
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(m) = this
+                                                            .database_connection_modal
+                                                            .as_mut()
+                                                        {
+                                                            m.kind_dropdown_open =
+                                                                !m.kind_dropdown_open;
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(kind_label)
+                                                    .child(
+                                                        svg()
+                                                            .path(ICON_CHEVRON_DOWN)
+                                                            .size(px(14.0))
+                                                            .text_color(theme.muted_foreground),
+                                                    ),
+                                            )
+                                            .when(kind_dropdown_open, |el| {
+                                                el.child(
+                                                    deferred(
+                                                        div()
+                                                            .id("db-kind-dropdown")
+                                                            .occlude()
+                                                            .absolute()
+                                                            .top(px(30.0))
+                                                            .left_0()
+                                                            .w_full()
+                                                            .v_flex()
+                                                            .p_1()
+                                                            .rounded(px(6.0))
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                            .bg(theme.background)
+                                                            .shadow_lg()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("db-kind-opt-sqlite")
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .rounded(px(4.0))
+                                                                    .text_xs()
+                                                                    .text_color(theme.foreground)
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| {
+                                                                        s.bg(hover_opt_bg)
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            if let Some(m) = this
+                                                                                .database_connection_modal
+                                                                                .as_mut()
+                                                                            {
+                                                                                m.kind = DatabaseConnectionKind::SqliteFile;
+                                                                                m.kind_dropdown_open = false;
+                                                                            }
+                                                                            target_for_sqlite.update(cx, |st, cx| {
+                                                                                st.set_placeholder(
+                                                                                    Self::database_target_placeholder(
+                                                                                        DatabaseConnectionKind::SqliteFile,
+                                                                                        is_es,
+                                                                                    ),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            });
+                                                                            this.remember_database_connection_kind(
+                                                                                DatabaseConnectionKind::SqliteFile,
+                                                                            );
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child(sqlite_label),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("db-kind-opt-postgres")
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .rounded(px(4.0))
+                                                                    .text_xs()
+                                                                    .text_color(theme.foreground)
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| {
+                                                                        s.bg(hover_opt_bg)
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            if let Some(m) = this
+                                                                                .database_connection_modal
+                                                                                .as_mut()
+                                                                            {
+                                                                                m.kind = DatabaseConnectionKind::Postgres;
+                                                                                m.kind_dropdown_open = false;
+                                                                            }
+                                                                            target_for_postgres.update(cx, |st, cx| {
+                                                                                st.set_placeholder(
+                                                                                    Self::database_target_placeholder(
+                                                                                        DatabaseConnectionKind::Postgres,
+                                                                                        is_es,
+                                                                                    ),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            });
+                                                                            this.remember_database_connection_kind(
+                                                                                DatabaseConnectionKind::Postgres,
+                                                                            );
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child(postgres_label),
+                                                            ),
+                                                    )
+                                                    .with_priority(1),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .when(current_kind == DatabaseConnectionKind::SqliteFile, |el| {
+                                el.child(
+                                    div()
+                                        .v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(sqlite_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(Input::new(&target_input)),
+                                                )
+                                                .child(
+                                                    Button::new("db-conn-browse")
+                                                        .small()
+                                                        .outline()
+                                                        .label(if is_es {
+                                                            "Seleccionar..."
+                                                        } else {
+                                                            "Browse..."
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |_, _, window, cx| {
+                                                                let ti = target_for_browse.clone();
+                                                                let rx = cx.prompt_for_paths(
+                                                                    PathPromptOptions {
+                                                                        files: true,
+                                                                        directories: false,
+                                                                        multiple: false,
+                                                                        prompt: Some(
+                                                                            if is_es {
+                                                                                "Seleccionar archivo SQLite"
+                                                                            } else {
+                                                                                "Select SQLite file"
+                                                                            }
+                                                                            .into(),
+                                                                        ),
+                                                                    },
+                                                                );
+                                                                cx.spawn_in(
+                                                                    window,
+                                                                    async move |view, cx| {
+                                                                        if let Ok(Ok(Some(paths))) =
+                                                                            rx.await
+                                                                            && let Some(path) =
+                                                                                paths
+                                                                                    .into_iter()
+                                                                                    .next()
+                                                                        {
+                                                                            let path_str = path
+                                                                                .to_string_lossy()
+                                                                                .into_owned();
+                                                                            let _ = view.update_in(
+                                                                                cx,
+                                                                                |_, window, cx| {
+                                                                                    ti.update(
+                                                                                        cx,
+                                                                                        |st, cx| {
+                                                                                            st.set_value(
+                                                                                                path_str,
+                                                                                                window,
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                    cx.notify();
+                                                                                },
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                )
+                                                                .detach();
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .when(current_kind == DatabaseConnectionKind::Postgres, |el| {
+                                el.child(
+                                    div()
+                                        .v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("URI"),
+                                        )
+                                        .child(Input::new(&target_input)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Color"),
+                                    )
+                                    .child(color_row),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Checkbox::new("db-conn-autoconnect")
+                                            .checked(autoconnect)
+                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                                if let Some(m) =
+                                                    this.database_connection_modal.as_mut()
+                                                {
+                                                    m.autoconnect = *checked;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(if is_es {
+                                                "Autoconectar"
+                                            } else {
+                                                "Autoconnect"
+                                            }),
+                                    ),
+                            )
+                            .when_some(err_msg, |el, err| {
+                                el.child(div().text_xs().text_color(theme.danger).child(err))
+                            })
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("db-conn-cancel")
+                                            .small()
+                                            .outline()
+                                            .label(t(self.state.locale, TextKey::BtnCancel))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.database_connection_modal = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("db-conn-save")
+                                            .small()
+                                            .primary()
+                                            .label(if is_es { "Guardar" } else { "Save" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let name = name_for_save
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                let target = target_for_save
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if name.is_empty() || target.is_empty() {
+                                                    if let Some(m) = this
+                                                        .database_connection_modal
+                                                        .as_mut()
+                                                    {
+                                                        m.error = Some(
+                                                            if this.state.locale == Locale::Es {
+                                                                "El nombre y el destino son obligatorios."
+                                                            } else {
+                                                                "Name and target are required."
+                                                            }
+                                                            .into(),
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                let Some(modal) =
+                                                    this.database_connection_modal.take()
+                                                else {
+                                                    return;
+                                                };
+                                                this.remember_database_connection_kind(modal.kind);
+                                                let mut connect_now = None;
+                                                if let Some(p) =
+                                                    this.database_panels.get_mut(&cell_id)
+                                                {
+                                                    let id = modal.editing_id.unwrap_or_else(|| {
+                                                        Uuid::new_v4().to_string()
+                                                    });
+                                                    let cfg = DatabaseConnectionConfig {
+                                                        id: id.clone(),
+                                                        name,
+                                                        kind: modal.kind,
+                                                        target,
+                                                        color: modal.color,
+                                                        autoconnect: modal.autoconnect,
+                                                    };
+                                                    if let Some(pos) = p
+                                                        .connections
+                                                        .iter()
+                                                        .position(|c| c.id == id)
+                                                    {
+                                                        p.connections[pos] = cfg.clone();
+                                                    } else {
+                                                        p.connections.push(cfg.clone());
+                                                    }
+                                                    p.save_connections();
+                                                    if cfg.autoconnect {
+                                                        connect_now = Some(cfg);
+                                                    }
+                                                }
+                                                if let Some(cfg) = connect_now {
+                                                    this.sync_database_connections_from_panel(
+                                                        cell_id,
+                                                    );
+                                                    this.connect_database_connection(
+                                                        cell_id, cfg, cx,
+                                                    );
+                                                } else {
+                                                    this.sync_database_connections_from_panel(
+                                                        cell_id,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let database_node_context_menu_overlay: Option<AnyElement> =
+            self.database_node_context_menu.as_ref().map(|menu| {
+                let pos = menu.position;
+                let cell_id = menu.cell_id;
+                let connection_id = menu.connection_id.clone();
+                let database_name = menu.database_name.clone();
+                let hover_item_bg = theme.secondary;
+                let menu_x = f32::from(pos.x).max(8.0);
+                let menu_y = f32::from(pos.y) + 4.0;
+                let is_es = self.state.locale == Locale::Es;
+                let lbl_add_table = if is_es { "Añadir tabla" } else { "Add table" };
+
+                div()
+                    .id("db-node-ctx-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.database_node_context_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.database_node_context_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("db-node-ctx-menu")
+                            .occlude()
+                            .absolute()
+                            .left(px(menu_x))
+                            .top(px(menu_y))
+                            .w(px(160.0))
+                            .v_flex()
+                            .p_1()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .id("db-node-ctx-add-table")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.database_node_context_menu = None;
+                                        this.open_database_create_table_modal(
+                                            cell_id,
+                                            connection_id.clone(),
+                                            database_name.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(lbl_add_table),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let database_create_table_modal_overlay: Option<AnyElement> =
+            self.database_create_table_modal.as_ref().map(|modal| {
+                let is_es = self.state.locale == Locale::Es;
+                let cell_id = modal.cell_id;
+                let connection_id_for_modal = modal.connection_id.clone();
+                let kind = modal.kind;
+                let target = modal.target.clone();
+                let database_name = modal.database_name.clone();
+                let creating = modal.creating;
+                let err_msg = modal.error.clone();
+                let table_name_input = modal.table_name_input.clone();
+                let selected_schema = modal.selected_schema.clone();
+                let available_schemas = modal.available_schemas.clone();
+                let open_menu = modal.open_menu;
+                let column_count = modal.columns.len();
+                let title = if is_es { "Añadir tabla" } else { "Add Table" };
+                let hover_bg = theme.secondary;
+
+                let type_options: &'static [&'static str] = match kind {
+                    DatabaseConnectionKind::Postgres => PG_COLUMN_TYPES,
+                    DatabaseConnectionKind::SqliteFile => SQLITE_COLUMN_TYPES,
+                };
+                let default_options = ColumnDefaultMode::options_for(kind);
+
+                let pill_active_bg = hsla(0.14, 0.72, 0.35, 0.35);
+                let pill_active_fg = hsla(0.14, 0.90, 0.68, 1.0);
+                let pill_active_border = hsla(0.14, 0.80, 0.45, 0.75);
+
+                let column_rows: Vec<AnyElement> = modal
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, col)| {
+                        let name_in = col.name_input.clone();
+                        let data_type = col.data_type.clone();
+                        let default_mode = col.default_mode;
+                        let default_in = col.default_input.clone();
+                        let primary_key = col.primary_key;
+                        let not_null = col.not_null;
+                        let unique = col.unique;
+                        let can_remove = column_count > 1;
+                        let type_open = open_menu == Some(CreateTableOpenMenu::ColumnType(idx));
+                        let def_open = open_menu == Some(CreateTableOpenMenu::ColumnDefault(idx));
+                        let cst_open =
+                            open_menu == Some(CreateTableOpenMenu::ColumnConstraints(idx));
+
+                        let mut constraint_pills: Vec<AnyElement> = Vec::new();
+                        if primary_key {
+                            constraint_pills.push(
+                                div()
+                                    .id(ElementId::Name(format!("db-tbl-pk-{idx}").into()))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(pill_active_border)
+                                    .bg(pill_active_bg)
+                                    .text_xs()
+                                    .text_color(pill_active_fg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(m) = this.database_create_table_modal.as_mut()
+                                            && let Some(c) = m.columns.get_mut(idx)
+                                        {
+                                            c.primary_key = false;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("PRIMARY KEY")
+                                    .into_any_element(),
+                            );
+                        }
+                        if not_null {
+                            constraint_pills.push(
+                                div()
+                                    .id(ElementId::Name(format!("db-tbl-nn-{idx}").into()))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(theme.primary)
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(m) = this.database_create_table_modal.as_mut()
+                                            && let Some(c) = m.columns.get_mut(idx)
+                                        {
+                                            c.not_null = false;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("NOT NULL")
+                                    .into_any_element(),
+                            );
+                        }
+                        if unique {
+                            constraint_pills.push(
+                                div()
+                                    .id(ElementId::Name(format!("db-tbl-uq-{idx}").into()))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(theme.primary)
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(m) = this.database_create_table_modal.as_mut()
+                                            && let Some(c) = m.columns.get_mut(idx)
+                                        {
+                                            c.unique = false;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("UNIQUE")
+                                    .into_any_element(),
+                            );
+                        }
+
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .child(div().w(px(140.0)).flex_shrink_0().child(Input::new(&name_in)))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(px(130.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("db-tbl-type-select-{idx}").into(),
+                                            ))
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(4.0))
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .bg(theme.background)
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(m) =
+                                                    this.database_create_table_modal.as_mut()
+                                                {
+                                                    let target_menu =
+                                                        CreateTableOpenMenu::ColumnType(idx);
+                                                    m.open_menu = if m.open_menu == Some(target_menu)
+                                                    {
+                                                        None
+                                                    } else {
+                                                        Some(target_menu)
+                                                    };
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(div().truncate().child(data_type.clone()))
+                                            .child(
+                                                svg()
+                                                    .path(ICON_CHEVRON_DOWN)
+                                                    .size(px(12.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme.muted_foreground),
+                                            ),
+                                    )
+                                    .when(type_open, |el| {
+                                        el.child(
+                                            deferred(
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!("db-tbl-type-dropdown-{idx}")
+                                                            .into(),
+                                                    ))
+                                                    .occlude()
+                                                    .absolute()
+                                                    .top(px(30.0))
+                                                    .left_0()
+                                                    .w(px(160.0))
+                                                    .max_h(px(220.0))
+                                                    .overflow_y_scroll()
+                                                    .v_flex()
+                                                    .p_1()
+                                                    .rounded(px(6.0))
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .bg(theme.background)
+                                                    .shadow_lg()
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .children(type_options.iter().enumerate().map(
+                                                        |(t_idx, opt_type)| {
+                                                            let opt_val = (*opt_type).to_string();
+                                                            div()
+                                                                .id(ElementId::Name(
+                                                                    format!(
+                                                                        "db-tbl-type-opt-{idx}-{t_idx}"
+                                                                    )
+                                                                    .into(),
+                                                                ))
+                                                                .px_2()
+                                                                .py_1()
+                                                                .rounded(px(4.0))
+                                                                .text_xs()
+                                                                .text_color(theme.foreground)
+                                                                .cursor_pointer()
+                                                                .hover(move |s| s.bg(hover_bg))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if let Some(m) = this
+                                                                            .database_create_table_modal
+                                                                            .as_mut()
+                                                                            && let Some(c) =
+                                                                                m.columns.get_mut(idx)
+                                                                        {
+                                                                            c.data_type =
+                                                                                opt_val.clone();
+                                                                            m.open_menu = None;
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(*opt_type)
+                                                        },
+                                                    )),
+                                            )
+                                            .with_priority(2),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .w(px(190.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(if default_mode.needs_input() {
+                                                px(100.0)
+                                            } else {
+                                                px(140.0)
+                                            })
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!("db-tbl-def-select-{idx}").into(),
+                                                    ))
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(px(4.0))
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .bg(theme.background)
+                                                    .text_xs()
+                                                    .text_color(
+                                                        if default_mode == ColumnDefaultMode::None {
+                                                            theme.muted_foreground
+                                                        } else {
+                                                            theme.foreground
+                                                        },
+                                                    )
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(m) = this
+                                                            .database_create_table_modal
+                                                            .as_mut()
+                                                        {
+                                                            let target_menu =
+                                                                CreateTableOpenMenu::ColumnDefault(
+                                                                    idx,
+                                                                );
+                                                            m.open_menu = if m.open_menu
+                                                                == Some(target_menu)
+                                                            {
+                                                                None
+                                                            } else {
+                                                                Some(target_menu)
+                                                            };
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .child(default_mode.label()),
+                                                    )
+                                                    .child(
+                                                        svg()
+                                                            .path(ICON_CHEVRON_DOWN)
+                                                            .size(px(12.0))
+                                                            .flex_shrink_0()
+                                                            .text_color(theme.muted_foreground),
+                                                    ),
+                                            )
+                                            .when(def_open, |el| {
+                                                el.child(
+                                                    deferred(
+                                                        div()
+                                                            .id(ElementId::Name(
+                                                                format!("db-tbl-def-dropdown-{idx}")
+                                                                    .into(),
+                                                            ))
+                                                            .occlude()
+                                                            .absolute()
+                                                            .top(px(30.0))
+                                                            .left_0()
+                                                            .w(px(170.0))
+                                                            .v_flex()
+                                                            .p_1()
+                                                            .rounded(px(6.0))
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                            .bg(theme.background)
+                                                            .shadow_lg()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                            .children(
+                                                                default_options
+                                                                    .iter()
+                                                                    .enumerate()
+                                                                    .map(|(d_idx, &opt_mode)| {
+                                                                        let is_cur =
+                                                                            opt_mode == default_mode;
+                                                                        div()
+                                                                            .id(ElementId::Name(
+                                                                                format!("db-tbl-def-opt-{idx}-{d_idx}")
+                                                                                    .into(),
+                                                                            ))
+                                                                            .h_flex()
+                                                                            .items_center()
+                                                                            .justify_between()
+                                                                            .px_2()
+                                                                            .py_1()
+                                                                            .rounded(px(4.0))
+                                                                            .text_xs()
+                                                                            .text_color(
+                                                                                theme.foreground,
+                                                                            )
+                                                                            .cursor_pointer()
+                                                                            .hover(move |s| {
+                                                                                s.bg(hover_bg)
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      _,
+                                                                                      cx| {
+                                                                                    if let Some(m) =
+                                                                                        this.database_create_table_modal
+                                                                                            .as_mut()
+                                                                                        && let Some(c) =
+                                                                                            m.columns
+                                                                                                .get_mut(idx)
+                                                                                    {
+                                                                                        c.default_mode =
+                                                                                            opt_mode;
+                                                                                        m.open_menu =
+                                                                                            None;
+                                                                                    }
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ))
+                                                                            .child(opt_mode.label())
+                                                                            .when(is_cur, |el| {
+                                                                                el.child(
+                                                                                    div()
+                                                                                        .text_xs()
+                                                                                        .text_color(
+                                                                                            theme.primary,
+                                                                                        )
+                                                                                        .child("✓"),
+                                                                                )
+                                                                            })
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .with_priority(2),
+                                                )
+                                            }),
+                                    )
+                                    .when(default_mode.needs_input(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Input::new(&default_in)),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .children(constraint_pills)
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!("db-tbl-cst-add-{idx}").into(),
+                                                    ))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .rounded(px(4.0))
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(hover_bg))
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(m) = this
+                                                            .database_create_table_modal
+                                                            .as_mut()
+                                                        {
+                                                            let target_menu =
+                                                                CreateTableOpenMenu::ColumnConstraints(idx);
+                                                            m.open_menu = if m.open_menu
+                                                                == Some(target_menu)
+                                                            {
+                                                                None
+                                                            } else {
+                                                                Some(target_menu)
+                                                            };
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        svg()
+                                                            .path(ICON_PLUS)
+                                                            .size(px(12.0))
+                                                            .text_color(theme.muted_foreground),
+                                                    ),
+                                            )
+                                            .when(cst_open, |el| {
+                                                el.child(
+                                                    deferred(
+                                                        div()
+                                                            .id(ElementId::Name(
+                                                                format!("db-tbl-cst-dropdown-{idx}")
+                                                                    .into(),
+                                                            ))
+                                                            .occlude()
+                                                            .absolute()
+                                                            .top(px(26.0))
+                                                            .left_0()
+                                                            .w(px(140.0))
+                                                            .v_flex()
+                                                            .p_1()
+                                                            .rounded(px(6.0))
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                            .bg(theme.background)
+                                                            .shadow_lg()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(ElementId::Name(
+                                                                        format!("db-tbl-cst-nn-{idx}")
+                                                                            .into(),
+                                                                    ))
+                                                                    .h_flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .rounded(px(4.0))
+                                                                    .text_xs()
+                                                                    .text_color(theme.foreground)
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| s.bg(hover_bg))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if let Some(m) = this
+                                                                                .database_create_table_modal
+                                                                                .as_mut()
+                                                                                && let Some(c) = m
+                                                                                    .columns
+                                                                                    .get_mut(idx)
+                                                                            {
+                                                                                c.not_null =
+                                                                                    !c.not_null;
+                                                                                m.open_menu = None;
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child("Not NULL")
+                                                                    .when(not_null, |el| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    theme.primary,
+                                                                                )
+                                                                                .child("✓"),
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(ElementId::Name(
+                                                                        format!("db-tbl-cst-pk-{idx}")
+                                                                            .into(),
+                                                                    ))
+                                                                    .h_flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .rounded(px(4.0))
+                                                                    .text_xs()
+                                                                    .text_color(theme.foreground)
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| s.bg(hover_bg))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if let Some(m) = this
+                                                                                .database_create_table_modal
+                                                                                .as_mut()
+                                                                                && let Some(c) = m
+                                                                                    .columns
+                                                                                    .get_mut(idx)
+                                                                            {
+                                                                                c.primary_key =
+                                                                                    !c.primary_key;
+                                                                                m.open_menu = None;
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child("Primary Key")
+                                                                    .when(primary_key, |el| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    theme.primary,
+                                                                                )
+                                                                                .child("✓"),
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(ElementId::Name(
+                                                                        format!("db-tbl-cst-uq-{idx}")
+                                                                            .into(),
+                                                                    ))
+                                                                    .h_flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .rounded(px(4.0))
+                                                                    .text_xs()
+                                                                    .text_color(theme.foreground)
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| s.bg(hover_bg))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if let Some(m) = this
+                                                                                .database_create_table_modal
+                                                                                .as_mut()
+                                                                                && let Some(c) = m
+                                                                                    .columns
+                                                                                    .get_mut(idx)
+                                                                            {
+                                                                                c.unique =
+                                                                                    !c.unique;
+                                                                                m.open_menu = None;
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child("Unique")
+                                                                    .when(unique, |el| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    theme.primary,
+                                                                                )
+                                                                                .child("✓"),
+                                                                        )
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .with_priority(2),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("db-tbl-rm-{idx}").into()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(if can_remove {
+                                        theme.muted_foreground
+                                    } else {
+                                        theme.border
+                                    })
+                                    .when(can_remove, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(m) =
+                                                    this.database_create_table_modal.as_mut()
+                                                    && m.columns.len() > 1
+                                                    && idx < m.columns.len()
+                                                {
+                                                    m.columns.remove(idx);
+                                                    m.open_menu = None;
+                                                }
+                                                cx.notify();
+                                            }))
+                                    })
+                                    .child("−"),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                div()
+                    .id("db-create-table-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this
+                                .database_create_table_modal
+                                .as_ref()
+                                .is_some_and(|m| !m.creating)
+                            {
+                                this.database_create_table_modal = None;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("db-create-table-modal")
+                            .occlude()
+                            .v_flex()
+                            .w(px(820.0))
+                            .max_h(px(580.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(m) = this.database_create_table_modal.as_mut()
+                                        && m.open_menu.is_some()
+                                    {
+                                        m.open_menu = None;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(theme.foreground)
+                                            .child(title),
+                                    )
+                                    .when_some(database_name.clone(), |el, db_lbl| {
+                                        el.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(4.0))
+                                                .bg(theme.secondary)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(db_lbl),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_end()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(if is_es {
+                                                        "NOMBRE DE TABLA"
+                                                    } else {
+                                                        "TABLE NAME"
+                                                    }),
+                                            )
+                                            .child(Input::new(&table_name_input)),
+                                    )
+                                    .when(kind == DatabaseConnectionKind::Postgres, |el| {
+                                        let schema_hover_bg = theme.secondary;
+                                        let schema_open =
+                                            open_menu == Some(CreateTableOpenMenu::Schema);
+                                        el.child(
+                                            div()
+                                                .v_flex()
+                                                .w(px(160.0))
+                                                .flex_shrink_0()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("SCHEMA"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .relative()
+                                                        .w_full()
+                                                        .child(
+                                                            div()
+                                                                .id("db-tbl-schema-select")
+                                                                .h_flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .px_2()
+                                                                .py_1()
+                                                                .rounded(px(4.0))
+                                                                .border_1()
+                                                                .border_color(theme.border)
+                                                                .bg(theme.background)
+                                                                .text_xs()
+                                                                .text_color(theme.foreground)
+                                                                .cursor_pointer()
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                    },
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        if let Some(m) = this
+                                                                            .database_create_table_modal
+                                                                            .as_mut()
+                                                                        {
+                                                                            m.open_menu = if m
+                                                                                .open_menu
+                                                                                == Some(
+                                                                                    CreateTableOpenMenu::Schema,
+                                                                                )
+                                                                            {
+                                                                                None
+                                                                            } else {
+                                                                                Some(
+                                                                                    CreateTableOpenMenu::Schema,
+                                                                                )
+                                                                            };
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    div().truncate().child(
+                                                                        selected_schema.clone(),
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    svg()
+                                                                        .path(ICON_CHEVRON_DOWN)
+                                                                        .size(px(14.0))
+                                                                        .flex_shrink_0()
+                                                                        .text_color(
+                                                                            theme.muted_foreground,
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .when(schema_open, |el| {
+                                                            el.child(
+                                                                deferred(
+                                                                    div()
+                                                                        .id("db-tbl-schema-dropdown")
+                                                                        .occlude()
+                                                                        .absolute()
+                                                                        .top(px(30.0))
+                                                                        .left_0()
+                                                                        .w_full()
+                                                                        .max_h(px(180.0))
+                                                                        .overflow_y_scroll()
+                                                                        .v_flex()
+                                                                        .p_1()
+                                                                        .rounded(px(6.0))
+                                                                        .border_1()
+                                                                        .border_color(theme.border)
+                                                                        .bg(theme.background)
+                                                                        .shadow_lg()
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            |_, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                            },
+                                                                        )
+                                                                        .children(
+                                                                            available_schemas
+                                                                                .iter()
+                                                                                .enumerate()
+                                                                                .map(
+                                                                                    |(s_idx, s_name)| {
+                                                                                        let opt_val =
+                                                                                            s_name.clone();
+                                                                                        div()
+                                                                                            .id(ElementId::Name(
+                                                                                                format!("db-tbl-schema-opt-{s_idx}").into(),
+                                                                                            ))
+                                                                                            .px_2()
+                                                                                            .py_1()
+                                                                                            .rounded(px(4.0))
+                                                                                            .text_xs()
+                                                                                            .text_color(theme.foreground)
+                                                                                            .truncate()
+                                                                                            .cursor_pointer()
+                                                                                            .hover(move |s| s.bg(schema_hover_bg))
+                                                                                            .on_click(cx.listener(
+                                                                                                move |this, _, _, cx| {
+                                                                                                    if let Some(m) = this
+                                                                                                        .database_create_table_modal
+                                                                                                        .as_mut()
+                                                                                                    {
+                                                                                                        m.selected_schema = opt_val.clone();
+                                                                                                        m.open_menu = None;
+                                                                                                    }
+                                                                                                    cx.notify();
+                                                                                                },
+                                                                                            ))
+                                                                                            .child(s_name.clone())
+                                                                                    },
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .with_priority(2),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .w_full()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .w(px(140.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme.muted_foreground)
+                                            .child(if is_es { "COLUMNA" } else { "COLUMN NAME" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(130.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme.muted_foreground)
+                                            .child(if is_es { "TIPO" } else { "TYPE" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(190.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme.muted_foreground)
+                                            .child("DEFAULT"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme.muted_foreground)
+                                            .child(if is_es {
+                                                "RESTRICCIONES"
+                                            } else {
+                                                "CONSTRAINTS"
+                                            }),
+                                    )
+                                    .child(div().w(px(24.0)).flex_shrink_0()),
+                            )
+                            .child(
+                                div()
+                                    .id("db-create-table-cols-scroll")
+                                    .v_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .max_h(px(280.0))
+                                    .overflow_y_scroll()
+                                    .gap_2()
+                                    .children(column_rows),
+                            )
+                            .child(
+                                div().h_flex().items_center().child(
+                                    Button::new("db-tbl-add-col")
+                                        .small()
+                                        .outline()
+                                        .label(if is_es {
+                                            "+ Añadir columna"
+                                        } else {
+                                            "+ Add column"
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let name_input = cx.new(|cx| {
+                                                InputState::new(window, cx).placeholder("column")
+                                            });
+                                            let default_input = cx.new(|cx| {
+                                                InputState::new(window, cx).placeholder("value")
+                                            });
+                                            if let Some(m) =
+                                                this.database_create_table_modal.as_mut()
+                                            {
+                                                let default_type = match m.kind {
+                                                    DatabaseConnectionKind::Postgres => "text",
+                                                    DatabaseConnectionKind::SqliteFile => "TEXT",
+                                                };
+                                                m.columns.push(CreateTableColumnDraft {
+                                                    name_input,
+                                                    data_type: default_type.to_string(),
+                                                    default_mode: ColumnDefaultMode::None,
+                                                    default_input,
+                                                    primary_key: false,
+                                                    not_null: false,
+                                                    unique: false,
+                                                });
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                            .when_some(err_msg, |el, err| {
+                                el.child(div().text_xs().text_color(theme.danger).child(err))
+                            })
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("db-tbl-cancel")
+                                            .small()
+                                            .outline()
+                                            .label(t(self.state.locale, TextKey::BtnCancel))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this
+                                                    .database_create_table_modal
+                                                    .as_ref()
+                                                    .is_some_and(|m| !m.creating)
+                                                {
+                                                    this.database_create_table_modal = None;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("db-tbl-create")
+                                            .small()
+                                            .primary()
+                                            .label(if creating {
+                                                if is_es {
+                                                    "Creando..."
+                                                } else {
+                                                    "Creating..."
+                                                }
+                                            } else if is_es {
+                                                "Crear tabla"
+                                            } else {
+                                                "Create table"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let Some(modal) =
+                                                    this.database_create_table_modal.as_ref()
+                                                else {
+                                                    return;
+                                                };
+                                                if modal.creating {
+                                                    return;
+                                                }
+                                                let table_name = modal
+                                                    .table_name_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                let schema = if kind
+                                                    == DatabaseConnectionKind::Postgres
+                                                {
+                                                    let s = modal.selected_schema.trim().to_string();
+                                                    if s.is_empty() { None } else { Some(s) }
+                                                } else {
+                                                    None
+                                                };
+                                                let columns: Vec<CreateTableColumnSpec> = modal
+                                                    .columns
+                                                    .iter()
+                                                    .filter_map(|c| {
+                                                        let name = c
+                                                            .name_input
+                                                            .read(cx)
+                                                            .value()
+                                                            .trim()
+                                                            .to_string();
+                                                        if name.is_empty() {
+                                                            return None;
+                                                        }
+                                                        let raw_def = c
+                                                            .default_input
+                                                            .read(cx)
+                                                            .value()
+                                                            .trim()
+                                                            .to_string();
+                                                        let default_spec = match c.default_mode {
+                                                            ColumnDefaultMode::None => {
+                                                                ColumnDefaultSpec::None
+                                                            }
+                                                            ColumnDefaultMode::Constant => {
+                                                                ColumnDefaultSpec::Constant(raw_def)
+                                                            }
+                                                            ColumnDefaultMode::Expression => {
+                                                                ColumnDefaultSpec::Expression(
+                                                                    raw_def,
+                                                                )
+                                                            }
+                                                            ColumnDefaultMode::GeneratedStored => {
+                                                                ColumnDefaultSpec::GeneratedStored(
+                                                                    raw_def,
+                                                                )
+                                                            }
+                                                            ColumnDefaultMode::IdentityAlways => {
+                                                                ColumnDefaultSpec::IdentityAlways
+                                                            }
+                                                            ColumnDefaultMode::IdentityByDefault => {
+                                                                ColumnDefaultSpec::IdentityByDefault
+                                                            }
+                                                            ColumnDefaultMode::SqliteAutoincrement => {
+                                                                ColumnDefaultSpec::SqliteAutoincrement
+                                                            }
+                                                        };
+                                                        Some(CreateTableColumnSpec {
+                                                            name,
+                                                            data_type: c.data_type.clone(),
+                                                            default_spec,
+                                                            primary_key: c.primary_key,
+                                                            not_null: c.not_null,
+                                                            unique: c.unique,
+                                                        })
+                                                    })
+                                                    .collect();
+                                                let spec = CreateTableSpec {
+                                                    schema,
+                                                    name: table_name.clone(),
+                                                    columns,
+                                                };
+                                                let sql = match build_create_table_sql(kind, &spec)
+                                                {
+                                                    Ok(sql) => sql,
+                                                    Err(err) => {
+                                                        if let Some(m) = this
+                                                            .database_create_table_modal
+                                                            .as_mut()
+                                                        {
+                                                            m.error = Some(err.to_string());
+                                                        }
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                };
+                                                if let Some(m) =
+                                                    this.database_create_table_modal.as_mut()
+                                                {
+                                                    m.creating = true;
+                                                    m.error = None;
+                                                    m.open_menu = None;
+                                                }
+                                                let target_exec = target.clone();
+                                                let db_exec = database_name.clone();
+                                                let pools = this.state.db_pools.clone();
+                                                let handle = this.state.runtime.spawn(async move {
+                                                    pools
+                                                        .run_query(
+                                                            kind,
+                                                            &target_exec,
+                                                            db_exec.as_deref(),
+                                                            &sql,
+                                                            false,
+                                                            100,
+                                                        )
+                                                        .await
+                                                });
+                                                let db_refresh = database_name.clone();
+                                                let conn_refresh = connection_id_for_modal.clone();
+                                                cx.spawn(async move |this, cx| {
+                                                    let outcome = handle.await;
+                                                    let _ = this.update(cx, |view, cx| {
+                                                        match outcome {
+                                                            Ok(Ok(_)) => {
+                                                                view.database_create_table_modal =
+                                                                    None;
+                                                                view.status_message = if is_es {
+                                                                    format!(
+                                                                        "Tabla '{table_name}' creada"
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "Table '{table_name}' created"
+                                                                    )
+                                                                };
+                                                                if let Some(db_name) = db_refresh {
+                                                                    view.load_database_node_tables(
+                                                                        cell_id,
+                                                                        conn_refresh.clone(),
+                                                                        db_name,
+                                                                        cx,
+                                                                    );
+                                                                } else if let Some(conn) = view
+                                                                    .database_panels
+                                                                    .get(&cell_id)
+                                                                    .and_then(|p| {
+                                                                        p.connections
+                                                                            .iter()
+                                                                            .find(|c| {
+                                                                                c.id == conn_refresh
+                                                                            })
+                                                                            .cloned()
+                                                                    })
+                                                                {
+                                                                    view.connect_database_connection(
+                                                                        cell_id, conn, cx,
+                                                                    );
+                                                                }
+                                                            }
+                                                            Ok(Err(err)) => {
+                                                                if let Some(m) = view
+                                                                    .database_create_table_modal
+                                                                    .as_mut()
+                                                                {
+                                                                    m.creating = false;
+                                                                    m.error =
+                                                                        Some(format!("{err:#}"));
+                                                                }
+                                                            }
+                                                            Err(join_err) => {
+                                                                if let Some(m) = view
+                                                                    .database_create_table_modal
+                                                                    .as_mut()
+                                                                {
+                                                                    m.creating = false;
+                                                                    m.error = Some(
+                                                                        join_err.to_string(),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
         let docker_context_menu_overlay: Option<AnyElement> =
             self.docker_context_menu.as_ref().map(|menu| {
                 let pos = menu.position;
@@ -19865,6 +23614,23 @@ impl Render for TilingGridView {
                 if this.docker_delete_confirm.take().is_some() {
                     changed = true;
                 }
+                if this.database_context_menu.take().is_some() {
+                    changed = true;
+                }
+                if this.database_node_context_menu.take().is_some() {
+                    changed = true;
+                }
+                if this.database_connection_modal.take().is_some() {
+                    changed = true;
+                }
+                if this
+                    .database_create_table_modal
+                    .as_ref()
+                    .is_some_and(|m| !m.creating)
+                {
+                    this.database_create_table_modal = None;
+                    changed = true;
+                }
                 if changed {
                     cx.notify();
                 }
@@ -20000,6 +23766,18 @@ impl Render for TilingGridView {
             .when_some(process_create_overlay, |el, overlay| el.child(overlay))
             .when_some(docker_create_overlay, |el, overlay| el.child(overlay))
             .when_some(docker_context_menu_overlay, |el, overlay| el.child(overlay))
+            .when_some(database_context_menu_overlay, |el, overlay| {
+                el.child(overlay)
+            })
+            .when_some(database_node_context_menu_overlay, |el, overlay| {
+                el.child(overlay)
+            })
+            .when_some(database_connection_modal_overlay, |el, overlay| {
+                el.child(overlay)
+            })
+            .when_some(database_create_table_modal_overlay, |el, overlay| {
+                el.child(overlay)
+            })
             .when_some(docker_delete_confirm_overlay, |el, overlay| el.child(overlay))
             .when_some(git_repo_menu_overlay, |el, overlay| el.child(overlay))
             .when_some(git_clone_modal_overlay, |el, overlay| el.child(overlay))

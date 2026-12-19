@@ -20,6 +20,30 @@ pub struct WorkspaceConfig {
     pub permissions: Option<PermissionsConfig>,
     #[serde(default, skip_serializing_if = "RestClientConfig::is_empty")]
     pub rest_client: RestClientConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<DatabaseConnectionConfig>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseConnectionKind {
+    #[default]
+    SqliteFile,
+    #[serde(alias = "sql_server")]
+    Postgres,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatabaseConnectionConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: DatabaseConnectionKind,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub autoconnect: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -303,6 +327,7 @@ impl WorkspaceConfig {
             agents: None,
             permissions: None,
             rest_client: RestClientConfig::default(),
+            databases: Vec::new(),
         }
     }
 
@@ -581,6 +606,7 @@ mod tests {
             agents: None,
             permissions: None,
             rest_client: RestClientConfig::default(),
+            databases: Vec::new(),
         };
 
         assert!(matches!(cfg.validate(), Err(ForjaError::DependencyCycle(_))));
@@ -609,6 +635,7 @@ mod tests {
             agents: None,
             permissions: None,
             rest_client: RestClientConfig::default(),
+            databases: Vec::new(),
         };
 
         assert!(matches!(cfg.validate(), Err(ForjaError::InvalidConfig(_))));
@@ -699,5 +726,39 @@ mod tests {
         assert!(!raw_json.contains("\"parent_id\""));
         let loaded = WorkspaceConfig::load_from_file(&save_path).unwrap();
         assert_eq!(loaded.rest_client, cfg.rest_client);
+    }
+
+    #[test]
+    fn workspace_config_databases_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let save_path = dir.path().join("workspace.json");
+        let mut cfg = WorkspaceConfig::from_directories("DbDemo", &[]);
+        cfg.databases = vec![
+            DatabaseConnectionConfig {
+                id: "db-1".into(),
+                name: "Local SQLite".into(),
+                kind: DatabaseConnectionKind::SqliteFile,
+                target: "/tmp/local.db".into(),
+                color: Some("#2e7d32".into()),
+                autoconnect: true,
+            },
+            DatabaseConnectionConfig {
+                id: "db-2".into(),
+                name: "Staging PostgreSQL".into(),
+                kind: DatabaseConnectionKind::Postgres,
+                target: "postgres://localhost:5432/app".into(),
+                color: None,
+                autoconnect: false,
+            },
+        ];
+
+        cfg.save_to_file(&save_path).unwrap();
+        let raw_json = std::fs::read_to_string(&save_path).unwrap();
+        assert!(raw_json.contains("\"databases\""));
+        assert!(raw_json.contains("\"sqlite_file\""));
+        assert!(raw_json.contains("\"postgres\""));
+        assert!(raw_json.contains("\"#2e7d32\""));
+        let loaded = WorkspaceConfig::load_from_file(&save_path).unwrap();
+        assert_eq!(loaded.databases, cfg.databases);
     }
 }

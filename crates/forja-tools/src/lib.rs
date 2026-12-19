@@ -14,7 +14,14 @@ pub mod rest;
 pub use cdp::{
     CdpConsoleEntry, CdpController, CdpNetworkEntry, CdpSessionSnapshot, CdpTarget,
 };
-pub use database::{DbQueryResult, DbTable, is_read_only_sql, list_tables, run_query};
+pub use database::{
+    ColumnDefaultSpec, CreateTableColumnSpec, CreateTableSpec, DbPoolManager, DbQueryResult,
+    DbTable, build_create_table_sql, is_read_only_sql, list_connection_tables,
+    list_postgres_databases, list_postgres_schemas, list_postgres_tables,
+    list_postgres_tables_in_db, list_tables, postgres_uri_database_name, postgres_uri_has_database,
+    run_connection_query, run_connection_query_in_db, run_postgres_query,
+    run_postgres_query_in_db, run_query,
+};
 pub use docker::{
     DockerContainer, DockerImage, DockerSnapshot, container_action, container_logs,
     forja_container_name, inspect_docker, list_docker_networks, list_docker_volumes,
