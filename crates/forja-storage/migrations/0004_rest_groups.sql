@@ -1,0 +1,9 @@
+CREATE TABLE IF NOT EXISTS rest_groups (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+ALTER TABLE rest_requests
+ADD COLUMN group_id TEXT NULL REFERENCES rest_groups(id) ON DELETE CASCADE;

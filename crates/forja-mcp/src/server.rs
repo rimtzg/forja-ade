@@ -2,7 +2,8 @@ use crate::protocol::{JsonRpcRequest, JsonRpcResponse, McpToolCallResult, McpToo
 use anyhow::Context;
 use forja_core::WorkspaceLayout;
 use forja_tools::{
-    CdpController, HttpMethod, MobilePlatform, ProcessOrchestrator, RestRequestSpec,
+    CdpController, HttpMethod, MobilePlatform, ProcessOrchestrator, RestBodyKind, RestHeader,
+    RestRequestSpec,
     capture_device_logs, container_logs, execute_rest_request, file_diff, inspect_docker,
     inspect_mobile_devices, inspect_repo, list_tables, run_query,
 };
@@ -596,7 +597,11 @@ impl McpServer {
                             .as_str()
                             .map(ToString::to_string)
                             .unwrap_or_else(|| v.to_string());
-                        (k.clone(), val_str)
+                        RestHeader {
+                            key: k.clone(),
+                            value: val_str,
+                            enabled: true,
+                        }
                     })
                     .collect()
             })
@@ -609,11 +614,15 @@ impl McpServer {
 
         let spec = RestRequestSpec {
             id: "mcp-http".into(),
+            group_id: None,
             name: "MCP HTTP Request".into(),
             method,
             url: url.to_string(),
             headers,
+            body_kind: RestBodyKind::Json,
             body,
+            form_fields: Vec::new(),
+            binary_file_path: None,
         };
         let resp = execute_rest_request(&spec, &HashMap::new()).await?;
         Ok(json!({

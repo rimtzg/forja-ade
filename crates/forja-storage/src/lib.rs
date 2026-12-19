@@ -52,15 +52,36 @@ pub struct SessionWorktreeRecord {
     pub assigned_port: Option<i64>,
 }
 
+/// Registro del historial de ejecuciones REST (persistido únicamente en SQLite).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SavedRestRequestRecord {
+pub struct RestHistoryRecord {
+    pub id: String,
+    pub workspace_id: String,
+    pub request_json: String,
+    pub response_json: Option<String>,
+    pub error_text: Option<String>,
+    pub status_code: Option<i64>,
+    pub elapsed_ms: Option<i64>,
+    pub executed_at: String,
+}
+
+/// Almacén de variables REST asociado a un workspace específico (persistido únicamente en SQLite).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestVariableStoreRecord {
     pub id: String,
     pub workspace_id: String,
     pub name: String,
-    pub method: String,
-    pub url: String,
-    pub headers_json: String,
-    pub body: String,
+    pub is_active: bool,
+}
+
+/// Variable clave/valor perteneciente a un almacén de variables REST.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestVariableRecord {
+    pub id: String,
+    pub store_id: String,
+    pub key: String,
+    pub value: String,
+    pub enabled: bool,
 }
 
 /// Repositorio principal de persistencia SQLite para Forja ADE.
@@ -206,42 +227,124 @@ impl Storage {
         Ok(())
     }
 
-    /// Inserta o actualiza una petición REST guardada para un workspace.
-    pub async fn upsert_rest_request(&self, rec: &SavedRestRequestRecord) -> anyhow::Result<()> {
+    /// Inserta un nuevo registro en el historial de consultas REST.
+    pub async fn insert_rest_history(&self, rec: &RestHistoryRecord) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO rest_requests (id, workspace_id, name, method, url, headers_json, body, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-             ON CONFLICT(id) DO UPDATE SET
-               workspace_id = excluded.workspace_id,
-               name = excluded.name,
-               method = excluded.method,
-               url = excluded.url,
-               headers_json = excluded.headers_json,
-               body = excluded.body,
-               updated_at = CURRENT_TIMESTAMP",
+            "INSERT INTO rest_history (id, workspace_id, request_json, response_json, error_text, status_code, elapsed_ms, executed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP))",
         )
         .bind(&rec.id)
         .bind(&rec.workspace_id)
-        .bind(&rec.name)
-        .bind(&rec.method)
-        .bind(&rec.url)
-        .bind(&rec.headers_json)
-        .bind(&rec.body)
+        .bind(&rec.request_json)
+        .bind(&rec.response_json)
+        .bind(&rec.error_text)
+        .bind(rec.status_code)
+        .bind(rec.elapsed_ms)
+        .bind(&rec.executed_at)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "DELETE FROM rest_history
+             WHERE workspace_id = ?
+               AND id NOT IN (
+                   SELECT id FROM rest_history
+                   WHERE workspace_id = ?
+                   ORDER BY executed_at DESC, rowid DESC
+                   LIMIT 200
+               )",
+        )
+        .bind(&rec.workspace_id)
+        .bind(&rec.workspace_id)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// Lista las peticiones REST guardadas para `workspace_id`.
-    pub async fn list_rest_requests(
+    /// Lista el historial de consultas REST de un workspace ordenado de más reciente a más antiguo.
+    pub async fn list_rest_history(
         &self,
         workspace_id: &str,
-    ) -> anyhow::Result<Vec<SavedRestRequestRecord>> {
+        limit: i64,
+    ) -> anyhow::Result<Vec<RestHistoryRecord>> {
         let rows = sqlx::query(
-            "SELECT id, workspace_id, name, method, url, headers_json, body
-             FROM rest_requests
+            "SELECT id, workspace_id, request_json, response_json, error_text, status_code, elapsed_ms,
+                    CAST(executed_at AS TEXT) AS executed_at
+             FROM rest_history
              WHERE workspace_id = ?
-             ORDER BY updated_at DESC, name ASC",
+             ORDER BY executed_at DESC, rowid DESC
+             LIMIT ?",
+        )
+        .bind(workspace_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| RestHistoryRecord {
+                id: r.get("id"),
+                workspace_id: r.get("workspace_id"),
+                request_json: r.get("request_json"),
+                response_json: r.get("response_json"),
+                error_text: r.get("error_text"),
+                status_code: r.get("status_code"),
+                elapsed_ms: r.get("elapsed_ms"),
+                executed_at: r.get("executed_at"),
+            })
+            .collect())
+    }
+
+    /// Elimina un registro individual del historial REST.
+    pub async fn delete_rest_history_item(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM rest_history WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Limpia todo el historial REST de un workspace.
+    pub async fn clear_rest_history(&self, workspace_id: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM rest_history WHERE workspace_id = ?")
+            .bind(workspace_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Inserta o actualiza un almacén de variables REST para un workspace.
+    pub async fn upsert_rest_variable_store(
+        &self,
+        rec: &RestVariableStoreRecord,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO rest_variable_stores (id, workspace_id, name, is_active, updated_at)
+             VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+             ON CONFLICT(id) DO UPDATE SET
+               workspace_id = excluded.workspace_id,
+               name = excluded.name,
+               is_active = excluded.is_active,
+               updated_at = CURRENT_TIMESTAMP",
+        )
+        .bind(&rec.id)
+        .bind(&rec.workspace_id)
+        .bind(&rec.name)
+        .bind(if rec.is_active { 1i64 } else { 0i64 })
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Lista los almacenes de variables REST correspondientes únicamente a `workspace_id`.
+    pub async fn list_rest_variable_stores(
+        &self,
+        workspace_id: &str,
+    ) -> anyhow::Result<Vec<RestVariableStoreRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, name, is_active
+             FROM rest_variable_stores
+             WHERE workspace_id = ?
+             ORDER BY name ASC",
         )
         .bind(workspace_id)
         .fetch_all(&self.pool)
@@ -249,24 +352,76 @@ impl Storage {
 
         Ok(rows
             .into_iter()
-            .map(|r| SavedRestRequestRecord {
+            .map(|r| RestVariableStoreRecord {
                 id: r.get("id"),
                 workspace_id: r.get("workspace_id"),
                 name: r.get("name"),
-                method: r.get("method"),
-                url: r.get("url"),
-                headers_json: r.get("headers_json"),
-                body: r.get("body"),
+                is_active: r.get::<i64, _>("is_active") != 0,
             })
             .collect())
     }
 
-    /// Elimina una petición REST guardada por su identificador.
-    pub async fn delete_rest_request(&self, id: &str) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM rest_requests WHERE id = ?")
+    /// Elimina un almacén de variables REST y sus variables asociadas (en cascada).
+    pub async fn delete_rest_variable_store(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM rest_variable_stores WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    /// Lista las variables clave/valor de un almacén.
+    pub async fn list_rest_variables(
+        &self,
+        store_id: &str,
+    ) -> anyhow::Result<Vec<RestVariableRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, store_id, key, value, enabled
+             FROM rest_variables
+             WHERE store_id = ?
+             ORDER BY rowid ASC",
+        )
+        .bind(store_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| RestVariableRecord {
+                id: r.get("id"),
+                store_id: r.get("store_id"),
+                key: r.get("key"),
+                value: r.get("value"),
+                enabled: r.get::<i64, _>("enabled") != 0,
+            })
+            .collect())
+    }
+
+    /// Reemplaza todas las variables de un almacén de forma atómica.
+    pub async fn replace_rest_store_variables(
+        &self,
+        store_id: &str,
+        vars: &[RestVariableRecord],
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM rest_variables WHERE store_id = ?")
+            .bind(store_id)
+            .execute(&mut *tx)
+            .await?;
+        for var in vars {
+            sqlx::query(
+                "INSERT INTO rest_variables (id, store_id, key, value, enabled, updated_at)
+                 VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+            )
+            .bind(&var.id)
+            .bind(store_id)
+            .bind(&var.key)
+            .bind(&var.value)
+            .bind(if var.enabled { 1i64 } else { 0i64 })
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -579,23 +734,109 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rest_requests_crud_roundtrip() {
+    async fn rest_history_crud_and_order() {
         let storage = Storage::open_in_memory().await.unwrap();
-        let rec = SavedRestRequestRecord {
-            id: "rest-1".into(),
-            workspace_id: "default".into(),
-            name: "Health".into(),
-            method: "GET".into(),
-            url: "http://127.0.0.1:8080/health".into(),
-            headers_json: r#"[["Accept","application/json"]]"#.into(),
-            body: String::new(),
+        let older = RestHistoryRecord {
+            id: "h-1".into(),
+            workspace_id: "ws-a".into(),
+            request_json: r#"{"id":"r1"}"#.into(),
+            response_json: Some(r#"{"status":200}"#.into()),
+            error_text: None,
+            status_code: Some(200),
+            elapsed_ms: Some(12),
+            executed_at: "2026-12-18 10:00:00".into(),
         };
-        storage.upsert_rest_request(&rec).await.unwrap();
-        let list = storage.list_rest_requests("default").await.unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0], rec);
+        let newer = RestHistoryRecord {
+            id: "h-2".into(),
+            workspace_id: "ws-a".into(),
+            request_json: r#"{"id":"r2"}"#.into(),
+            response_json: None,
+            error_text: Some("timeout".into()),
+            status_code: None,
+            elapsed_ms: None,
+            executed_at: "2026-12-18 10:05:00".into(),
+        };
+        storage.insert_rest_history(&older).await.unwrap();
+        storage.insert_rest_history(&newer).await.unwrap();
 
-        storage.delete_rest_request("rest-1").await.unwrap();
-        assert!(storage.list_rest_requests("default").await.unwrap().is_empty());
+        let list = storage.list_rest_history("ws-a", 50).await.unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "h-2");
+        assert_eq!(list[1].id, "h-1");
+        assert!(storage.list_rest_history("ws-b", 50).await.unwrap().is_empty());
+
+        storage.delete_rest_history_item("h-2").await.unwrap();
+        assert_eq!(storage.list_rest_history("ws-a", 50).await.unwrap().len(), 1);
+        storage.clear_rest_history("ws-a").await.unwrap();
+        assert!(storage.list_rest_history("ws-a", 50).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rest_history_prunes_beyond_200_per_workspace() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        for i in 0..205 {
+            storage
+                .insert_rest_history(&RestHistoryRecord {
+                    id: format!("h-{i}"),
+                    workspace_id: "ws-cap".into(),
+                    request_json: r#"{"id":"r"}"#.into(),
+                    response_json: None,
+                    error_text: None,
+                    status_code: Some(200),
+                    elapsed_ms: Some(1),
+                    executed_at: format!("2026-12-18 10:{:02}:{:02}", i / 60, i % 60),
+                })
+                .await
+                .unwrap();
+        }
+        let rows = storage.list_rest_history("ws-cap", 500).await.unwrap();
+        assert_eq!(rows.len(), 200);
+        assert_eq!(rows[0].id, "h-204");
+        assert_eq!(rows[199].id, "h-5");
+    }
+
+    #[tokio::test]
+    async fn rest_variable_stores_scoped_by_workspace_and_cascade() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        let store_a = RestVariableStoreRecord {
+            id: "st-a".into(),
+            workspace_id: "ws-a".into(),
+            name: "Local".into(),
+            is_active: true,
+        };
+        let store_b = RestVariableStoreRecord {
+            id: "st-b".into(),
+            workspace_id: "ws-b".into(),
+            name: "Prod".into(),
+            is_active: false,
+        };
+        storage.upsert_rest_variable_store(&store_a).await.unwrap();
+        storage.upsert_rest_variable_store(&store_b).await.unwrap();
+
+        assert_eq!(
+            storage.list_rest_variable_stores("ws-a").await.unwrap(),
+            vec![store_a]
+        );
+        assert_eq!(
+            storage.list_rest_variable_stores("ws-b").await.unwrap(),
+            vec![store_b]
+        );
+
+        let vars = vec![RestVariableRecord {
+            id: "v-1".into(),
+            store_id: "st-a".into(),
+            key: "access_token".into(),
+            value: "secret-123".into(),
+            enabled: true,
+        }];
+        storage
+            .replace_rest_store_variables("st-a", &vars)
+            .await
+            .unwrap();
+        assert_eq!(storage.list_rest_variables("st-a").await.unwrap(), vars);
+
+        storage.delete_rest_variable_store("st-a").await.unwrap();
+        assert!(storage.list_rest_variable_stores("ws-a").await.unwrap().is_empty());
+        assert!(storage.list_rest_variables("st-a").await.unwrap().is_empty());
     }
 }

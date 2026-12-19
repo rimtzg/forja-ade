@@ -49,6 +49,8 @@ pub use pty::{
     TerminalGitInfo, detect_git_info, parse_ansi_lines,
 };
 pub use rest::{
-    HttpMethod, RestRequestSpec, RestResponse, execute_rest_request, format_headers_text,
-    interpolate_vars, parse_headers_text,
+    COMMON_HTTP_HEADERS, HttpMethod, OpenApiImportResult, RestBodyKind, RestFormField, RestGroup,
+    RestHeader, RestOpenApiSource, RestRequestSpec, RestResponse, execute_rest_request,
+    format_headers_text, format_json_body, format_xml_body, import_openapi_from_url,
+    interpolate_vars, parse_headers_text, parse_openapi_json,
 };

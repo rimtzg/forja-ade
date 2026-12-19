@@ -542,7 +542,7 @@ fn kill_process_tree_force(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forja_core::config::{RepositoryConfig, ServicesConfig};
+    use forja_core::config::{RepositoryConfig, RestClientConfig, ServicesConfig};
     use std::time::{Duration, Instant};
 
     fn test_config(processes: Vec<ProcessConfig>) -> WorkspaceConfig {
@@ -561,6 +561,7 @@ mod tests {
             },
             agents: None,
             permissions: None,
+            rest_client: RestClientConfig::default(),
         }
     }
 

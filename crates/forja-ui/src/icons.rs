@@ -41,6 +41,11 @@ pub const ICON_FILE_IMAGE: &str = "icons/mdi/file-image.svg";
 pub const ICON_VIEW_SPLIT_VERTICAL: &str = "icons/mdi/view-split-vertical.svg";
 pub const ICON_EYE_OUTLINE: &str = "icons/mdi/eye-outline.svg";
 pub const ICON_FILE_DOCUMENT_OUTLINE: &str = "icons/mdi/file-document-outline.svg";
+pub const ICON_TRASH_CAN_OUTLINE: &str = "icons/mdi/trash-can-outline.svg";
+pub const ICON_TAG_EDIT_OUTLINE: &str = "icons/mdi/tag-edit-outline.svg";
+pub const ICON_IMPORT: &str = "icons/mdi/import.svg";
+pub const ICON_EXPAND_ALL_OUTLINE: &str = "icons/mdi/expand-all-outline.svg";
+pub const ICON_COLLAPSE_ALL_OUTLINE: &str = "icons/mdi/collapse-all-outline.svg";
 
 const MDI_ICONS: &[(&str, &[u8])] = &[
     (
@@ -218,6 +223,26 @@ const MDI_ICONS: &[(&str, &[u8])] = &[
     (
         ICON_FILE_DOCUMENT_OUTLINE,
         include_bytes!("../assets/icons/mdi/file-document-outline.svg"),
+    ),
+    (
+        ICON_TRASH_CAN_OUTLINE,
+        include_bytes!("../assets/icons/mdi/trash-can-outline.svg"),
+    ),
+    (
+        ICON_TAG_EDIT_OUTLINE,
+        include_bytes!("../assets/icons/mdi/tag-edit-outline.svg"),
+    ),
+    (
+        ICON_IMPORT,
+        include_bytes!("../assets/icons/mdi/import.svg"),
+    ),
+    (
+        ICON_EXPAND_ALL_OUTLINE,
+        include_bytes!("../assets/icons/mdi/expand-all-outline.svg"),
+    ),
+    (
+        ICON_COLLAPSE_ALL_OUTLINE,
+        include_bytes!("../assets/icons/mdi/collapse-all-outline.svg"),
     ),
 ];
 

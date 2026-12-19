@@ -18,6 +18,128 @@ pub struct WorkspaceConfig {
     pub agents: Option<AgentsConfig>,
     #[serde(default)]
     pub permissions: Option<PermissionsConfig>,
+    #[serde(default, skip_serializing_if = "RestClientConfig::is_empty")]
+    pub rest_client: RestClientConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestClientConfig {
+    #[serde(default)]
+    pub groups: Vec<RestGroupConfig>,
+    #[serde(default)]
+    pub requests: Vec<RestRequestConfig>,
+}
+
+impl RestClientConfig {
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty() && self.requests.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestOpenApiSourceConfig {
+    pub url: String,
+    #[serde(default)]
+    pub sync: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestGroupConfig {
+    pub id: String,
+    #[serde(alias = "group")]
+    pub name: String,
+    #[serde(default, skip_serializing)]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openapi: Option<RestOpenApiSourceConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subgroups: Vec<RestGroupConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RestRequestConfig>,
+}
+
+fn default_rest_header_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestHeaderConfig {
+    pub key: String,
+    pub value: String,
+    #[serde(default = "default_rest_header_enabled")]
+    pub enabled: bool,
+}
+
+fn deserialize_rest_headers<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<RestHeaderConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum HeaderRepr {
+        Object {
+            key: String,
+            value: String,
+            #[serde(default = "default_rest_header_enabled")]
+            enabled: bool,
+        },
+        Tuple(String, String),
+    }
+
+    let items: Vec<HeaderRepr> = Vec::deserialize(deserializer)?;
+    Ok(items
+        .into_iter()
+        .map(|item| match item {
+            HeaderRepr::Object {
+                key,
+                value,
+                enabled,
+            } => RestHeaderConfig {
+                key,
+                value,
+                enabled,
+            },
+            HeaderRepr::Tuple(key, value) => RestHeaderConfig {
+                key,
+                value,
+                enabled: true,
+            },
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestFormFieldConfig {
+    pub key: String,
+    pub value: String,
+    #[serde(default)]
+    pub is_file: bool,
+    #[serde(default = "default_rest_header_enabled")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestRequestConfig {
+    pub id: String,
+    #[serde(default, skip_serializing)]
+    pub group_id: Option<String>,
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    #[serde(default, deserialize_with = "deserialize_rest_headers")]
+    pub headers: Vec<RestHeaderConfig>,
+    #[serde(default)]
+    pub body_kind: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form_fields: Vec<RestFormFieldConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_file_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -180,6 +302,7 @@ impl WorkspaceConfig {
             services: ServicesConfig::default(),
             agents: None,
             permissions: None,
+            rest_client: RestClientConfig::default(),
         }
     }
 
@@ -457,6 +580,7 @@ mod tests {
             },
             agents: None,
             permissions: None,
+            rest_client: RestClientConfig::default(),
         };
 
         assert!(matches!(cfg.validate(), Err(ForjaError::DependencyCycle(_))));
@@ -484,6 +608,7 @@ mod tests {
             services: ServicesConfig::default(),
             agents: None,
             permissions: None,
+            rest_client: RestClientConfig::default(),
         };
 
         assert!(matches!(cfg.validate(), Err(ForjaError::InvalidConfig(_))));
@@ -507,5 +632,72 @@ mod tests {
         let loaded = WorkspaceConfig::load_from_file(&save_path).unwrap();
         assert_eq!(loaded, cfg);
         assert_eq!(loaded.resolve_root_dir(&save_path), repo_a);
+    }
+
+    #[test]
+    fn workspace_config_rest_client_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let save_path = dir.path().join("workspace.json");
+        let mut cfg = WorkspaceConfig::from_directories("RestDemo", &[]);
+        cfg.rest_client = RestClientConfig {
+            groups: vec![RestGroupConfig {
+                id: "grp-root".into(),
+                name: "SuperMart API".into(),
+                parent_id: None,
+                import_source: Some("openapi".into()),
+                openapi: Some(RestOpenApiSourceConfig {
+                    url: "http://localhost:10000/openapi.json".into(),
+                    sync: true,
+                }),
+                subgroups: vec![RestGroupConfig {
+                    id: "grp-1".into(),
+                    name: "Auth".into(),
+                    parent_id: None,
+                    import_source: None,
+                    openapi: None,
+                    subgroups: Vec::new(),
+                    requests: vec![RestRequestConfig {
+                        id: "req-1".into(),
+                        group_id: None,
+                        name: "Login".into(),
+                        method: "POST".into(),
+                        url: "https://api.example.com/login".into(),
+                        headers: vec![
+                            RestHeaderConfig {
+                                key: "Content-Type".into(),
+                                value: "application/json".into(),
+                                enabled: true,
+                            },
+                            RestHeaderConfig {
+                                key: "X-Debug".into(),
+                                value: "1".into(),
+                                enabled: false,
+                            },
+                        ],
+                        body_kind: "json".into(),
+                        body: r#"{"user":"demo"}"#.into(),
+                        form_fields: vec![RestFormFieldConfig {
+                            key: "file".into(),
+                            value: "/tmp/demo.png".into(),
+                            is_file: true,
+                            enabled: true,
+                        }],
+                        binary_file_path: Some("/tmp/payload.bin".into()),
+                    }],
+                }],
+                requests: Vec::new(),
+            }],
+            requests: Vec::new(),
+        };
+
+        cfg.save_to_file(&save_path).unwrap();
+        let raw_json = std::fs::read_to_string(&save_path).unwrap();
+        assert!(raw_json.contains("\"subgroups\""));
+        assert!(raw_json.contains("\"import_source\": \"openapi\""));
+        assert!(raw_json.contains("\"sync\": true"));
+        assert!(!raw_json.contains("\"group_id\""));
+        assert!(!raw_json.contains("\"parent_id\""));
+        let loaded = WorkspaceConfig::load_from_file(&save_path).unwrap();
+        assert_eq!(loaded.rest_client, cfg.rest_client);
     }
 }

@@ -8,37 +8,49 @@ use crate::editor::{
 };
 use crate::git::{GitPanelState, UnifiedDiffLineKind, parse_unified_diff};
 use crate::icons::{
-    ICON_CHEVRON_RIGHT, ICON_CODE_TAGS, ICON_CONSOLE, ICON_DOTS_VERTICAL,
-    ICON_FILE_CODE_OUTLINE, ICON_FILE_DOCUMENT_OUTLINE,
+    ICON_CHEVRON_RIGHT, ICON_CODE_TAGS, ICON_COLLAPSE_ALL_OUTLINE, ICON_CONSOLE, ICON_DOTS_VERTICAL,
+    ICON_EXPAND_ALL_OUTLINE, ICON_FILE_CODE_OUTLINE, ICON_FILE_DOCUMENT_OUTLINE,
     ICON_FILE_IMAGE, ICON_FILE_MINUS, ICON_FILE_PLUS_OUTLINE, ICON_FILE_TREE,
     ICON_FOLDER_HOME_OUTLINE, ICON_FOLDER_OUTLINE, ICON_FOLDER_PLUS_OUTLINE, ICON_FORMAT_BOLD,
     ICON_FORMAT_ITALIC, ICON_FORMAT_LIST_BULLETED, ICON_FORMAT_LIST_CHECKS,
     ICON_FORMAT_LIST_NUMBERED, ICON_FORMAT_QUOTE_CLOSE, ICON_FORMAT_SIZE,
-    ICON_FORMAT_STRIKETHROUGH, ICON_LINK_VARIANT, ICON_PLAY, ICON_POWERLINE_ARROW, ICON_REDO,
+    ICON_FORMAT_STRIKETHROUGH, ICON_IMPORT, ICON_LINK_VARIANT, ICON_PLAY, ICON_POWERLINE_ARROW,
+    ICON_REDO,
     ICON_RESTART, ICON_SOURCE_BRANCH, ICON_SOURCE_BRANCH_PLUS, ICON_SOURCE_MERGE, ICON_STOP,
-    ICON_TABLE, ICON_TRAY_ARROW_DOWN, ICON_TRAY_ARROW_UP, ICON_UNDO, ICON_VIEW_COLUMN_OUTLINE,
+    ICON_TABLE, ICON_TAG_EDIT_OUTLINE, ICON_TRASH_CAN_OUTLINE, ICON_TRAY_ARROW_DOWN,
+    ICON_TRAY_ARROW_UP, ICON_UNDO, ICON_VIEW_COLUMN_OUTLINE,
     ICON_VIEW_SPLIT_VERTICAL, current_os_icon, git_status_color, git_status_icon_path,
 };
 use crate::markdown::{MarkdownBuffer, MarkdownFormatAction, split_markdown_blocks};
 use crate::media::MediaViewerState;
 use crate::mobile::MobilePanelState;
 use crate::palette::{PaletteCommandAction, PaletteMode, PaletteOverlayState};
-use crate::rest::{RestClientState, RestRequestTab, RestResponseTab};
+use crate::rest::{
+    RestClientState, RestEditTarget, RestHistoryEntry, RestInlineEdit, RestRequestTab,
+    RestResponseTab, RestSidebarMode, RestVariableStoreState,
+};
 use forja_agents::ExecutionMode;
 use forja_core::{
     CodeEditorFile, ColumnInsertEdge, FileManagerViewMode, GridCellNode, Locale,
     MarkdownViewMode, TextKey, ToolTab, WindowBounds as CoreWindowBounds, WindowPlacementState,
     WorkspaceConfig, WorkspaceLayout, t,
 };
-use forja_core::config::{DockerServiceConfig, ProcessConfig, RepositoryConfig};
-use forja_storage::{SavedRestRequestRecord, Storage};
+use forja_core::config::{
+    DockerServiceConfig, ProcessConfig, RepositoryConfig, RestClientConfig, RestFormFieldConfig,
+    RestGroupConfig, RestHeaderConfig, RestOpenApiSourceConfig, RestRequestConfig,
+};
+use forja_storage::{
+    RestHistoryRecord, RestVariableRecord, RestVariableStoreRecord, Storage,
+};
 use forja_tools::{
-    CdpController, HttpMethod, MediaKind, MobilePlatform, ProcessOrchestrator, ProcessStatus,
-    PtyManager, RestRequestSpec, boot_device, build_multi_root_file_tree,
+    COMMON_HTTP_HEADERS, CdpController, HttpMethod, MediaKind, MobilePlatform, OpenApiImportResult,
+    ProcessOrchestrator, ProcessStatus, PtyManager, RestBodyKind, RestFormField, RestGroup,
+    RestHeader, RestOpenApiSource, RestRequestSpec, boot_device, build_multi_root_file_tree,
     build_multi_root_miller_columns_with_options, capture_device_logs, capture_screenshot,
     checkout_branch, clone_repo, commit_file_diff, commit_files, commit_staged, container_action,
     container_logs, create_branch, create_directory_in, create_file_in, delete_file,
-    execute_rest_request, file_diff, forja_container_name, format_byte_size, init_repo,
+    execute_rest_request, file_diff, forja_container_name, format_byte_size, format_json_body,
+    format_xml_body, import_openapi_from_url, init_repo,
     inspect_docker, inspect_repo, list_docker_networks, list_docker_volumes, list_tables,
     open_existing_repo, open_in_system_viewer, parse_ansi_lines, pull_repo, push_repo,
     quote_shell_path, run_configured_service, run_query, shutdown_device, squash_and_merge,
@@ -908,6 +920,59 @@ struct FileManagerOptionsMenu {
 }
 
 #[derive(Clone)]
+struct RestAddMenu {
+    cell_id: Uuid,
+    position: Point<Pixels>,
+}
+
+#[derive(Clone)]
+struct RestMethodMenu {
+    cell_id: Uuid,
+    position: Point<Pixels>,
+}
+
+#[derive(Clone)]
+struct RestHeaderPresetMenu {
+    cell_id: Uuid,
+    row_id: String,
+    position: Point<Pixels>,
+}
+
+#[derive(Clone)]
+struct RestDeleteConfirm {
+    cell_id: Uuid,
+    target: RestEditTarget,
+    name: String,
+}
+
+#[derive(Clone)]
+struct RestBodyKindMenu {
+    cell_id: Uuid,
+    position: Point<Pixels>,
+}
+
+#[derive(Clone)]
+struct RestImportMenu {
+    cell_id: Uuid,
+    position: Point<Pixels>,
+}
+
+#[derive(Clone)]
+struct RestOpenApiImportModal {
+    cell_id: Uuid,
+    url_input: Entity<InputState>,
+    sync: bool,
+    loading: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct RestSidebarModeMenu {
+    cell_id: Uuid,
+    position: Point<Pixels>,
+}
+
+#[derive(Clone)]
 struct TerminalOptionsMenu {
     pty_id: Uuid,
     position: Point<Pixels>,
@@ -1083,6 +1148,14 @@ pub struct TilingGridView {
     markdown_editors: HashMap<(Uuid, String), MarkdownBuffer>,
     diff_modes: HashMap<(Uuid, String), DiffViewMode>,
     rest_clients: HashMap<Uuid, RestClientState>,
+    rest_add_menu: Option<RestAddMenu>,
+    rest_method_menu: Option<RestMethodMenu>,
+    rest_header_preset_menu: Option<RestHeaderPresetMenu>,
+    rest_delete_confirm: Option<RestDeleteConfirm>,
+    rest_body_kind_menu: Option<RestBodyKindMenu>,
+    rest_import_menu: Option<RestImportMenu>,
+    rest_openapi_import_modal: Option<RestOpenApiImportModal>,
+    rest_sidebar_mode_menu: Option<RestSidebarModeMenu>,
     cdp_panels: HashMap<Uuid, CdpPanelState>,
     git_panels: HashMap<Uuid, GitPanelState>,
     docker_panels: HashMap<Uuid, DockerPanelState>,
@@ -1369,6 +1442,14 @@ impl TilingGridView {
             markdown_editors: HashMap::new(),
             diff_modes: HashMap::new(),
             rest_clients: HashMap::new(),
+            rest_add_menu: None,
+            rest_method_menu: None,
+            rest_header_preset_menu: None,
+            rest_delete_confirm: None,
+            rest_body_kind_menu: None,
+            rest_import_menu: None,
+            rest_openapi_import_modal: None,
+            rest_sidebar_mode_menu: None,
             cdp_panels: HashMap::new(),
             git_panels: HashMap::new(),
             docker_panels: HashMap::new(),
@@ -2403,6 +2484,23 @@ impl TilingGridView {
                 window,
                 cx,
             );
+            return;
+        }
+        if let Some(ToolTab::RestClient { .. }) = active_tab
+            && let Some(active_req_id) = self
+                .rest_clients
+                .get(&target_cell)
+                .and_then(|st| st.active_tab_id.clone())
+        {
+            let synced = self
+                .rest_clients
+                .get_mut(&target_cell)
+                .is_some_and(|st| st.close_tab(&active_req_id, cx));
+            if synced {
+                self.persist_rest_state_to_workspace_config(target_cell);
+            }
+            self.persist_rest_open_tabs(target_cell);
+            cx.notify();
             return;
         }
         let close_label = t(self.state.locale, TextKey::StatusTabClosedShortcut);
@@ -4344,7 +4442,7 @@ impl TilingGridView {
                             }
                         }),
                     )
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                         if !event.keystroke.modifiers.secondary(cx) {
                             return;
                         }
@@ -4516,6 +4614,821 @@ impl TilingGridView {
             .into_any_element()
     }
 
+    fn rest_request_to_config(r: &RestRequestSpec) -> RestRequestConfig {
+        RestRequestConfig {
+            id: r.id.clone(),
+            group_id: None,
+            name: r.name.clone(),
+            method: r.method.as_str().to_string(),
+            url: r.url.clone(),
+            headers: r
+                .headers
+                .iter()
+                .map(|h| RestHeaderConfig {
+                    key: h.key.clone(),
+                    value: h.value.clone(),
+                    enabled: h.enabled,
+                })
+                .collect(),
+            body_kind: r.body_kind.as_str().to_string(),
+            body: r.body.clone(),
+            form_fields: r
+                .form_fields
+                .iter()
+                .map(|f| RestFormFieldConfig {
+                    key: f.key.clone(),
+                    value: f.value.clone(),
+                    is_file: f.is_file,
+                    enabled: f.enabled,
+                })
+                .collect(),
+            binary_file_path: r.binary_file_path.clone(),
+        }
+    }
+
+    fn build_nested_group_config(
+        group: &RestGroup,
+        groups: &[RestGroup],
+        requests: &[RestRequestSpec],
+    ) -> RestGroupConfig {
+        let subgroups = groups
+            .iter()
+            .filter(|g| g.parent_id.as_deref() == Some(group.id.as_str()))
+            .map(|child| Self::build_nested_group_config(child, groups, requests))
+            .collect();
+        let group_requests = requests
+            .iter()
+            .filter(|r| r.group_id.as_deref() == Some(group.id.as_str()))
+            .map(Self::rest_request_to_config)
+            .collect();
+        RestGroupConfig {
+            id: group.id.clone(),
+            name: group.name.clone(),
+            parent_id: None,
+            import_source: group.import_source.clone(),
+            openapi: group.openapi.as_ref().map(|o| RestOpenApiSourceConfig {
+                url: o.url.clone(),
+                sync: o.sync,
+            }),
+            subgroups,
+            requests: group_requests,
+        }
+    }
+
+    fn build_nested_rest_client_config(
+        groups: &[RestGroup],
+        requests: &[RestRequestSpec],
+    ) -> RestClientConfig {
+        let root_groups = groups
+            .iter()
+            .filter(|g| {
+                g.parent_id.is_none()
+                    || !groups
+                        .iter()
+                        .any(|cand| Some(cand.id.as_str()) == g.parent_id.as_deref())
+            })
+            .map(|g| Self::build_nested_group_config(g, groups, requests))
+            .collect();
+        let root_requests = requests
+            .iter()
+            .filter(|r| {
+                r.group_id.is_none()
+                    || !groups
+                        .iter()
+                        .any(|g| Some(g.id.as_str()) == r.group_id.as_deref())
+            })
+            .map(Self::rest_request_to_config)
+            .collect();
+        RestClientConfig {
+            groups: root_groups,
+            requests: root_requests,
+        }
+    }
+
+    fn rest_request_from_config(
+        r: RestRequestConfig,
+        fallback_group_id: Option<String>,
+    ) -> RestRequestSpec {
+        RestRequestSpec {
+            id: r.id,
+            group_id: fallback_group_id.or(r.group_id),
+            name: r.name,
+            method: HttpMethod::from_str_lossy(&r.method),
+            url: r.url,
+            headers: r
+                .headers
+                .into_iter()
+                .map(|h| RestHeader {
+                    key: h.key,
+                    value: h.value,
+                    enabled: h.enabled,
+                })
+                .collect(),
+            body_kind: RestBodyKind::from_str_lossy(&r.body_kind),
+            body: r.body,
+            form_fields: r
+                .form_fields
+                .into_iter()
+                .map(|f| RestFormField {
+                    key: f.key,
+                    value: f.value,
+                    is_file: f.is_file,
+                    enabled: f.enabled,
+                })
+                .collect(),
+            binary_file_path: r.binary_file_path,
+        }
+    }
+
+    fn flatten_rest_group_config(
+        g: RestGroupConfig,
+        fallback_parent_id: Option<String>,
+        out_groups: &mut Vec<RestGroup>,
+        out_requests: &mut Vec<RestRequestSpec>,
+    ) {
+        let gid = g.id.clone();
+        out_groups.push(RestGroup {
+            id: g.id,
+            parent_id: fallback_parent_id.or(g.parent_id),
+            name: g.name,
+            import_source: g.import_source,
+            openapi: g.openapi.map(|o| RestOpenApiSource {
+                url: o.url,
+                sync: o.sync,
+            }),
+        });
+        for req in g.requests {
+            out_requests.push(Self::rest_request_from_config(req, Some(gid.clone())));
+        }
+        for sub in g.subgroups {
+            Self::flatten_rest_group_config(sub, Some(gid.clone()), out_groups, out_requests);
+        }
+    }
+
+    fn flatten_rest_client_config(cfg: RestClientConfig) -> (Vec<RestGroup>, Vec<RestRequestSpec>) {
+        let mut groups = Vec::new();
+        let mut requests = Vec::new();
+        for g in cfg.groups {
+            Self::flatten_rest_group_config(g, None, &mut groups, &mut requests);
+        }
+        for r in cfg.requests {
+            requests.push(Self::rest_request_from_config(r, None));
+        }
+        (groups, requests)
+    }
+
+    fn apply_openapi_sync(
+        st: &mut RestClientState,
+        root_group_id: &str,
+        imported: OpenApiImportResult,
+    ) {
+        let Some(existing_root_idx) = st.groups.iter().position(|g| g.id == root_group_id) else {
+            return;
+        };
+        let imported_root_id = imported.root_group_id.clone();
+        if let Some(new_root) = imported.groups.iter().find(|g| g.id == imported_root_id) {
+            st.groups[existing_root_idx].name = new_root.name.clone();
+            st.groups[existing_root_idx].import_source = Some("openapi".into());
+            st.groups[existing_root_idx].openapi = new_root.openapi.clone();
+        }
+
+        // Collect all existing descendant group IDs under root_group_id.
+        let mut old_desc_ids: HashSet<String> = HashSet::new();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for g in &st.groups {
+                if let Some(ref pid) = g.parent_id
+                    && (pid == root_group_id || old_desc_ids.contains(pid))
+                    && old_desc_ids.insert(g.id.clone())
+                {
+                    changed = true;
+                }
+            }
+        }
+
+        // Map old subgroup names -> IDs so we preserve subgroup identity & expanded state.
+        let mut old_sub_by_name: HashMap<String, String> = HashMap::new();
+        for g in &st.groups {
+            if old_desc_ids.contains(&g.id) {
+                old_sub_by_name.insert(g.name.clone(), g.id.clone());
+            }
+        }
+
+        // Collect existing requests under root_group_id or its descendants for preserving user data.
+        let mut old_subtree_ids = old_desc_ids.clone();
+        old_subtree_ids.insert(root_group_id.to_string());
+        let old_requests: Vec<RestRequestSpec> = st
+            .requests
+            .iter()
+            .filter(|r| {
+                r.group_id
+                    .as_deref()
+                    .is_some_and(|gid| old_subtree_ids.contains(gid))
+            })
+            .cloned()
+            .collect();
+
+        let mut group_id_remap: HashMap<String, String> = HashMap::new();
+        group_id_remap.insert(imported_root_id.clone(), root_group_id.to_string());
+        let mut new_subgroups: Vec<RestGroup> = Vec::new();
+        for mut g in imported.groups {
+            if g.id == imported_root_id {
+                continue;
+            }
+            let mapped_id = old_sub_by_name
+                .get(&g.name)
+                .cloned()
+                .unwrap_or_else(|| g.id.clone());
+            group_id_remap.insert(g.id.clone(), mapped_id.clone());
+            g.id = mapped_id;
+            g.parent_id = Some(root_group_id.to_string());
+            new_subgroups.push(g);
+        }
+
+        let mut kept_req_ids: HashSet<String> = HashSet::new();
+        let mut new_requests: Vec<RestRequestSpec> = Vec::new();
+        for mut req in imported.requests {
+            req.group_id = req
+                .group_id
+                .and_then(|gid| group_id_remap.get(&gid).cloned())
+                .or_else(|| Some(root_group_id.to_string()));
+            if let Some(prev) = old_requests
+                .iter()
+                .find(|old| old.method == req.method && old.url == req.url)
+            {
+                req.id = prev.id.clone();
+                if !prev.headers.is_empty() {
+                    req.headers = prev.headers.clone();
+                }
+                if !prev.body.is_empty() {
+                    req.body = prev.body.clone();
+                }
+                if !prev.form_fields.is_empty() {
+                    req.form_fields = prev.form_fields.clone();
+                }
+                if prev.binary_file_path.is_some() {
+                    req.binary_file_path = prev.binary_file_path.clone();
+                }
+            }
+            kept_req_ids.insert(req.id.clone());
+            new_requests.push(req);
+        }
+
+        let removed_req_ids: Vec<String> = old_requests
+            .iter()
+            .filter(|r| !kept_req_ids.contains(&r.id))
+            .map(|r| r.id.clone())
+            .collect();
+
+        st.groups.retain(|g| !old_desc_ids.contains(&g.id));
+        st.groups.extend(new_subgroups);
+        st.requests.retain(|r| {
+            !r.group_id
+                .as_deref()
+                .is_some_and(|gid| old_subtree_ids.contains(gid))
+        });
+        st.requests.extend(new_requests);
+        st.remove_request_tabs(&removed_req_ids);
+    }
+
+    fn persist_rest_open_tabs(&self, cell_id: Uuid) {
+        let Some(st) = self.rest_clients.get(&cell_id) else {
+            return;
+        };
+        let open_ids: Vec<String> = st.open_tabs.iter().map(|t| t.request_id.clone()).collect();
+        let payload = serde_json::json!({
+            "open_ids": open_ids,
+            "active_id": st.active_tab_id,
+        });
+        let Ok(json) = serde_json::to_string(&payload) else {
+            return;
+        };
+        let key = format!("rest_open_tabs:{}", self.state.workspace_id);
+        let storage = self.state.storage.clone();
+        self.state.runtime.spawn(async move {
+            let _ = storage.set_setting(&key, &json).await;
+        });
+    }
+
+    fn persist_rest_expanded_groups(&self, cell_id: Uuid) {
+        let Some(st) = self.rest_clients.get(&cell_id) else {
+            return;
+        };
+        let ids: Vec<String> = st.expanded_groups.iter().cloned().collect();
+        let Ok(json) = serde_json::to_string(&ids) else {
+            return;
+        };
+        let key = format!("rest_expanded_groups:{}", self.state.workspace_id);
+        let storage = self.state.storage.clone();
+        self.state.runtime.spawn(async move {
+            let _ = storage.set_setting(&key, &json).await;
+        });
+    }
+
+    fn persist_rest_state_to_workspace_config(&self, cell_id: Uuid) {
+        let Some(cfg_path) = &self.state.workspace_config_path else {
+            return;
+        };
+        let Some(st) = self.rest_clients.get(&cell_id) else {
+            return;
+        };
+        let Ok(mut cfg) = WorkspaceConfig::load_from_file(cfg_path) else {
+            return;
+        };
+        cfg.rest_client = Self::build_nested_rest_client_config(&st.groups, &st.requests);
+        let _ = cfg.save_to_file(cfg_path);
+    }
+
+    fn format_utc_timestamp_now() -> String {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let days = secs.div_euclid(86_400);
+        let sod = secs.rem_euclid(86_400);
+        let hour = sod / 3_600;
+        let minute = (sod % 3_600) / 60;
+        let second = sod % 60;
+        // Civil date from days since Unix epoch (Howard Hinnant algorithm)
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if m <= 2 { y + 1 } else { y };
+        format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}")
+    }
+
+    fn persist_rest_variable_store(&self, cell_id: Uuid, store_id: &str, cx: &App) {
+        let Some(store) = self
+            .rest_clients
+            .get(&cell_id)
+            .and_then(|st| st.variable_stores.iter().find(|s| s.id == store_id))
+        else {
+            return;
+        };
+        let store_rec = RestVariableStoreRecord {
+            id: store.id.clone(),
+            workspace_id: self.state.workspace_id.clone(),
+            name: store.name.clone(),
+            is_active: store.is_active,
+        };
+        let vars: Vec<RestVariableRecord> = store
+            .variables
+            .iter()
+            .filter_map(|row| {
+                let key = row.key_input.read(cx).value().trim().to_string();
+                let value = row.value_input.read(cx).value().to_string();
+                if key.is_empty() && value.is_empty() {
+                    return None;
+                }
+                Some(RestVariableRecord {
+                    id: row.id.clone(),
+                    store_id: store.id.clone(),
+                    key,
+                    value,
+                    enabled: row.enabled,
+                })
+            })
+            .collect();
+        let store_id_owned = store.id.clone();
+        let storage = self.state.storage.clone();
+        self.state.runtime.spawn(async move {
+            let _ = storage.upsert_rest_variable_store(&store_rec).await;
+            let _ = storage
+                .replace_rest_store_variables(&store_id_owned, &vars)
+                .await;
+        });
+    }
+
+    fn persist_all_rest_variable_stores(&self, cell_id: Uuid, cx: &App) {
+        let store_ids: Vec<String> = self
+            .rest_clients
+            .get(&cell_id)
+            .map(|st| st.variable_stores.iter().map(|s| s.id.clone()).collect())
+            .unwrap_or_default();
+        for sid in store_ids {
+            self.persist_rest_variable_store(cell_id, &sid, cx);
+        }
+    }
+
+    fn start_rest_inline_edit(
+        &mut self,
+        cell_id: Uuid,
+        target: RestEditTarget,
+        initial_name: String,
+        is_new: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_es = self.state.locale == Locale::Es;
+        let placeholder = match (&target, is_es) {
+            (RestEditTarget::Group(_), true) => "Nombre del grupo...",
+            (RestEditTarget::Group(_), false) => "Group name...",
+            (RestEditTarget::Request(_), true) => "Nombre de la consulta...",
+            (RestEditTarget::Request(_), false) => "Request name...",
+            (RestEditTarget::VariableStore(_), true) => "Nombre del almacén...",
+            (RestEditTarget::VariableStore(_), false) => "Store name...",
+        };
+        let initial_value = initial_name.clone();
+        let input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder(placeholder);
+            st.set_value(initial_value, window, cx);
+            st
+        });
+        let focus_handle = input.read(cx).focus_handle(cx);
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            move |this, _, event: &base_input::InputEvent, window, cx| {
+                if matches!(
+                    event,
+                    base_input::InputEvent::PressEnter { .. } | base_input::InputEvent::Blur
+                ) {
+                    this.commit_rest_inline_edit(cell_id, window, cx);
+                }
+            },
+        );
+        if let Some(st) = self.rest_clients.get_mut(&cell_id) {
+            st.editing_item = Some(RestInlineEdit {
+                target,
+                input,
+                previous_name: initial_name,
+                is_new,
+                _subscription: subscription,
+            });
+        }
+        window.focus(&focus_handle, cx);
+        cx.notify();
+    }
+
+    fn commit_rest_inline_edit(
+        &mut self,
+        cell_id: Uuid,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self
+            .rest_clients
+            .get_mut(&cell_id)
+            .and_then(|st| st.editing_item.take())
+        else {
+            return;
+        };
+        let is_es = self.state.locale == Locale::Es;
+        let raw_name = edit.input.read(cx).value().trim().to_string();
+        let final_name = if !raw_name.is_empty() {
+            raw_name
+        } else if edit.is_new {
+            match edit.target {
+                RestEditTarget::Group(_) => {
+                    if is_es { "Nuevo grupo".into() } else { "New Group".into() }
+                }
+                RestEditTarget::Request(_) => {
+                    if is_es { "Nueva consulta".into() } else { "New Request".into() }
+                }
+                RestEditTarget::VariableStore(_) => {
+                    if is_es { "Nuevo almacén".into() } else { "New Store".into() }
+                }
+            }
+        } else {
+            edit.previous_name
+        };
+
+        let mut store_to_persist: Option<String> = None;
+        let mut persist_workspace_json = false;
+        if let Some(st) = self.rest_clients.get_mut(&cell_id) {
+            match edit.target {
+                RestEditTarget::Group(group_id) => {
+                    if let Some(grp) = st.groups.iter_mut().find(|g| g.id == group_id) {
+                        grp.name = final_name;
+                    }
+                    persist_workspace_json = true;
+                }
+                RestEditTarget::Request(req_id) => {
+                    if let Some(req) = st.requests.iter_mut().find(|r| r.id == req_id) {
+                        req.name = final_name;
+                    }
+                    persist_workspace_json = true;
+                }
+                RestEditTarget::VariableStore(store_id) => {
+                    if let Some(store) = st.variable_stores.iter_mut().find(|s| s.id == store_id) {
+                        store.name = final_name;
+                        store_to_persist = Some(store_id);
+                    }
+                }
+            }
+        }
+        if persist_workspace_json {
+            self.persist_rest_state_to_workspace_config(cell_id);
+        }
+        if let Some(sid) = store_to_persist {
+            self.persist_rest_variable_store(cell_id, &sid, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_rest_inline_edit(
+        &mut self,
+        cell_id: Uuid,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self
+            .rest_clients
+            .get_mut(&cell_id)
+            .and_then(|st| st.editing_item.take())
+        else {
+            return;
+        };
+        if edit.is_new && edit.previous_name.is_empty() {
+            if let Some(st) = self.rest_clients.get_mut(&cell_id) {
+                match edit.target {
+                    RestEditTarget::Group(group_id) => {
+                        st.groups.retain(|g| g.id != group_id);
+                        st.expanded_groups.remove(&group_id);
+                        if st.selected_group_id.as_deref() == Some(group_id.as_str()) {
+                            st.selected_group_id = None;
+                        }
+                    }
+                    RestEditTarget::Request(req_id) => {
+                        st.requests.retain(|r| r.id != req_id);
+                        st.remove_request_tabs(&[req_id]);
+                    }
+                    RestEditTarget::VariableStore(store_id) => {
+                        st.variable_stores.retain(|s| s.id != store_id);
+                        if st.selected_variable_store_id.as_deref() == Some(store_id.as_str()) {
+                            st.selected_variable_store_id =
+                                st.variable_stores.first().map(|s| s.id.clone());
+                        }
+                    }
+                }
+            }
+            self.persist_rest_expanded_groups(cell_id);
+            self.persist_rest_open_tabs(cell_id);
+        }
+        cx.notify();
+    }
+
+    fn send_active_rest_request(&mut self, cell_id: Uuid, cx: &mut Context<Self>) {
+        self.persist_all_rest_variable_stores(cell_id, cx);
+        let (mode, env_vars, updated_req) = {
+            let Some(st) = self.rest_clients.get_mut(&cell_id) else {
+                return;
+            };
+            let mode = st.sidebar_mode;
+            let env_vars = st.collect_active_env_vars(cx);
+            let updated = if mode == RestSidebarMode::History {
+                st.history_session.as_ref().map(|sess| {
+                    let existing_name = st
+                        .selected_history_id
+                        .as_deref()
+                        .and_then(|hid| {
+                            st.history
+                                .lock()
+                                .ok()
+                                .and_then(|h| h.iter().find(|e| e.id == hid).map(|e| e.request.name.clone()))
+                        })
+                        .unwrap_or_else(|| "History".into());
+                    sess.to_spec(None, existing_name, cx)
+                })
+            } else {
+                st.sync_active_tab(cx)
+            };
+            (mode, env_vars, updated)
+        };
+        if mode != RestSidebarMode::History && updated_req.is_some() {
+            self.persist_rest_state_to_workspace_config(cell_id);
+        }
+        let Some(st) = self.rest_clients.get(&cell_id) else {
+            return;
+        };
+        let Some(tab) = st.current_session() else {
+            return;
+        };
+        if tab.in_flight.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(spec) = updated_req else {
+            tab.in_flight.store(false, Ordering::SeqCst);
+            return;
+        };
+        let in_flight_flag = Arc::clone(&tab.in_flight);
+        let resp_slot = Arc::clone(&tab.last_response);
+        let resp_rev = Arc::clone(&tab.response_revision);
+        let layout_rev = Arc::clone(&self.state.layout_revision);
+        let history_arc = Arc::clone(&st.history);
+        let storage = self.state.storage.clone();
+        let workspace_id = self.state.workspace_id.clone();
+        self.status_message = format!("{} {}...", spec.method.as_str(), spec.url);
+        self.state.runtime.spawn(async move {
+            let res = execute_rest_request(&spec, &env_vars)
+                .await
+                .map_err(|err| err.to_string());
+            let executed_at = Self::format_utc_timestamp_now();
+            let hist_id = Uuid::new_v4().to_string();
+            let (response_json, error_text, status_code, elapsed_ms) = match &res {
+                Ok(resp) => (
+                    serde_json::to_string(resp).ok(),
+                    None,
+                    Some(resp.status as i64),
+                    Some(resp.elapsed_ms as i64),
+                ),
+                Err(err) => (None, Some(err.clone()), None, None),
+            };
+            let request_json = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".into());
+            let rec = RestHistoryRecord {
+                id: hist_id.clone(),
+                workspace_id,
+                request_json,
+                response_json,
+                error_text,
+                status_code,
+                elapsed_ms,
+                executed_at: executed_at.clone(),
+            };
+            let _ = storage.insert_rest_history(&rec).await;
+            let entry = RestHistoryEntry {
+                id: hist_id,
+                request: spec,
+                response: Some(res.clone()),
+                status_code: status_code.map(|s| s as u16),
+                elapsed_ms: elapsed_ms.map(|e| e as u64),
+                executed_at,
+            };
+            if let Ok(mut list) = history_arc.lock() {
+                list.insert(0, entry);
+                list.truncate(200);
+            }
+            *resp_slot
+                .lock()
+                .expect("mutex rest last_response envenenado") = Some(res);
+            in_flight_flag.store(false, Ordering::SeqCst);
+            resp_rev.fetch_add(1, Ordering::Relaxed);
+            layout_rev.fetch_add(1, Ordering::Relaxed);
+        });
+        cx.notify();
+    }
+
+    fn ensure_rest_url_submit_subscriptions(
+        &mut self,
+        cell_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (pending_tabs, pending_hist): (Vec<(usize, Entity<InputState>)>, Option<Entity<InputState>>) = self
+            .rest_clients
+            .get(&cell_id)
+            .map(|st| {
+                let tabs = st
+                    .open_tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tab)| tab.url_submit_subscription.is_none())
+                    .map(|(idx, tab)| (idx, tab.url_input.clone()))
+                    .collect();
+                let hist = st
+                    .history_session
+                    .as_ref()
+                    .filter(|s| s.url_submit_subscription.is_none())
+                    .map(|s| s.url_input.clone());
+                (tabs, hist)
+            })
+            .unwrap_or_default();
+
+        for (idx, url_input) in pending_tabs {
+            let sub = cx.subscribe_in(
+                &url_input,
+                window,
+                move |this, _, event: &base_input::InputEvent, _, cx| {
+                    if matches!(event, base_input::InputEvent::PressEnter { .. }) {
+                        this.send_active_rest_request(cell_id, cx);
+                    }
+                },
+            );
+            if let Some(tab) = self
+                .rest_clients
+                .get_mut(&cell_id)
+                .and_then(|st| st.open_tabs.get_mut(idx))
+            {
+                tab.url_submit_subscription = Some(sub);
+            }
+        }
+        if let Some(hist_url) = pending_hist {
+            let sub = cx.subscribe_in(
+                &hist_url,
+                window,
+                move |this, _, event: &base_input::InputEvent, _, cx| {
+                    if matches!(event, base_input::InputEvent::PressEnter { .. }) {
+                        this.send_active_rest_request(cell_id, cx);
+                    }
+                },
+            );
+            if let Some(sess) = self
+                .rest_clients
+                .get_mut(&cell_id)
+                .and_then(|st| st.history_session.as_mut())
+            {
+                sess.url_submit_subscription = Some(sub);
+            }
+        }
+    }
+
+    fn ensure_rest_variable_change_subscriptions(
+        &mut self,
+        cell_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending: Vec<(
+            usize,
+            usize,
+            String,
+            Option<Entity<InputState>>,
+            Option<Entity<InputState>>,
+        )> = self
+            .rest_clients
+            .get(&cell_id)
+            .map(|st| {
+                let mut out = Vec::new();
+                for (s_idx, store) in st.variable_stores.iter().enumerate() {
+                    for (v_idx, row) in store.variables.iter().enumerate() {
+                        let key_opt = row
+                            .key_change_subscription
+                            .is_none()
+                            .then(|| row.key_input.clone());
+                        let val_opt = row
+                            .value_change_subscription
+                            .is_none()
+                            .then(|| row.value_input.clone());
+                        if key_opt.is_some() || val_opt.is_some() {
+                            out.push((s_idx, v_idx, store.id.clone(), key_opt, val_opt));
+                        }
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+
+        for (s_idx, v_idx, store_id, key_opt, val_opt) in pending {
+            if let Some(key_input) = key_opt {
+                let sid = store_id.clone();
+                let sub = cx.subscribe_in(
+                    &key_input,
+                    window,
+                    move |this, _, event: &base_input::InputEvent, _, cx| {
+                        if matches!(
+                            event,
+                            base_input::InputEvent::Change
+                                | base_input::InputEvent::Blur
+                                | base_input::InputEvent::PressEnter { .. }
+                        ) {
+                            this.persist_rest_variable_store(cell_id, &sid, cx);
+                        }
+                    },
+                );
+                if let Some(row) = self
+                    .rest_clients
+                    .get_mut(&cell_id)
+                    .and_then(|st| st.variable_stores.get_mut(s_idx))
+                    .and_then(|s| s.variables.get_mut(v_idx))
+                {
+                    row.key_change_subscription = Some(sub);
+                }
+            }
+            if let Some(value_input) = val_opt {
+                let sid = store_id;
+                let sub = cx.subscribe_in(
+                    &value_input,
+                    window,
+                    move |this, _, event: &base_input::InputEvent, _, cx| {
+                        if matches!(
+                            event,
+                            base_input::InputEvent::Change
+                                | base_input::InputEvent::Blur
+                                | base_input::InputEvent::PressEnter { .. }
+                        ) {
+                            this.persist_rest_variable_store(cell_id, &sid, cx);
+                        }
+                    },
+                );
+                if let Some(row) = self
+                    .rest_clients
+                    .get_mut(&cell_id)
+                    .and_then(|st| st.variable_stores.get_mut(s_idx))
+                    .and_then(|s| s.variables.get_mut(v_idx))
+                {
+                    row.value_change_subscription = Some(sub);
+                }
+            }
+        }
+    }
+
     fn render_rest_client_body(
         &mut self,
         cell_id: Uuid,
@@ -4523,132 +5436,1198 @@ impl TilingGridView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
+        let is_es = self.state.locale == Locale::Es;
         if !self.rest_clients.contains_key(&cell_id) {
+            let (groups, specs) = self
+                .state
+                .workspace_config_path
+                .as_ref()
+                .and_then(|cfg_path| WorkspaceConfig::load_from_file(cfg_path).ok())
+                .map(|cfg| Self::flatten_rest_client_config(cfg.rest_client))
+                .unwrap_or_default();
             let ws_id = self.state.workspace_id.clone();
             let storage = self.state.storage.clone();
-            let saved_records = self
-                .state
-                .runtime
-                .block_on(async move { storage.list_rest_requests(&ws_id).await })
-                .unwrap_or_default();
-            let specs: Vec<RestRequestSpec> = saved_records
+            let (hist_records, store_records, saved_expanded_raw, saved_tabs_raw) =
+                self.state.runtime.block_on(async move {
+                    let history = storage
+                        .list_rest_history(&ws_id, 200)
+                        .await
+                        .unwrap_or_default();
+                    let stores = storage
+                        .list_rest_variable_stores(&ws_id)
+                        .await
+                        .unwrap_or_default();
+                    let mut store_with_vars = Vec::with_capacity(stores.len());
+                    for s in stores {
+                        let vars = storage
+                            .list_rest_variables(&s.id)
+                            .await
+                            .unwrap_or_default();
+                        store_with_vars.push((s, vars));
+                    }
+                    let expanded_key = format!("rest_expanded_groups:{ws_id}");
+                    let expanded_raw = storage.get_setting(&expanded_key).await.ok().flatten();
+                    let tabs_key = format!("rest_open_tabs:{ws_id}");
+                    let tabs_raw = storage.get_setting(&tabs_key).await.ok().flatten();
+                    (history, store_with_vars, expanded_raw, tabs_raw)
+                });
+            let saved_expanded_groups: Option<HashSet<String>> = saved_expanded_raw
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                .map(|ids| ids.into_iter().collect());
+            let saved_open_tabs: Option<(Vec<String>, Option<String>)> = saved_tabs_raw
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .map(|val| {
+                    let open_ids = val
+                        .get("open_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.as_str().map(ToString::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let active_id = val
+                        .get("active_id")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string);
+                    (open_ids, active_id)
+                });
+            let history_entries: Vec<RestHistoryEntry> = hist_records
                 .into_iter()
-                .map(|r| RestRequestSpec {
-                    id: r.id,
-                    name: r.name,
-                    method: HttpMethod::from_str_lossy(&r.method),
-                    url: r.url,
-                    headers: serde_json::from_str(&r.headers_json).unwrap_or_default(),
-                    body: r.body,
+                .filter_map(|rec| {
+                    let request: RestRequestSpec = serde_json::from_str(&rec.request_json).ok()?;
+                    let response = if let Some(resp_json) = rec.response_json {
+                        serde_json::from_str(&resp_json).ok().map(Ok)
+                    } else {
+                        rec.error_text.map(Err)
+                    };
+                    Some(RestHistoryEntry {
+                        id: rec.id,
+                        request,
+                        response,
+                        status_code: rec.status_code.map(|s| s as u16),
+                        elapsed_ms: rec.elapsed_ms.map(|e| e as u64),
+                        executed_at: rec.executed_at,
+                    })
                 })
                 .collect();
-            self.rest_clients
-                .insert(cell_id, RestClientState::new(specs, window, cx));
+            let variable_stores: Vec<RestVariableStoreState> = store_records
+                .into_iter()
+                .map(|(s, vars)| {
+                    let variables = vars
+                        .into_iter()
+                        .map(|v| {
+                            crate::rest::RestVariableRowState::new(
+                                v.id, v.key, v.value, v.enabled, window, cx,
+                            )
+                        })
+                        .collect();
+                    RestVariableStoreState {
+                        id: s.id,
+                        name: s.name,
+                        is_active: s.is_active,
+                        variables,
+                    }
+                })
+                .collect();
+            let sync_targets: Vec<(String, String)> = groups
+                .iter()
+                .filter_map(|g| {
+                    let oa = g.openapi.as_ref()?;
+                    if oa.sync && !oa.url.trim().is_empty() {
+                        Some((g.id.clone(), oa.url.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            self.rest_clients.insert(
+                cell_id,
+                RestClientState::new(
+                    groups,
+                    specs,
+                    saved_expanded_groups,
+                    saved_open_tabs,
+                    history_entries,
+                    variable_stores,
+                    window,
+                    cx,
+                ),
+            );
+            for (root_gid, sync_url) in sync_targets {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.state.runtime.spawn(async move {
+                    let res = import_openapi_from_url(&sync_url, true)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                });
+                cx.spawn_in(window, async move |view, cx| {
+                    if let Ok(Ok(imported)) = rx.await {
+                        let _ = view.update_in(cx, |this, _, cx| {
+                            let count = imported.requests.len();
+                            if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                Self::apply_openapi_sync(st, &root_gid, imported);
+                            }
+                            this.persist_rest_state_to_workspace_config(cell_id);
+                            this.persist_rest_open_tabs(cell_id);
+                            this.status_message = if is_es {
+                                format!("Sincronizadas {count} consultas desde OpenAPI")
+                            } else {
+                                format!("Synced {count} requests from OpenAPI")
+                            };
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+
+        self.ensure_rest_url_submit_subscriptions(cell_id, window, cx);
+        self.ensure_rest_variable_change_subscriptions(cell_id, window, cx);
+        if let Some(tab) = self
+            .rest_clients
+            .get_mut(&cell_id)
+            .and_then(|st| st.current_session_mut())
+        {
+            tab.sync_response_editor(is_es, window, cx);
         }
 
         let Some(rest) = self.rest_clients.get(&cell_id) else {
             return div().into_any_element();
         };
 
+        let sidebar_mode = rest.sidebar_mode;
+        let groups_snapshot = rest.groups.clone();
         let requests_snapshot = rest.requests.clone();
-        let selected_index = rest.selected_index;
-        let current_method = rest.method;
-        let request_tab = rest.request_tab;
-        let response_tab = rest.response_tab;
-        let in_flight = rest.in_flight.load(Ordering::Relaxed);
-        let name_input = rest.name_input.clone();
-        let url_input = rest.url_input.clone();
-        let headers_input = rest.headers_input.clone();
-        let body_input = rest.body_input.clone();
-        let last_response = rest
-            .last_response
+        let expanded_groups = rest.expanded_groups.clone();
+        let sidebar_scroll_handle = rest.sidebar_scroll_handle.clone();
+        let active_tab_id = rest.active_tab_id.clone();
+        let selected_tree_item = rest.selected_tree_item.clone();
+        let history_snapshot = rest
+            .history
             .lock()
-            .expect("mutex rest last_response envenenado")
+            .expect("mutex rest history envenenado")
             .clone();
-
-        let sidebar_items: Vec<AnyElement> = requests_snapshot
+        let selected_history_id = rest.selected_history_id.clone();
+        let selected_variable_store_id = rest.selected_variable_store_id.clone();
+        let variable_stores_snapshot: Vec<(
+            String,
+            String,
+            bool,
+            Vec<(String, bool, Entity<InputState>, Entity<InputState>)>,
+        )> = rest
+            .variable_stores
             .iter()
-            .enumerate()
-            .map(|(idx, req)| {
-                let is_selected = idx == selected_index;
-                let req_id = req.id.clone();
-                let item_bg = if is_selected {
-                    theme.secondary
-                } else {
-                    theme.transparent
-                };
-                div()
-                    .id(ElementId::Name(format!("rest-item-{cell_id}-{idx}").into()))
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(4.0))
-                    .bg(item_bg)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(st) = this.rest_clients.get_mut(&cell_id) {
-                            st.selected_index = idx;
-                            st.load_selected_into_inputs(window, cx);
+            .map(|s| {
+                let vars = s
+                    .variables
+                    .iter()
+                    .map(|v| (v.id.clone(), v.enabled, v.key_input.clone(), v.value_input.clone()))
+                    .collect();
+                (s.id.clone(), s.name.clone(), s.is_active, vars)
+            })
+            .collect();
+        let editing_snapshot = rest
+            .editing_item
+            .as_ref()
+            .map(|e| (e.target.clone(), e.input.clone()));
+        let open_tabs_snapshot: Vec<(String, HttpMethod, String)> = rest
+            .open_tabs
+            .iter()
+            .map(|tab| {
+                let label = rest
+                    .requests
+                    .iter()
+                    .find(|r| r.id == tab.request_id)
+                    .map(|r| r.name.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| {
+                        if is_es {
+                            "Sin título".into()
+                        } else {
+                            "Untitled".into()
                         }
-                        cx.notify();
+                    });
+                (tab.request_id.clone(), tab.method, label)
+            })
+            .collect();
+        let active_session = rest.current_session().map(|tab| {
+            let last_response = tab
+                .last_response
+                .lock()
+                .expect("mutex rest last_response envenenado")
+                .clone();
+            (
+                tab.request_id.clone(),
+                tab.method,
+                tab.request_tab,
+                tab.in_flight.load(Ordering::Relaxed),
+                tab.url_input.clone(),
+                tab.headers
+                    .iter()
+                    .map(|h| (h.id.clone(), h.enabled, h.key_input.clone(), h.value_input.clone()))
+                    .collect::<Vec<_>>(),
+                tab.body_kind,
+                tab.body_input.clone(),
+                tab.form_fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.id.clone(),
+                            f.enabled,
+                            f.is_file,
+                            f.key_input.clone(),
+                            f.value_input.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                tab.binary_file_path.clone(),
+                tab.response_editor.clone(),
+                last_response,
+            )
+        });
+
+        let hover_fg = theme.foreground;
+        let hover_danger = theme.danger;
+
+        let render_request_row = |req: &RestRequestSpec,
+                                  indent_px: f32,
+                                  cx: &mut Context<Self>|
+         -> AnyElement {
+            let is_selected = selected_tree_item.as_ref()
+                == Some(&RestEditTarget::Request(req.id.clone()));
+            let is_editing = matches!(
+                editing_snapshot.as_ref(),
+                Some((RestEditTarget::Request(id), _)) if id == &req.id
+            );
+            let req_id = req.id.clone();
+            let req_id_del = req.id.clone();
+            let req_name_del = req.name.clone();
+            let req_id_edit = req.id.clone();
+            let req_group_id = req.group_id.clone();
+            let req_name_edit = req.name.clone();
+            let req_method = req.method;
+            let item_bg = if is_selected {
+                theme.secondary
+            } else {
+                theme.transparent
+            };
+
+            let name_el: AnyElement = if is_editing {
+                let edit_input = editing_snapshot.as_ref().unwrap().1.clone();
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key.as_str() == "escape" {
+                            cx.stop_propagation();
+                            this.cancel_rest_inline_edit(cell_id, window, cx);
+                        }
                     }))
-                    .child(
+                    .child(Input::new(&edit_input).small())
+                    .into_any_element()
+            } else {
+                div()
+                    .text_xs()
+                    .text_color(theme.foreground)
+                    .truncate()
+                    .child(req.name.clone())
+                    .into_any_element()
+            };
+
+            div()
+                .id(ElementId::Name(format!("rest-item-{cell_id}-{req_id}").into()))
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .pl(px(indent_px))
+                .pr_2()
+                .py_1()
+                .rounded(px(4.0))
+                .bg(item_bg)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if is_editing {
+                        return;
+                    }
+                    if event.click_count() >= 2 {
+                        let prev_spec = this
+                            .rest_clients
+                            .get_mut(&cell_id)
+                            .and_then(|st| st.sync_active_tab(cx));
+                        if prev_spec.is_some() {
+                            this.persist_rest_state_to_workspace_config(cell_id);
+                        }
+                        if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                            st.open_or_focus_tab(&req_id, window, cx);
+                        }
+                        this.persist_rest_open_tabs(cell_id);
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                        st.selected_tree_item = Some(RestEditTarget::Request(req_id.clone()));
+                        st.selected_group_id = req_group_id.clone();
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .flex_shrink_0()
+                                .text_color(theme.primary)
+                                .child(req_method.as_str()),
+                        )
+                        .child(name_el),
+                )
+                .when(!is_editing, |el| {
+                    el.child(
                         div()
                             .h_flex()
                             .items_center()
-                            .gap_1()
-                            .min_w_0()
-                            .flex_1()
+                            .gap_0p5()
+                            .flex_shrink_0()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme.primary)
-                                    .child(req.method.as_str()),
+                                    .id(ElementId::Name(
+                                        format!("rest-edit-{cell_id}-{req_id_edit}").into(),
+                                    ))
+                                    .p_0p5()
+                                    .rounded(px(3.0))
+                                    .text_color(theme.muted_foreground)
+                                    .hover(move |s| s.text_color(hover_fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.start_rest_inline_edit(
+                                            cell_id,
+                                            RestEditTarget::Request(req_id_edit.clone()),
+                                            req_name_edit.clone(),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_TAG_EDIT_OUTLINE)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme.muted_foreground),
+                                    ),
                             )
                             .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("rest-del-{cell_id}-{req_id_del}").into(),
+                                    ))
+                                    .p_0p5()
+                                    .rounded(px(3.0))
+                                    .text_color(theme.danger)
+                                    .hover(move |s| s.text_color(hover_danger))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.rest_delete_confirm = Some(RestDeleteConfirm {
+                                            cell_id,
+                                            target: RestEditTarget::Request(req_id_del.clone()),
+                                            name: req_name_del.clone(),
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_TRASH_CAN_OUTLINE)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme.danger),
+                                    ),
+                            ),
+                    )
+                })
+                .into_any_element()
+        };
+
+        let mut sidebar_items: Vec<AnyElement> = Vec::new();
+        // Stack entries: (depth, Either Group or Request) rendered in tree order.
+        enum TreeEntry {
+            Group(usize),
+            Request(usize),
+        }
+        let mut stack: Vec<(usize, TreeEntry)> = Vec::new();
+        for (idx, req) in requests_snapshot.iter().enumerate().rev() {
+            if req.group_id.is_none() {
+                stack.push((0, TreeEntry::Request(idx)));
+            }
+        }
+        for (idx, group) in groups_snapshot.iter().enumerate().rev() {
+            if group.parent_id.is_none()
+                || !groups_snapshot
+                    .iter()
+                    .any(|g| Some(g.id.as_str()) == group.parent_id.as_deref())
+            {
+                stack.push((0, TreeEntry::Group(idx)));
+            }
+        }
+
+        while let Some((depth, entry)) = stack.pop() {
+            match entry {
+                TreeEntry::Request(req_idx) => {
+                    let req = &requests_snapshot[req_idx];
+                    let indent_px = 8.0 + (depth as f32) * 14.0;
+                    sidebar_items.push(render_request_row(req, indent_px, cx));
+                }
+                TreeEntry::Group(grp_idx) => {
+                    let group = &groups_snapshot[grp_idx];
+                    let is_expanded = expanded_groups.contains(&group.id);
+                    let is_group_selected = selected_tree_item.as_ref()
+                        == Some(&RestEditTarget::Group(group.id.clone()));
+                    let is_editing = matches!(
+                        editing_snapshot.as_ref(),
+                        Some((RestEditTarget::Group(id), _)) if id == &group.id
+                    );
+                    let grp_id = group.id.clone();
+                    let grp_id_toggle = group.id.clone();
+                    let grp_id_del = group.id.clone();
+                    let grp_name_del = group.name.clone();
+                    let grp_id_edit = group.id.clone();
+                    let grp_name_edit = group.name.clone();
+                    let grp_indent_px = 8.0 + (depth as f32) * 14.0;
+                    let grp_bg = if is_group_selected {
+                        theme.secondary
+                    } else {
+                        theme.transparent
+                    };
+
+                    let name_el: AnyElement = if is_editing {
+                        let edit_input = editing_snapshot.as_ref().unwrap().1.clone();
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                                if event.keystroke.key.as_str() == "escape" {
+                                    cx.stop_propagation();
+                                    this.cancel_rest_inline_edit(cell_id, window, cx);
+                                }
+                            }))
+                            .child(Input::new(&edit_input).small())
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(group.name.clone())
+                            .into_any_element()
+                    };
+
+                    sidebar_items.push(
+                        div()
+                            .id(ElementId::Name(format!("rest-grp-{cell_id}-{grp_id}").into()))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .pl(px(grp_indent_px))
+                            .pr_2()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .bg(grp_bg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                if is_editing {
+                                    return;
+                                }
+                                if event.click_count() >= 2 {
+                                    if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                        if st.expanded_groups.contains(&grp_id) {
+                                            st.expanded_groups.remove(&grp_id);
+                                        } else {
+                                            st.expanded_groups.insert(grp_id.clone());
+                                        }
+                                        st.selected_group_id = Some(grp_id.clone());
+                                        st.selected_tree_item =
+                                            Some(RestEditTarget::Group(grp_id.clone()));
+                                    }
+                                    this.persist_rest_expanded_groups(cell_id);
+                                    cx.notify();
+                                    return;
+                                }
+                                if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                    st.selected_group_id = Some(grp_id.clone());
+                                    st.selected_tree_item =
+                                        Some(RestEditTarget::Group(grp_id.clone()));
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("rest-grp-toggle-{cell_id}-{grp_id_toggle}")
+                                                    .into(),
+                                            ))
+                                            .px_0p5()
+                                            .rounded(px(3.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .hover(move |s| s.text_color(hover_fg))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(st) = this.rest_clients.get_mut(&cell_id)
+                                                {
+                                                    if st.expanded_groups.contains(&grp_id_toggle) {
+                                                        st.expanded_groups.remove(&grp_id_toggle);
+                                                    } else {
+                                                        st.expanded_groups
+                                                            .insert(grp_id_toggle.clone());
+                                                    }
+                                                }
+                                                this.persist_rest_expanded_groups(cell_id);
+                                                cx.notify();
+                                            }))
+                                            .child(if is_expanded { "▾" } else { "▸" }),
+                                    )
+                                    .child(
+                                        svg()
+                                            .path(ICON_FOLDER_OUTLINE)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme.muted_foreground),
+                                    )
+                                    .child(name_el),
+                            )
+                            .when(!is_editing, |el| {
+                                el.child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("rest-grp-edit-{cell_id}-{grp_id_edit}")
+                                                        .into(),
+                                                ))
+                                                .p_0p5()
+                                                .rounded(px(3.0))
+                                                .text_color(theme.muted_foreground)
+                                                .hover(move |s| s.text_color(hover_fg))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.start_rest_inline_edit(
+                                                        cell_id,
+                                                        RestEditTarget::Group(grp_id_edit.clone()),
+                                                        grp_name_edit.clone(),
+                                                        false,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(
+                                                    svg()
+                                                        .path(ICON_TAG_EDIT_OUTLINE)
+                                                        .size(px(14.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(theme.muted_foreground),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("rest-grp-del-{cell_id}-{grp_id_del}")
+                                                        .into(),
+                                                ))
+                                                .p_0p5()
+                                                .rounded(px(3.0))
+                                                .text_color(theme.danger)
+                                                .hover(move |s| s.text_color(hover_danger))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.rest_delete_confirm =
+                                                        Some(RestDeleteConfirm {
+                                                            cell_id,
+                                                            target: RestEditTarget::Group(
+                                                                grp_id_del.clone(),
+                                                            ),
+                                                            name: grp_name_del.clone(),
+                                                        });
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    svg()
+                                                        .path(ICON_TRASH_CAN_OUTLINE)
+                                                        .size(px(14.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(theme.danger),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+
+                    if is_expanded {
+                        let parent_id_str = group.id.as_str();
+                        for (r_idx, req) in requests_snapshot.iter().enumerate().rev() {
+                            if req.group_id.as_deref() == Some(parent_id_str) {
+                                stack.push((depth + 1, TreeEntry::Request(r_idx)));
+                            }
+                        }
+                        for (c_idx, child) in groups_snapshot.iter().enumerate().rev() {
+                            if child.parent_id.as_deref() == Some(parent_id_str) {
+                                stack.push((depth + 1, TreeEntry::Group(c_idx)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if sidebar_items.is_empty() {
+            sidebar_items.push(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if is_es {
+                        "Sin consultas guardadas"
+                    } else {
+                        "No saved requests"
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        let hover_add_bg = theme.background;
+        let any_group_expanded = !expanded_groups.is_empty();
+        let sidebar_header_actions: AnyElement = match sidebar_mode {
+            RestSidebarMode::Requests => div()
+                .h_flex()
+                .items_center()
+                .gap_0p5()
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("rest-expand-toggle-{cell_id}").into()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(4.0))
+                        .hover(move |s| s.bg(hover_add_bg))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                if !st.expanded_groups.is_empty() {
+                                    st.expanded_groups.clear();
+                                } else {
+                                    st.expanded_groups =
+                                        st.groups.iter().map(|g| g.id.clone()).collect();
+                                }
+                            }
+                            this.persist_rest_expanded_groups(cell_id);
+                            cx.notify();
+                        }))
+                        .child(
+                            svg()
+                                .path(if any_group_expanded {
+                                    ICON_COLLAPSE_ALL_OUTLINE
+                                } else {
+                                    ICON_EXPAND_ALL_OUTLINE
+                                })
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(theme.foreground),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("rest-import-{cell_id}").into()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(4.0))
+                        .hover(move |s| s.bg(hover_add_bg))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.rest_add_menu = None;
+                                this.rest_sidebar_mode_menu = None;
+                                this.rest_import_menu = Some(RestImportMenu {
+                                    cell_id,
+                                    position: event.position,
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            svg()
+                                .path(ICON_IMPORT)
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(theme.foreground),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("rest-new-{cell_id}").into()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(4.0))
+                        .text_color(theme.foreground)
+                        .hover(move |s| s.bg(hover_add_bg))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.rest_import_menu = None;
+                                this.rest_sidebar_mode_menu = None;
+                                this.rest_add_menu = Some(RestAddMenu {
+                                    cell_id,
+                                    position: event.position,
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .child(Icon::new(IconName::Plus).size(px(14.0))),
+                )
+                .into_any_element(),
+            RestSidebarMode::History => {
+                if history_snapshot.is_empty() {
+                    div().into_any_element()
+                } else {
+                    div()
+                        .id(ElementId::Name(format!("rest-hist-clear-{cell_id}").into()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(4.0))
+                        .hover(move |s| s.bg(hover_add_bg))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let ws_id = this.state.workspace_id.clone();
+                            let storage = this.state.storage.clone();
+                            this.state.runtime.spawn(async move {
+                                let _ = storage.clear_rest_history(&ws_id).await;
+                            });
+                            if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                if let Ok(mut list) = st.history.lock() {
+                                    list.clear();
+                                }
+                                st.selected_history_id = None;
+                                st.history_session = None;
+                            }
+                            this.status_message = if is_es {
+                                "Historial REST limpiado".into()
+                            } else {
+                                "REST history cleared".into()
+                            };
+                            cx.notify();
+                        }))
+                        .child(
+                            svg()
+                                .path(ICON_TRASH_CAN_OUTLINE)
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(theme.danger),
+                        )
+                        .into_any_element()
+                }
+            }
+            RestSidebarMode::Variables => div()
+                .id(ElementId::Name(format!("rest-var-store-new-{cell_id}").into()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded(px(4.0))
+                .text_color(theme.foreground)
+                .hover(move |s| s.bg(hover_add_bg))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let new_id = Uuid::new_v4().to_string();
+                    if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                        st.variable_stores.push(RestVariableStoreState {
+                            id: new_id.clone(),
+                            name: String::new(),
+                            is_active: true,
+                            variables: Vec::new(),
+                        });
+                        st.selected_variable_store_id = Some(new_id.clone());
+                    }
+                    this.start_rest_inline_edit(
+                        cell_id,
+                        RestEditTarget::VariableStore(new_id),
+                        String::new(),
+                        true,
+                        window,
+                        cx,
+                    );
+                }))
+                .child(Icon::new(IconName::Plus).size(px(14.0)))
+                .into_any_element(),
+        };
+
+        let sidebar_body_items: Vec<AnyElement> = match sidebar_mode {
+            RestSidebarMode::Requests => sidebar_items,
+            RestSidebarMode::History => {
+                if history_snapshot.is_empty() {
+                    vec![
+                        div()
+                            .px_2()
+                            .py_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(if is_es {
+                                "Sin historial"
+                            } else {
+                                "No history yet"
+                            })
+                            .into_any_element(),
+                    ]
+                } else {
+                    history_snapshot
+                        .iter()
+                        .map(|entry| {
+                            let is_sel =
+                                selected_history_id.as_deref() == Some(entry.id.as_str());
+                            let entry_clone = entry.clone();
+                            let entry_id_click = entry.id.clone();
+                            let status_label = match entry.status_code {
+                                Some(code) => code.to_string(),
+                                None => "ERR".to_string(),
+                            };
+                            let status_color = match entry.status_code {
+                                Some(c) if c < 300 => Hsla::from(rgb(0x22c55e)),
+                                Some(c) if c < 500 => theme.warning,
+                                _ => theme.danger,
+                            };
+                            let display_name = if !entry.request.name.trim().is_empty()
+                                && entry.request.name != "Untitled"
+                            {
+                                entry.request.name.clone()
+                            } else {
+                                entry.request.url.clone()
+                            };
+                            div()
+                                .id(ElementId::Name(
+                                    format!("rest-hist-{cell_id}-{entry_id_click}").into(),
+                                ))
+                                .v_flex()
+                                .gap_0p5()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(4.0))
+                                .bg(if is_sel {
+                                    theme.secondary
+                                } else {
+                                    theme.transparent
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                        st.select_history_entry(&entry_clone, window, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .flex_shrink_0()
+                                                        .text_color(theme.primary)
+                                                        .child(entry.request.method.as_str()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(display_name),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .flex_shrink_0()
+                                                .text_color(status_color)
+                                                .child(status_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(match entry.elapsed_ms {
+                                            Some(ms) => format!("{} · {} ms", entry.executed_at, ms),
+                                            None => entry.executed_at.clone(),
+                                        }),
+                                )
+                                .into_any_element()
+                        })
+                        .collect()
+                }
+            }
+            RestSidebarMode::Variables => {
+                if variable_stores_snapshot.is_empty() {
+                    vec![
+                        div()
+                            .px_2()
+                            .py_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(if is_es {
+                                "Sin almacenes"
+                            } else {
+                                "No stores yet"
+                            })
+                            .into_any_element(),
+                    ]
+                } else {
+                    variable_stores_snapshot
+                        .iter()
+                        .map(|(store_id, store_name, is_active, _)| {
+                            let is_sel = selected_variable_store_id.as_deref()
+                                == Some(store_id.as_str());
+                            let is_editing = matches!(
+                                editing_snapshot.as_ref(),
+                                Some((RestEditTarget::VariableStore(id), _)) if id == store_id
+                            );
+                            let sid_sel = store_id.clone();
+                            let sid_chk = store_id.clone();
+                            let sid_edit = store_id.clone();
+                            let sid_del = store_id.clone();
+                            let sname_edit = store_name.clone();
+                            let sname_del = store_name.clone();
+
+                            let name_el: AnyElement = if is_editing {
+                                let edit_input = editing_snapshot.as_ref().unwrap().1.clone();
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_key_down(cx.listener(
+                                        move |this, event: &KeyDownEvent, window, cx| {
+                                            if event.keystroke.key.as_str() == "escape" {
+                                                cx.stop_propagation();
+                                                this.cancel_rest_inline_edit(cell_id, window, cx);
+                                            }
+                                        },
+                                    ))
+                                    .child(Input::new(&edit_input).small())
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .text_xs()
                                     .text_color(theme.foreground)
                                     .truncate()
-                                    .child(req.name.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(ElementId::Name(format!("rest-del-{cell_id}-{idx}").into()))
-                            .px_1()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                let storage = this.state.storage.clone();
-                                let del_id = req_id.clone();
-                                this.state.runtime.spawn(async move {
-                                    let _ = storage.delete_rest_request(&del_id).await;
-                                });
-                                if let Some(st) = this.rest_clients.get_mut(&cell_id) {
-                                    if idx < st.requests.len() {
-                                        st.requests.remove(idx);
+                                    .child(store_name.clone())
+                                    .into_any_element()
+                            };
+
+                            div()
+                                .id(ElementId::Name(
+                                    format!("rest-vs-{cell_id}-{store_id}").into(),
+                                ))
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.0))
+                                .bg(if is_sel {
+                                    theme.secondary
+                                } else {
+                                    theme.transparent
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_editing {
+                                        return;
                                     }
-                                    if st.requests.is_empty() {
-                                        st.requests.push(RestClientState::default_request());
+                                    this.persist_all_rest_variable_stores(cell_id, cx);
+                                    if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                        st.selected_variable_store_id = Some(sid_sel.clone());
                                     }
-                                    st.selected_index = st.selected_index.min(st.requests.len() - 1);
-                                    st.load_selected_into_inputs(window, cx);
-                                }
-                                this.status_message = "Petición REST eliminada".into();
-                                cx.notify();
-                            }))
-                            .child("×"),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            Checkbox::new(ElementId::Name(
+                                                format!("rest-vs-chk-{cell_id}-{store_id}").into(),
+                                            ))
+                                            .checked(*is_active)
+                                            .on_click(cx.listener(
+                                                move |this, checked: &bool, _, cx| {
+                                                    if let Some(store) = this
+                                                        .rest_clients
+                                                        .get_mut(&cell_id)
+                                                        .and_then(|st| {
+                                                            st.variable_stores
+                                                                .iter_mut()
+                                                                .find(|s| s.id == sid_chk)
+                                                        })
+                                                    {
+                                                        store.is_active = *checked;
+                                                    }
+                                                    this.persist_rest_variable_store(
+                                                        cell_id, &sid_chk, cx,
+                                                    );
+                                                    cx.notify();
+                                                },
+                                            )),
+                                        )
+                                        .child(name_el),
+                                )
+                                .when(!is_editing, |el| {
+                                    el.child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_0p5()
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!(
+                                                            "rest-vs-edit-{cell_id}-{sid_edit}"
+                                                        )
+                                                        .into(),
+                                                    ))
+                                                    .p_0p5()
+                                                    .rounded(px(3.0))
+                                                    .hover(move |s| s.text_color(hover_fg))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.start_rest_inline_edit(
+                                                                cell_id,
+                                                                RestEditTarget::VariableStore(
+                                                                    sid_edit.clone(),
+                                                                ),
+                                                                sname_edit.clone(),
+                                                                false,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        svg()
+                                                            .path(ICON_TAG_EDIT_OUTLINE)
+                                                            .size(px(14.0))
+                                                            .flex_shrink_0()
+                                                            .text_color(theme.muted_foreground),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!("rest-vs-del-{cell_id}-{sid_del}")
+                                                            .into(),
+                                                    ))
+                                                    .p_0p5()
+                                                    .rounded(px(3.0))
+                                                    .hover(move |s| s.text_color(hover_danger))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.rest_delete_confirm =
+                                                                Some(RestDeleteConfirm {
+                                                                    cell_id,
+                                                                    target:
+                                                                        RestEditTarget::VariableStore(
+                                                                            sid_del.clone(),
+                                                                        ),
+                                                                    name: sname_del.clone(),
+                                                                });
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        svg()
+                                                            .path(ICON_TRASH_CAN_OUTLINE)
+                                                            .size(px(14.0))
+                                                            .flex_shrink_0()
+                                                            .text_color(theme.danger),
+                                                    ),
+                                            ),
+                                    )
+                                })
+                                .into_any_element()
+                        })
+                        .collect()
+                }
+            }
+        };
 
         let sidebar = div()
             .v_flex()
@@ -4669,289 +6648,1705 @@ impl TilingGridView {
                     .border_color(theme.border)
                     .bg(theme.secondary)
                     .child(
-                        Button::new(ElementId::Name(format!("rest-new-{cell_id}").into()))
-                            .xsmall()
-                            .outline()
-                            .label("+ New")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(st) = this.rest_clients.get_mut(&cell_id) {
-                                    st.requests.push(RestRequestSpec {
-                                        id: Uuid::new_v4().to_string(),
-                                        name: format!("Request {}", st.requests.len() + 1),
-                                        method: HttpMethod::Get,
-                                        url: "http://127.0.0.1:8080/".into(),
-                                        headers: vec![("Accept".into(), "application/json".into())],
-                                        body: String::new(),
+                        div()
+                            .id(ElementId::Name(format!("rest-sidebar-mode-{cell_id}").into()))
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .hover(move |s| s.bg(hover_add_bg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.rest_add_menu = None;
+                                    this.rest_import_menu = None;
+                                    this.rest_sidebar_mode_menu = Some(RestSidebarModeMenu {
+                                        cell_id,
+                                        position: event.position,
                                     });
-                                    st.selected_index = st.requests.len() - 1;
-                                    st.load_selected_into_inputs(window, cx);
-                                }
-                                cx.notify();
-                            })),
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(sidebar_mode.label(is_es)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("▾"),
+                            ),
                     )
-                    .child(
-                        Button::new(ElementId::Name(format!("rest-save-{cell_id}").into()))
-                            .xsmall()
-                            .primary()
-                            .label("Save")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let Some(st) = this.rest_clients.get(&cell_id) else {
-                                    return;
-                                };
-                                let spec = st.current_spec(cx);
-                                let selected = st.selected_index;
-                                if let Some(st_mut) = this.rest_clients.get_mut(&cell_id)
-                                    && let Some(slot) = st_mut.requests.get_mut(selected)
-                                {
-                                    *slot = spec.clone();
-                                }
-                                let rec = SavedRestRequestRecord {
-                                    id: spec.id.clone(),
-                                    workspace_id: this.state.workspace_id.clone(),
-                                    name: spec.name.clone(),
-                                    method: spec.method.as_str().to_string(),
-                                    url: spec.url.clone(),
-                                    headers_json: serde_json::to_string(&spec.headers)
-                                        .unwrap_or_else(|_| "[]".into()),
-                                    body: spec.body.clone(),
-                                };
-                                let storage = this.state.storage.clone();
-                                this.state.runtime.spawn(async move {
-                                    let _ = storage.upsert_rest_request(&rec).await;
-                                });
-                                this.status_message = format!("Guardado REST: {}", spec.name);
-                                cx.notify();
-                            })),
-                    ),
+                    .child(sidebar_header_actions),
             )
             .child(
                 div()
-                    .id(ElementId::Name(format!("rest-list-{cell_id}").into()))
-                    .v_flex()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .p_1()
-                    .gap_1()
-                    .children(sidebar_items),
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("rest-list-{cell_id}").into()))
+                            .v_flex()
+                            .size_full()
+                            .track_scroll(&sidebar_scroll_handle)
+                            .overflow_y_scroll()
+                            .p_1()
+                            .gap_1()
+                            .children(sidebar_body_items),
+                    )
+                    .child(
+                        gpui_kit::component::scroll::Scrollbar::vertical(&sidebar_scroll_handle)
+                            .id(ElementId::Name(format!("rest-list-vbar-{cell_id}").into()))
+                            .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                    ),
             );
 
-        let top_bar = div()
-            .h_flex()
-            .items_center()
-            .gap_2()
-            .p_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.secondary)
-            .child(
-                Button::new(ElementId::Name(format!("rest-method-{cell_id}").into()))
-                    .small()
-                    .outline()
-                    .label(current_method.as_str())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(st) = this.rest_clients.get_mut(&cell_id) {
-                            st.method = st.method.next();
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(div().flex_1().min_w_0().child(Input::new(&url_input)))
-            .child(
-                Button::new(ElementId::Name(format!("rest-send-{cell_id}").into()))
-                    .small()
-                    .primary()
-                    .label(if in_flight { "..." } else { "Send" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let Some(st) = this.rest_clients.get(&cell_id) else {
-                            return;
+        let right_column: AnyElement = match active_session {
+            None => div()
+                .v_flex()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .bg(theme.background)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(if is_es {
+                            "Selecciona una consulta o crea una con (+)"
+                        } else {
+                            "Select a request or create one with (+)"
+                        }),
+                )
+                .into_any_element(),
+            Some((
+                _active_req_id,
+                current_method,
+                request_tab,
+                in_flight,
+                url_input,
+                header_rows,
+                body_kind,
+                body_input,
+                form_field_rows,
+                binary_file_path,
+                response_editor,
+                last_response,
+            )) => {
+                let tab_elements: Vec<AnyElement> = open_tabs_snapshot
+                    .iter()
+                    .map(|(tab_id, tab_method, tab_label)| {
+                        let is_active_tab =
+                            active_tab_id.as_deref() == Some(tab_id.as_str());
+                        let tab_id_click = tab_id.clone();
+                        let tab_id_close = tab_id.clone();
+                        let tab_bg = if is_active_tab {
+                            theme.secondary
+                        } else {
+                            theme.transparent
                         };
-                        if st.in_flight.swap(true, Ordering::SeqCst) {
-                            return;
-                        }
-                        let spec = st.current_spec(cx);
-                        let in_flight_flag = Arc::clone(&st.in_flight);
-                        let resp_slot = Arc::clone(&st.last_response);
-                        let resp_rev = Arc::clone(&st.response_revision);
-                        let layout_rev = Arc::clone(&this.state.layout_revision);
-                        this.status_message = format!("{} {}...", spec.method.as_str(), spec.url);
-                        this.state.runtime.spawn(async move {
-                            let res = execute_rest_request(&spec, &HashMap::new())
-                                .await
-                                .map_err(|err| err.to_string());
-                            *resp_slot
-                                .lock()
-                                .expect("mutex rest last_response envenenado") = Some(res);
-                            in_flight_flag.store(false, Ordering::SeqCst);
-                            resp_rev.fetch_add(1, Ordering::Relaxed);
-                            layout_rev.fetch_add(1, Ordering::Relaxed);
-                        });
-                        cx.notify();
-                    })),
-            );
+                        let tab_text_color = if is_active_tab {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        };
+                        let hover_bg = theme.secondary;
 
-        let req_editor_panel = div()
-            .v_flex()
-            .h(px(190.0))
-            .min_h(px(140.0))
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
+                        div()
+                            .id(ElementId::Name(
+                                format!("rest-tab-{cell_id}-{tab_id}").into(),
+                            ))
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .bg(tab_bg)
+                            .text_xs()
+                            .text_color(tab_text_color)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let prev_spec = this
+                                    .rest_clients
+                                    .get_mut(&cell_id)
+                                    .and_then(|st| st.sync_active_tab(cx));
+                                if prev_spec.is_some() {
+                                    this.persist_rest_state_to_workspace_config(cell_id);
+                                }
+                                if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                    st.open_or_focus_tab(&tab_id_click, window, cx);
+                                }
+                                this.persist_rest_open_tabs(cell_id);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .flex_shrink_0()
+                                    .text_color(theme.primary)
+                                    .child(tab_method.as_str()),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(140.0))
+                                    .truncate()
+                                    .child(tab_label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("rest-tab-close-{cell_id}-{tab_id_close}").into(),
+                                    ))
+                                    .px_1()
+                                    .rounded(px(3.0))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let synced = this
+                                            .rest_clients
+                                            .get_mut(&cell_id)
+                                            .is_some_and(|st| st.close_tab(&tab_id_close, cx));
+                                        if synced {
+                                            this.persist_rest_state_to_workspace_config(cell_id);
+                                        }
+                                        this.persist_rest_open_tabs(cell_id);
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                let rest_tabs_bar = div()
+                    .id(ElementId::Name(format!("rest-tabs-{cell_id}").into()))
                     .h_flex()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .gap_1()
                     .px_2()
                     .py_1()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new(ElementId::Name(format!("rest-req-body-{cell_id}").into()))
-                                    .xsmall()
-                                    .label("Body")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(st) = this.rest_clients.get_mut(&cell_id) {
-                                            st.request_tab = RestRequestTab::Body;
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new(ElementId::Name(format!("rest-req-hdr-{cell_id}").into()))
-                                    .xsmall()
-                                    .label("Headers")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(st) = this.rest_clients.get_mut(&cell_id) {
-                                            st.request_tab = RestRequestTab::Headers;
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(div().w(px(180.0)).child(Input::new(&name_input))),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .p_1()
                     .bg(theme.background)
-                    .child(match request_tab {
-                        RestRequestTab::Body => Editor::new(&body_input).h_full().bordered(false),
-                        RestRequestTab::Headers => {
-                            Editor::new(&headers_input).h_full().bordered(false)
-                        }
-                    }),
-            );
+                    .overflow_x_scroll()
+                    .children(tab_elements);
 
-        let (status_badge, status_color, response_body_text) = match &last_response {
-            None => (
-                "Ready".to_string(),
-                theme.muted_foreground,
-                "Pulsa Send para ejecutar la petición HTTP.".to_string(),
-            ),
-            Some(Err(err)) => ("ERROR".to_string(), theme.danger, err.clone()),
-            Some(Ok(resp)) => {
-                let badge = format!(
-                    "{} {} · {} ms · {} B",
-                    resp.status, resp.status_text, resp.elapsed_ms, resp.size_bytes
-                );
-                let color = if resp.status < 300 {
-                    Hsla::from(rgb(0x22c55e))
-                } else if resp.status < 500 {
-                    theme.warning
-                } else {
-                    theme.danger
-                };
-                let text = match response_tab {
-                    RestResponseTab::Body => resp.body.clone(),
-                    RestResponseTab::Headers => resp
-                        .headers
-                        .iter()
-                        .map(|(k, v)| format!("{k}: {v}"))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                };
-                (badge, color, text)
-            }
-        };
-
-        let response_panel = div()
-            .v_flex()
-            .flex_1()
-            .min_h_0()
-            .child(
-                div()
+                let top_bar = div()
                     .h_flex()
                     .items_center()
-                    .justify_between()
-                    .px_2()
-                    .py_1()
+                    .gap_2()
+                    .p_2()
                     .border_b_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
+                    .child({
+                        let hover_method_bg = theme.background;
+                        div()
+                            .id(ElementId::Name(format!("rest-method-{cell_id}").into()))
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .hover(move |s| s.bg(hover_method_bg))
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.rest_add_menu = None;
+                                    this.rest_method_menu = Some(RestMethodMenu {
+                                        cell_id,
+                                        position: event.position,
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(current_method.as_str())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("▾"),
+                            )
+                    })
+                    .child(div().flex_1().min_w_0().child(Input::new(&url_input)))
+                    .child(
+                        Button::new(ElementId::Name(format!("rest-send-{cell_id}").into()))
+                            .small()
+                            .primary()
+                            .label(if in_flight { "..." } else { "Send" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.send_active_rest_request(cell_id, cx);
+                            })),
+                    );
+
+                let req_editor_panel = div()
+                    .v_flex()
+                    .h(px(230.0))
+                    .min_h(px(160.0))
+                    .border_b_1()
+                    .border_color(theme.border)
                     .child(
                         div()
                             .h_flex()
                             .items_center()
-                            .gap_1()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(theme.border)
                             .child(
-                                Button::new(ElementId::Name(
-                                    format!("rest-resp-body-{cell_id}").into(),
-                                ))
-                                .xsmall()
-                                .label("Response Body")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(st) = this.rest_clients.get_mut(&cell_id) {
-                                        st.response_tab = RestResponseTab::Body;
-                                    }
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                Button::new(ElementId::Name(
-                                    format!("rest-resp-hdr-{cell_id}").into(),
-                                ))
-                                .xsmall()
-                                .label("Response Headers")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(st) = this.rest_clients.get_mut(&cell_id) {
-                                        st.response_tab = RestResponseTab::Headers;
-                                    }
-                                    cx.notify();
-                                })),
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(ElementId::Name(
+                                            format!("rest-req-body-{cell_id}").into(),
+                                        ))
+                                        .xsmall()
+                                        .label("Body")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(tab) = this
+                                                .rest_clients
+                                                .get_mut(&cell_id)
+                                                .and_then(|st| st.current_session_mut())
+                                            {
+                                                tab.request_tab = RestRequestTab::Body;
+                                            }
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        Button::new(ElementId::Name(
+                                            format!("rest-req-hdr-{cell_id}").into(),
+                                        ))
+                                        .xsmall()
+                                        .label("Headers")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(tab) = this
+                                                .rest_clients
+                                                .get_mut(&cell_id)
+                                                .and_then(|st| st.current_session_mut())
+                                            {
+                                                tab.request_tab = RestRequestTab::Headers;
+                                            }
+                                            cx.notify();
+                                        })),
+                                    ),
                             ),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(status_color)
-                            .child(status_badge),
-                    ),
-            )
-            .child(
-                div()
-                    .id(ElementId::Name(format!("rest-resp-scroll-{cell_id}").into()))
+                            .v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .bg(theme.background)
+                            .child(match request_tab {
+                                RestRequestTab::Body => {
+                                    let hover_bg_sec = theme.secondary;
+                                    let hover_fg_col = theme.foreground;
+                                    let hover_danger_col = theme.danger;
+                                    let hover_bg_main = theme.background;
+                                    let body_input_fmt = body_input.clone();
+
+                                    let body_subbar = div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .px_2()
+                                        .py_1()
+                                        .border_b_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.secondary)
+                                        .child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("rest-body-kind-{cell_id}").into(),
+                                                ))
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .bg(theme.background)
+                                                .hover(move |s| s.bg(hover_bg_main))
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(
+                                                        move |this,
+                                                              event: &MouseDownEvent,
+                                                              _,
+                                                              cx| {
+                                                            cx.stop_propagation();
+                                                            this.rest_add_menu = None;
+                                                            this.rest_method_menu = None;
+                                                            this.rest_header_preset_menu = None;
+                                                            this.rest_body_kind_menu =
+                                                                Some(RestBodyKindMenu {
+                                                                    cell_id,
+                                                                    position: event.position,
+                                                                });
+                                                            cx.notify();
+                                                        },
+                                                    ),
+                                                )
+                                                .child(body_kind.label(is_es))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("▾"),
+                                                ),
+                                        )
+                                        .when(
+                                            matches!(
+                                                body_kind,
+                                                RestBodyKind::Json | RestBodyKind::Xml
+                                            ),
+                                            |el| {
+                                                el.child(
+                                                    Button::new(ElementId::Name(
+                                                        format!("rest-body-fmt-{cell_id}").into(),
+                                                    ))
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label(if is_es {
+                                                        "Formatear"
+                                                    } else {
+                                                        "Format"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            let raw = body_input_fmt
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string();
+                                                            let res = match body_kind {
+                                                                RestBodyKind::Json => {
+                                                                    format_json_body(&raw)
+                                                                }
+                                                                RestBodyKind::Xml => {
+                                                                    Ok(format_xml_body(&raw))
+                                                                }
+                                                                _ => Ok(raw),
+                                                            };
+                                                            match res {
+                                                                Ok(formatted) => {
+                                                                    body_input_fmt.update(
+                                                                        cx,
+                                                                        |ed, cx| {
+                                                                            ed.set_value(
+                                                                                formatted, window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    let updated = this
+                                                                        .rest_clients
+                                                                        .get_mut(&cell_id)
+                                                                        .and_then(|st| {
+                                                                            st.sync_active_tab(cx)
+                                                                        });
+                                                                    if updated.is_some() {
+                                                                        this.persist_rest_state_to_workspace_config(cell_id);
+                                                                    }
+                                                                }
+                                                                Err(err) => {
+                                                                    this.status_message = format!(
+                                                                        "JSON error: {err}"
+                                                                    );
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                                )
+                                            },
+                                        );
+
+                                    let body_content: AnyElement = match body_kind {
+                                        RestBodyKind::Json
+                                        | RestBodyKind::Xml
+                                        | RestBodyKind::PlainText => div()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .p_1()
+                                            .child(Editor::new(&body_input).h_full().bordered(false))
+                                            .into_any_element(),
+                                        RestBodyKind::FormUrlEncoded
+                                        | RestBodyKind::MultipartFormData => {
+                                            let is_multipart =
+                                                body_kind == RestBodyKind::MultipartFormData;
+                                            let rows_el: Vec<AnyElement> =
+                                                if form_field_rows.is_empty() {
+                                                    vec![
+                                                        div()
+                                                            .id(ElementId::Name(
+                                                                format!("rest-ff-empty-{cell_id}")
+                                                                    .into(),
+                                                            ))
+                                                            .px_2()
+                                                            .py_2()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .hover(move |s| {
+                                                                s.text_color(hover_fg_col)
+                                                            })
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    if let Some(tab) = this
+                                                                        .rest_clients
+                                                                        .get_mut(&cell_id)
+                                                                        .and_then(|st| {
+                                                                            st.active_tab_mut()
+                                                                        })
+                                                                    {
+                                                                        tab.add_form_field_row(
+                                                                            false, window, cx,
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(if is_es {
+                                                                "+ Agregar campo"
+                                                            } else {
+                                                                "+ Add Field"
+                                                            })
+                                                            .into_any_element(),
+                                                    ]
+                                                } else {
+                                                    form_field_rows
+                                                        .iter()
+                                                        .map(
+                                                            |(
+                                                                row_id,
+                                                                enabled,
+                                                                is_file,
+                                                                key_input,
+                                                                value_input,
+                                                            )| {
+                                                                let rid_chk = row_id.clone();
+                                                                let rid_type = row_id.clone();
+                                                                let rid_file = row_id.clone();
+                                                                let rid_del = row_id.clone();
+                                                                let row_enabled = *enabled;
+                                                                let row_is_file = *is_file;
+                                                                let file_label = value_input
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .trim()
+                                                                    .to_string();
+                                                                let value_input_file =
+                                                                    value_input.clone();
+
+                                                                let value_cell: AnyElement =
+                                                                    if is_multipart && row_is_file {
+                                                                        div()
+                                                                            .h_flex()
+                                                                            .items_center()
+                                                                            .gap_1()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .child(
+                                                                                Button::new(
+                                                                                    ElementId::Name(
+                                                                                        format!(
+                                                                                            "rest-ff-pick-{cell_id}-{rid_file}"
+                                                                                        )
+                                                                                        .into(),
+                                                                                    ),
+                                                                                )
+                                                                                .xsmall()
+                                                                                .outline()
+                                                                                .label(if is_es {
+                                                                                    "Archivo..."
+                                                                                } else {
+                                                                                    "File..."
+                                                                                })
+                                                                                .on_click(
+                                                                                    cx.listener(
+                                                                                        move |_,
+                                                                                              _,
+                                                                                              window,
+                                                                                              cx| {
+                                                                                            let vi = value_input_file.clone();
+                                                                                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                                                                files: true,
+                                                                                                directories: false,
+                                                                                                multiple: false,
+                                                                                                prompt: Some("Select file".into()),
+                                                                                            });
+                                                                                            cx.spawn_in(window, async move |view, cx| {
+                                                                                                if let Ok(Ok(Some(paths))) = rx.await
+                                                                                                    && let Some(path) = paths.into_iter().next()
+                                                                                                {
+                                                                                                    let path_str = path.to_string_lossy().into_owned();
+                                                                                                    let _ = view.update_in(cx, |this, window, cx| {
+                                                                                                        vi.update(cx, |st, cx| {
+                                                                                                            st.set_value(path_str, window, cx);
+                                                                                                        });
+                                                                                                        let updated = this
+                                                                                                            .rest_clients
+                                                                                                            .get_mut(&cell_id)
+                                                                                                            .and_then(|st| st.sync_active_tab(cx));
+                                                                                                        if updated.is_some() {
+                                                                                                            this.persist_rest_state_to_workspace_config(cell_id);
+                                                                                                        }
+                                                                                                        cx.notify();
+                                                                                                    });
+                                                                                                }
+                                                                                            }).detach();
+                                                                                        },
+                                                                                    ),
+                                                                                ),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .min_w_0()
+                                                                                    .text_xs()
+                                                                                    .text_color(if file_label.is_empty() {
+                                                                                        theme.muted_foreground
+                                                                                    } else {
+                                                                                        theme.foreground
+                                                                                    })
+                                                                                    .truncate()
+                                                                                    .child(if file_label.is_empty() {
+                                                                                        if is_es { "Sin archivo".to_string() } else { "No file".to_string() }
+                                                                                    } else {
+                                                                                        file_label
+                                                                                    }),
+                                                                            )
+                                                                            .into_any_element()
+                                                                    } else {
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .child(
+                                                                                Input::new(
+                                                                                    value_input,
+                                                                                )
+                                                                                .small(),
+                                                                            )
+                                                                            .into_any_element()
+                                                                    };
+
+                                                                div()
+                                                                    .h_flex()
+                                                                    .items_center()
+                                                                    .gap_1p5()
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .border_b_1()
+                                                                    .border_color(theme.border)
+                                                                    .when(!row_enabled, |el| {
+                                                                        el.opacity(0.55)
+                                                                    })
+                                                                    .child(
+                                                                        Checkbox::new(
+                                                                            ElementId::Name(
+                                                                                format!(
+                                                                                    "rest-ff-chk-{cell_id}-{row_id}"
+                                                                                )
+                                                                                .into(),
+                                                                            ),
+                                                                        )
+                                                                        .checked(row_enabled)
+                                                                        .on_click(cx.listener(
+                                                                            move |this,
+                                                                                  checked: &bool,
+                                                                                  _,
+                                                                                  cx| {
+                                                                                let updated = if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                                                                    if let Some(row) = st.active_tab_mut().and_then(|t| t.form_fields.iter_mut().find(|r| r.id == rid_chk)) {
+                                                                                        row.enabled = *checked;
+                                                                                    }
+                                                                                    st.sync_active_tab(cx)
+                                                                                } else {
+                                                                                    None
+                                                                                };
+                                                                                if updated.is_some() {
+                                                                                    this.persist_rest_state_to_workspace_config(cell_id);
+                                                                                }
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .w(px(150.0))
+                                                                            .min_w(px(90.0))
+                                                                            .child(
+                                                                                Input::new(
+                                                                                    key_input,
+                                                                                )
+                                                                                .small(),
+                                                                            ),
+                                                                    )
+                                                                    .when(is_multipart, |el| {
+                                                                        el.child(
+                                                                            Button::new(
+                                                                                ElementId::Name(
+                                                                                    format!(
+                                                                                        "rest-ff-type-{cell_id}-{rid_type}"
+                                                                                    )
+                                                                                    .into(),
+                                                                                ),
+                                                                            )
+                                                                            .xsmall()
+                                                                            .outline()
+                                                                            .label(if row_is_file {
+                                                                                if is_es { "Archivo" } else { "File" }
+                                                                            } else if is_es {
+                                                                                "Texto"
+                                                                            } else {
+                                                                                "Text"
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, window, cx| {
+                                                                                    let updated = if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                                                                        if let Some(row) = st.active_tab_mut().and_then(|t| t.form_fields.iter_mut().find(|r| r.id == rid_type)) {
+                                                                                            row.is_file = !row.is_file;
+                                                                                            let vi = row.value_input.clone();
+                                                                                            vi.update(cx, |s, cx| {
+                                                                                                s.set_value(String::new(), window, cx);
+                                                                                            });
+                                                                                        }
+                                                                                        st.sync_active_tab(cx)
+                                                                                    } else {
+                                                                                        None
+                                                                                    };
+                                                                                    if updated.is_some() {
+                                                                                        this.persist_rest_state_to_workspace_config(cell_id);
+                                                                                    }
+                                                                                    cx.notify();
+                                                                                },
+                                                                            )),
+                                                                        )
+                                                                    })
+                                                                    .child(value_cell)
+                                                                    .child(
+                                                                        div()
+                                                                            .id(ElementId::Name(
+                                                                                format!(
+                                                                                    "rest-ff-del-{cell_id}-{row_id}"
+                                                                                )
+                                                                                .into(),
+                                                                            ))
+                                                                            .px_1()
+                                                                            .text_xs()
+                                                                            .text_color(
+                                                                                theme.muted_foreground,
+                                                                            )
+                                                                            .hover(move |s| {
+                                                                                s.text_color(
+                                                                                    hover_danger_col,
+                                                                                )
+                                                                            })
+                                                                            .cursor_pointer()
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    let updated = if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                                                                        if let Some(tab) = st.active_tab_mut() {
+                                                                                            tab.remove_form_field_row(&rid_del);
+                                                                                        }
+                                                                                        st.sync_active_tab(cx)
+                                                                                    } else {
+                                                                                        None
+                                                                                    };
+                                                                                    if updated.is_some() {
+                                                                                        this.persist_rest_state_to_workspace_config(cell_id);
+                                                                                    }
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ))
+                                                                            .child("×"),
+                                                                    )
+                                                                    .into_any_element()
+                                                            },
+                                                        )
+                                                        .collect()
+                                                };
+
+                                            div()
+                                                .v_flex()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .child(
+                                                    div()
+                                                        .h_flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .border_b_1()
+                                                        .border_color(theme.border)
+                                                        .bg(hover_bg_sec)
+                                                        .child(div().w(px(18.0)).flex_shrink_0())
+                                                        .child(
+                                                            div()
+                                                                .w(px(150.0))
+                                                                .min_w(px(90.0))
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(if is_es {
+                                                                    "Campo"
+                                                                } else {
+                                                                    "Field"
+                                                                }),
+                                                        )
+                                                        .when(is_multipart, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .w(px(58.0))
+                                                                    .text_xs()
+                                                                    .font_semibold()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .child(if is_es {
+                                                                        "Tipo"
+                                                                    } else {
+                                                                        "Type"
+                                                                    }),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(if is_multipart {
+                                                                    if is_es {
+                                                                        "Valor / Archivo"
+                                                                    } else {
+                                                                        "Value / File"
+                                                                    }
+                                                                } else if is_es {
+                                                                    "Valor"
+                                                                } else {
+                                                                    "Value"
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(ElementId::Name(
+                                                                    format!("rest-ff-add-{cell_id}")
+                                                                        .into(),
+                                                                ))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .w(px(20.0))
+                                                                .h(px(20.0))
+                                                                .rounded(px(4.0))
+                                                                .text_color(theme.foreground)
+                                                                .hover(move |s| {
+                                                                    s.bg(hover_bg_main)
+                                                                })
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        if let Some(tab) = this
+                                                                            .rest_clients
+                                                                            .get_mut(&cell_id)
+                                                                            .and_then(|st| {
+                                                                                st.active_tab_mut()
+                                                                            })
+                                                                        {
+                                                                            tab.add_form_field_row(
+                                                                                false, window, cx,
+                                                                            );
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    Icon::new(IconName::Plus)
+                                                                        .size(px(13.0)),
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(ElementId::Name(
+                                                            format!("rest-ff-scroll-{cell_id}")
+                                                                .into(),
+                                                        ))
+                                                        .v_flex()
+                                                        .flex_1()
+                                                        .min_h_0()
+                                                        .overflow_y_scroll()
+                                                        .children(rows_el),
+                                                )
+                                                .into_any_element()
+                                        }
+                                        RestBodyKind::Binary => {
+                                            let has_file = binary_file_path
+                                                .as_deref()
+                                                .is_some_and(|p| !p.trim().is_empty());
+                                            let file_text = binary_file_path
+                                                .clone()
+                                                .filter(|p| !p.trim().is_empty())
+                                                .unwrap_or_else(|| {
+                                                    if is_es {
+                                                        "Ningún archivo seleccionado".into()
+                                                    } else {
+                                                        "No file selected".into()
+                                                    }
+                                                });
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .p_3()
+                                                .child(
+                                                    Button::new(ElementId::Name(
+                                                        format!("rest-bin-pick-{cell_id}").into(),
+                                                    ))
+                                                    .small()
+                                                    .outline()
+                                                    .label(if is_es {
+                                                        "Elegir archivo..."
+                                                    } else {
+                                                        "Choose file..."
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |_, _, window, cx| {
+                                                            let rx = cx.prompt_for_paths(
+                                                                PathPromptOptions {
+                                                                    files: true,
+                                                                    directories: false,
+                                                                    multiple: false,
+                                                                    prompt: Some(
+                                                                        "Select file".into(),
+                                                                    ),
+                                                                },
+                                                            );
+                                                            cx.spawn_in(
+                                                                window,
+                                                                async move |view, cx| {
+                                                                    if let Ok(Ok(Some(paths))) =
+                                                                        rx.await
+                                                                        && let Some(path) = paths
+                                                                            .into_iter()
+                                                                            .next()
+                                                                    {
+                                                                        let path_str = path
+                                                                            .to_string_lossy()
+                                                                            .into_owned();
+                                                                        let _ = view.update_in(
+                                                                            cx,
+                                                                            |this, _, cx| {
+                                                                                let updated = if let Some(st) = this.rest_clients.get_mut(&cell_id) {
+                                                                                    if let Some(tab) = st.active_tab_mut() {
+                                                                                        tab.binary_file_path = Some(path_str);
+                                                                                    }
+                                                                                    st.sync_active_tab(cx)
+                                                                                } else {
+                                                                                    None
+                                                                                };
+                                                                                if updated.is_some() {
+                                                                                    this.persist_rest_state_to_workspace_config(cell_id);
+                                                                                }
+                                                                                cx.notify();
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                },
+                                                            )
+                                                            .detach();
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .text_color(if has_file {
+                                                            theme.foreground
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
+                                                        .truncate()
+                                                        .child(file_text),
+                                                )
+                                                .when(has_file, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id(ElementId::Name(
+                                                                format!("rest-bin-clr-{cell_id}")
+                                                                    .into(),
+                                                            ))
+                                                            .px_1()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .hover(move |s| {
+                                                                s.text_color(hover_danger_col)
+                                                            })
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let updated = if let Some(st) =
+                                                                        this.rest_clients
+                                                                            .get_mut(&cell_id)
+                                                                    {
+                                                                        if let Some(tab) =
+                                                                            st.active_tab_mut()
+                                                                        {
+                                                                            tab.binary_file_path =
+                                                                                None;
+                                                                        }
+                                                                        st.sync_active_tab(cx)
+                                                                    } else {
+                                                                        None
+                                                                    };
+                                                                    if updated.is_some() {
+                                                                        this.persist_rest_state_to_workspace_config(cell_id);
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child("×"),
+                                                    )
+                                                })
+                                                .into_any_element()
+                                        }
+                                    };
+
+                                    div()
+                                        .v_flex()
+                                        .size_full()
+                                        .min_h_0()
+                                        .child(body_subbar)
+                                        .child(body_content)
+                                        .into_any_element()
+                                }
+                                RestRequestTab::Headers => {
+                                    let hover_row_bg = theme.secondary;
+                                    let hover_fg = theme.foreground;
+                                    let hover_danger = theme.danger;
+                                    let hover_add_hdr_bg = theme.background;
+                                    let rows_elements: Vec<AnyElement> = if header_rows.is_empty() {
+                                        vec![
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("rest-hdr-empty-{cell_id}").into(),
+                                                ))
+                                                .px_2()
+                                                .py_2()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .hover(move |s| s.text_color(hover_fg))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    if let Some(tab) = this
+                                                        .rest_clients
+                                                        .get_mut(&cell_id)
+                                                        .and_then(|st| st.active_tab_mut())
+                                                    {
+                                                        tab.add_header_row(window, cx);
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(if is_es {
+                                                    "+ Agregar header"
+                                                } else {
+                                                    "+ Add Header"
+                                                })
+                                                .into_any_element(),
+                                        ]
+                                    } else {
+                                        header_rows
+                                            .iter()
+                                            .map(|(row_id, enabled, key_input, value_input)| {
+                                                let row_id_toggle = row_id.clone();
+                                                let row_id_preset = row_id.clone();
+                                                let row_id_del = row_id.clone();
+                                                let row_enabled = *enabled;
+
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .border_b_1()
+                                                    .border_color(theme.border)
+                                                    .when(!row_enabled, |el| el.opacity(0.55))
+                                                    .child(
+                                                        Checkbox::new(ElementId::Name(
+                                                            format!(
+                                                                "rest-hdr-chk-{cell_id}-{row_id}"
+                                                            )
+                                                            .into(),
+                                                        ))
+                                                        .checked(row_enabled)
+                                                        .on_click(cx.listener(
+                                                            move |this, checked: &bool, _, cx| {
+                                                                let updated = if let Some(st) = this
+                                                                    .rest_clients
+                                                                    .get_mut(&cell_id)
+                                                                {
+                                                                    if let Some(row) = st
+                                                                        .active_tab_mut()
+                                                                        .and_then(|t| {
+                                                                            t.headers
+                                                                                .iter_mut()
+                                                                                .find(|r| {
+                                                                                    r.id == row_id_toggle
+                                                                                })
+                                                                        })
+                                                                    {
+                                                                        row.enabled = *checked;
+                                                                    }
+                                                                    st.sync_active_tab(cx)
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                if updated.is_some() {
+                                                                    this.persist_rest_state_to_workspace_config(
+                                                                        cell_id,
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h_flex()
+                                                            .items_center()
+                                                            .gap_0p5()
+                                                            .w(px(180.0))
+                                                            .min_w(px(120.0))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .child(
+                                                                        Input::new(key_input)
+                                                                            .small(),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(ElementId::Name(
+                                                                        format!(
+                                                                            "rest-hdr-pick-{cell_id}-{row_id}"
+                                                                        )
+                                                                        .into(),
+                                                                    ))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .w(px(18.0))
+                                                                    .h(px(22.0))
+                                                                    .rounded(px(3.0))
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .hover(move |s| {
+                                                                        s.bg(hover_row_bg)
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(
+                                                                            move |this,
+                                                                                  event: &MouseDownEvent,
+                                                                                  _,
+                                                                                  cx| {
+                                                                                cx.stop_propagation();
+                                                                                this.rest_add_menu =
+                                                                                    None;
+                                                                                this.rest_method_menu =
+                                                                                    None;
+                                                                                this.rest_header_preset_menu =
+                                                                                    Some(
+                                                                                        RestHeaderPresetMenu {
+                                                                                            cell_id,
+                                                                                            row_id: row_id_preset.clone(),
+                                                                                            position: event.position,
+                                                                                        },
+                                                                                    );
+                                                                                cx.notify();
+                                                                            },
+                                                                        ),
+                                                                    )
+                                                                    .child("▾"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div().flex_1().min_w_0().child(
+                                                            Input::new(value_input).small(),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(ElementId::Name(
+                                                                format!(
+                                                                    "rest-hdr-del-{cell_id}-{row_id}"
+                                                                )
+                                                                .into(),
+                                                            ))
+                                                            .px_1()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .hover(move |s| {
+                                                                s.text_color(hover_danger)
+                                                            })
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let updated =
+                                                                        if let Some(st) = this
+                                                                            .rest_clients
+                                                                            .get_mut(&cell_id)
+                                                                        {
+                                                                            if let Some(tab) =
+                                                                                st.active_tab_mut()
+                                                                            {
+                                                                                tab.remove_header_row(
+                                                                                    &row_id_del,
+                                                                                );
+                                                                            }
+                                                                            st.sync_active_tab(cx)
+                                                                        } else {
+                                                                            None
+                                                                        };
+                                                                    if updated.is_some() {
+                                                                        this.persist_rest_state_to_workspace_config(
+                                                                            cell_id,
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child("×"),
+                                                    )
+                                                    .into_any_element()
+                                            })
+                                            .collect()
+                                    };
+
+                                    div()
+                                        .v_flex()
+                                        .size_full()
+                                        .min_h_0()
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .px_2()
+                                                .py_1()
+                                                .border_b_1()
+                                                .border_color(theme.border)
+                                                .bg(theme.secondary)
+                                                .child(div().w(px(18.0)).flex_shrink_0())
+                                                .child(
+                                                    div()
+                                                        .w(px(180.0))
+                                                        .min_w(px(120.0))
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Header Name"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Header Value"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(ElementId::Name(
+                                                            format!("rest-hdr-add-{cell_id}")
+                                                                .into(),
+                                                        ))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .w(px(20.0))
+                                                        .h(px(20.0))
+                                                        .rounded(px(4.0))
+                                                        .text_color(theme.foreground)
+                                                        .hover(move |s| s.bg(hover_add_hdr_bg))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                if let Some(tab) = this
+                                                                    .rest_clients
+                                                                    .get_mut(&cell_id)
+                                                                    .and_then(|st| {
+                                                                        st.active_tab_mut()
+                                                                    })
+                                                                {
+                                                                    tab.add_header_row(window, cx);
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(Icon::new(IconName::Plus).size(px(13.0))),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("rest-hdr-scroll-{cell_id}").into(),
+                                                ))
+                                                .v_flex()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .overflow_y_scroll()
+                                                .children(rows_elements),
+                                        )
+                                        .into_any_element()
+                                }
+                            }),
+                    );
+
+                let (status_badge, status_color) = match &last_response {
+                    None => ("Ready".to_string(), theme.muted_foreground),
+                    Some(Err(_)) => ("ERROR".to_string(), theme.danger),
+                    Some(Ok(resp)) => {
+                        let badge = format!(
+                            "{} {} · {} ms · {} B",
+                            resp.status, resp.status_text, resp.elapsed_ms, resp.size_bytes
+                        );
+                        let color = if resp.status < 300 {
+                            Hsla::from(rgb(0x22c55e))
+                        } else if resp.status < 500 {
+                            theme.warning
+                        } else {
+                            theme.danger
+                        };
+                        (badge, color)
+                    }
+                };
+                let response_editor_copy = response_editor.clone();
+
+                let response_panel = div()
                     .v_flex()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .p_2()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .px_2()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .bg(theme.secondary)
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(ElementId::Name(
+                                            format!("rest-resp-body-{cell_id}").into(),
+                                        ))
+                                        .xsmall()
+                                        .label("Response Body")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(tab) = this
+                                                .rest_clients
+                                                .get_mut(&cell_id)
+                                                .and_then(|st| st.current_session_mut())
+                                            {
+                                                tab.response_tab = RestResponseTab::Body;
+                                            }
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        Button::new(ElementId::Name(
+                                            format!("rest-resp-hdr-{cell_id}").into(),
+                                        ))
+                                        .xsmall()
+                                        .label("Response Headers")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(tab) = this
+                                                .rest_clients
+                                                .get_mut(&cell_id)
+                                                .and_then(|st| st.current_session_mut())
+                                            {
+                                                tab.response_tab = RestResponseTab::Headers;
+                                            }
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new(ElementId::Name(
+                                            format!("rest-resp-copy-{cell_id}").into(),
+                                        ))
+                                        .xsmall()
+                                        .outline()
+                                        .label(if is_es { "Copiar" } else { "Copy" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let text = response_editor_copy
+                                                .read(cx)
+                                                .value()
+                                                .to_string();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                            this.status_message = if is_es {
+                                                "Respuesta copiada al portapapeles".into()
+                                            } else {
+                                                "Response copied to clipboard".into()
+                                            };
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(status_color)
+                                            .child(status_badge),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .p_1()
+                            .bg(theme.background)
+                            .child(Editor::new(&response_editor).h_full().bordered(false)),
+                    );
+
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .when(sidebar_mode == RestSidebarMode::Requests, |el| {
+                        el.child(rest_tabs_bar)
+                    })
+                    .child(top_bar)
+                    .child(req_editor_panel)
+                    .child(response_panel)
+                    .into_any_element()
+            }
+        };
+
+        let right_column: AnyElement = if sidebar_mode == RestSidebarMode::Variables {
+            let selected_store = selected_variable_store_id
+                .as_deref()
+                .and_then(|sid| variable_stores_snapshot.iter().find(|(id, _, _, _)| id == sid));
+            match selected_store {
+                None => div()
+                    .v_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .items_center()
+                    .justify_center()
                     .bg(theme.background)
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme.foreground)
-                            .child(response_body_text),
-                    ),
-            );
+                            .text_color(theme.muted_foreground)
+                            .child(if is_es {
+                                "Selecciona o crea un almacén de variables con (+)"
+                            } else {
+                                "Select or create a variable store with (+)"
+                            }),
+                    )
+                    .into_any_element(),
+                Some((store_id, store_name, _, var_rows)) => {
+                    let sid_add = store_id.clone();
+                    let sid_empty = store_id.clone();
+                    let hover_bg_main = theme.background;
+                    let var_row_els: Vec<AnyElement> = if var_rows.is_empty() {
+                        vec![
+                            div()
+                                .id(ElementId::Name(
+                                    format!("rest-var-empty-{cell_id}-{sid_empty}").into(),
+                                ))
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .hover(move |s| s.text_color(hover_fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(store) = this
+                                        .rest_clients
+                                        .get_mut(&cell_id)
+                                        .and_then(|st| {
+                                            st.variable_stores
+                                                .iter_mut()
+                                                .find(|s| s.id == sid_empty)
+                                        })
+                                    {
+                                        store.add_variable_row(window, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if is_es {
+                                    "+ Agregar variable"
+                                } else {
+                                    "+ Add variable"
+                                })
+                                .into_any_element(),
+                        ]
+                    } else {
+                        var_rows
+                            .iter()
+                            .map(|(vid, enabled, key_input, value_input)| {
+                                let sid_chk = store_id.clone();
+                                let sid_del = store_id.clone();
+                                let vid_chk = vid.clone();
+                                let vid_del = vid.clone();
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_1()
+                                    .border_b_1()
+                                    .border_color(theme.border)
+                                    .when(!*enabled, |el| el.opacity(0.55))
+                                    .child(
+                                        Checkbox::new(ElementId::Name(
+                                            format!("rest-var-chk-{cell_id}-{vid}").into(),
+                                        ))
+                                        .checked(*enabled)
+                                        .on_click(cx.listener(
+                                            move |this, checked: &bool, _, cx| {
+                                                if let Some(row) = this
+                                                    .rest_clients
+                                                    .get_mut(&cell_id)
+                                                    .and_then(|st| {
+                                                        st.variable_stores
+                                                            .iter_mut()
+                                                            .find(|s| s.id == sid_chk)
+                                                    })
+                                                    .and_then(|s| {
+                                                        s.variables
+                                                            .iter_mut()
+                                                            .find(|r| r.id == vid_chk)
+                                                    })
+                                                {
+                                                    row.enabled = *checked;
+                                                }
+                                                this.persist_rest_variable_store(
+                                                    cell_id, &sid_chk, cx,
+                                                );
+                                                cx.notify();
+                                            },
+                                        )),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(200.0))
+                                            .min_w(px(120.0))
+                                            .child(Input::new(key_input).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(value_input).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("rest-var-del-{cell_id}-{vid}").into(),
+                                            ))
+                                            .px_1()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .hover(move |s| s.text_color(hover_danger))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(store) = this
+                                                    .rest_clients
+                                                    .get_mut(&cell_id)
+                                                    .and_then(|st| {
+                                                        st.variable_stores
+                                                            .iter_mut()
+                                                            .find(|s| s.id == sid_del)
+                                                    })
+                                                {
+                                                    store.remove_variable_row(&vid_del);
+                                                }
+                                                this.persist_rest_variable_store(
+                                                    cell_id, &sid_del, cx,
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect()
+                    };
+
+                    div()
+                        .v_flex()
+                        .flex_1()
+                        .h_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .bg(theme.background)
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .bg(theme.secondary)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .child(store_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("{key}"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .bg(theme.secondary)
+                                .child(div().w(px(18.0)).flex_shrink_0())
+                                .child(
+                                    div()
+                                        .w(px(200.0))
+                                        .min_w(px(120.0))
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.muted_foreground)
+                                        .child(if is_es { "Clave" } else { "Key" }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.muted_foreground)
+                                        .child(if is_es { "Valor" } else { "Value" }),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("rest-var-add-{cell_id}").into(),
+                                        ))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(4.0))
+                                        .text_color(theme.foreground)
+                                        .hover(move |s| s.bg(hover_bg_main))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(store) = this
+                                                .rest_clients
+                                                .get_mut(&cell_id)
+                                                .and_then(|st| {
+                                                    st.variable_stores
+                                                        .iter_mut()
+                                                        .find(|s| s.id == sid_add)
+                                                })
+                                            {
+                                                store.add_variable_row(window, cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(Icon::new(IconName::Plus).size(px(13.0))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("rest-var-scroll-{cell_id}").into()))
+                                .v_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .children(var_row_els),
+                        )
+                        .into_any_element()
+                }
+            }
+        } else {
+            right_column
+        };
 
         div()
             .h_flex()
@@ -4959,18 +8354,21 @@ impl TilingGridView {
             .flex_1()
             .size_full()
             .min_h_0()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, _| {
+                this.active_cell_id = Some(cell_id);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.modifiers.secondary(cx)
+                    && !event.keystroke.modifiers.shift
+                    && !event.keystroke.modifiers.alt
+                    && event.keystroke.key.eq_ignore_ascii_case("r")
+                {
+                    cx.stop_propagation();
+                    this.send_active_rest_request(cell_id, cx);
+                }
+            }))
             .child(sidebar)
-            .child(
-                div()
-                    .v_flex()
-                    .flex_1()
-                    .h_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(top_bar)
-                    .child(req_editor_panel)
-                    .child(response_panel),
-            )
+            .child(right_column)
             .into_any_element()
     }
 
@@ -11260,6 +14658,1178 @@ impl Render for TilingGridView {
                     .into_any_element()
             });
 
+        let rest_sidebar_mode_menu_overlay: Option<AnyElement> =
+            self.rest_sidebar_mode_menu.as_ref().map(|menu| {
+                let menu_cell_id = menu.cell_id;
+                let pos = menu.position;
+                let hover_item_bg = theme.secondary;
+                let is_es = self.state.locale == Locale::Es;
+                let menu_w = 160.0_f32;
+                let menu_x = f32::from(pos.x).max(8.0);
+                let menu_y = f32::from(pos.y) + 12.0;
+                let current_mode = self
+                    .rest_clients
+                    .get(&menu_cell_id)
+                    .map(|st| st.sidebar_mode)
+                    .unwrap_or_default();
+
+                let mode_items: Vec<AnyElement> = RestSidebarMode::ALL
+                    .into_iter()
+                    .map(|mode| {
+                        let is_current = current_mode == mode;
+                        div()
+                            .id(ElementId::Name(
+                                format!("rest-mode-opt-{}", mode.label(false)).into(),
+                            ))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .text_xs()
+                            .bg(if is_current {
+                                theme.secondary
+                            } else {
+                                theme.transparent
+                            })
+                            .text_color(if is_current {
+                                theme.primary
+                            } else {
+                                theme.foreground
+                            })
+                            .hover(move |s| s.bg(hover_item_bg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.rest_sidebar_mode_menu = None;
+                                this.persist_all_rest_variable_stores(menu_cell_id, cx);
+                                if let Some(st) = this.rest_clients.get_mut(&menu_cell_id) {
+                                    st.sidebar_mode = mode;
+                                }
+                                cx.notify();
+                            }))
+                            .child(mode.label(is_es))
+                            .into_any_element()
+                    })
+                    .collect();
+
+                div()
+                    .id("rest-sidebar-mode-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_sidebar_mode_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_sidebar_mode_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("rest-sidebar-mode-menu")
+                            .occlude()
+                            .v_flex()
+                            .absolute()
+                            .left(px(menu_x))
+                            .top(px(menu_y))
+                            .w(px(menu_w))
+                            .p_1()
+                            .gap_0p5()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_md()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .children(mode_items),
+                    )
+                    .into_any_element()
+            });
+
+        let rest_import_menu_overlay: Option<AnyElement> =
+            self.rest_import_menu.as_ref().map(|menu| {
+                let menu_cell_id = menu.cell_id;
+                let pos = menu.position;
+                let hover_item_bg = theme.secondary;
+                let menu_w = 180.0_f32;
+                let menu_x = (f32::from(pos.x) - menu_w + 16.0).max(8.0);
+                let menu_y = f32::from(pos.y) + 12.0;
+
+                div()
+                    .id("rest-import-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_import_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_import_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("rest-import-menu")
+                            .occlude()
+                            .v_flex()
+                            .absolute()
+                            .left(px(menu_x))
+                            .top(px(menu_y))
+                            .w(px(menu_w))
+                            .p_1()
+                            .gap_0p5()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_md()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .id("rest-import-openapi")
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.rest_import_menu = None;
+                                        let url_input = cx.new(|cx| {
+                                            InputState::new(window, cx)
+                                                .placeholder("openapi.json")
+                                        });
+                                        let fh = url_input.read(cx).focus_handle(cx);
+                                        this.rest_openapi_import_modal =
+                                            Some(RestOpenApiImportModal {
+                                                cell_id: menu_cell_id,
+                                                url_input,
+                                                sync: false,
+                                                loading: false,
+                                                error: None,
+                                            });
+                                        window.focus(&fh, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_IMPORT)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme.foreground),
+                                    )
+                                    .child("From OpenAPI"),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let rest_openapi_import_modal_overlay: Option<AnyElement> =
+            self.rest_openapi_import_modal.as_ref().map(|modal| {
+                let modal_cell_id = modal.cell_id;
+                let url_input = modal.url_input.clone();
+                let url_input_submit = url_input.clone();
+                let sync_enabled = modal.sync;
+                let loading = modal.loading;
+                let err_msg = modal.error.clone();
+                let is_es = self.state.locale == Locale::Es;
+                let title = if is_es {
+                    "Importar desde OpenAPI"
+                } else {
+                    "Import from OpenAPI"
+                };
+                let subtitle = if is_es {
+                    "Ingresa la URL del JSON OpenAPI/Swagger:"
+                } else {
+                    "Enter the OpenAPI/Swagger JSON URL:"
+                };
+                let lbl_cancel = if is_es { "Cancelar" } else { "Cancel" };
+                let lbl_import = if loading {
+                    if is_es { "Importando..." } else { "Importing..." }
+                } else if is_es {
+                    "Importar"
+                } else {
+                    "Import"
+                };
+
+                div()
+                    .id("rest-openapi-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this
+                                .rest_openapi_import_modal
+                                .as_ref()
+                                .is_some_and(|m| !m.loading)
+                            {
+                                this.rest_openapi_import_modal = None;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("rest-openapi-modal")
+                            .occlude()
+                            .v_flex()
+                            .w(px(440.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(subtitle),
+                            )
+                            .child(Input::new(&url_input).small())
+                            .child(
+                                Checkbox::new("rest-openapi-sync")
+                                    .checked(sync_enabled)
+                                    .label(if is_es {
+                                        "Sincronizar al abrir el cliente REST"
+                                    } else {
+                                        "Sync when opening REST Client"
+                                    })
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        if let Some(m) = this.rest_openapi_import_modal.as_mut() {
+                                            m.sync = *checked;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .when_some(err_msg, |el, err| {
+                                el.child(div().text_xs().text_color(theme.danger).child(err))
+                            })
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("rest-openapi-cancel")
+                                            .small()
+                                            .outline()
+                                            .label(lbl_cancel)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.rest_openapi_import_modal = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("rest-openapi-submit")
+                                            .small()
+                                            .primary()
+                                            .label(lbl_import)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if this
+                                                    .rest_openapi_import_modal
+                                                    .as_ref()
+                                                    .is_some_and(|m| m.loading)
+                                                {
+                                                    return;
+                                                }
+                                                let url = url_input_submit
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if url.is_empty() {
+                                                    if let Some(m) =
+                                                        this.rest_openapi_import_modal.as_mut()
+                                                    {
+                                                        m.error = Some(if is_es {
+                                                            "Ingresa una URL válida.".into()
+                                                        } else {
+                                                            "Enter a valid URL.".into()
+                                                        });
+                                                    }
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                if let Some(m) =
+                                                    this.rest_openapi_import_modal.as_mut()
+                                                {
+                                                    m.loading = true;
+                                                    m.error = None;
+                                                }
+                                                let (tx, rx) =
+                                                    tokio::sync::oneshot::channel();
+                                                this.state.runtime.spawn(async move {
+                                                    let res = import_openapi_from_url(
+                                                        &url,
+                                                        sync_enabled,
+                                                    )
+                                                    .await
+                                                    .map_err(|e| e.to_string());
+                                                    let _ = tx.send(res);
+                                                });
+                                                cx.spawn_in(window, async move |view, cx| {
+                                                    if let Ok(res) = rx.await {
+                                                        let _ = view.update_in(
+                                                            cx,
+                                                            |this, _, cx| {
+                                                                match res {
+                                                                    Ok(imported) => {
+                                                                        let req_count = imported
+                                                                            .requests
+                                                                            .len();
+                                                                        if let Some(st) = this
+                                                                            .rest_clients
+                                                                            .get_mut(&modal_cell_id)
+                                                                        {
+                                                                            st.expanded_groups
+                                                                                .insert(
+                                                                                    imported
+                                                                                        .root_group_id
+                                                                                        .clone(),
+                                                                                );
+                                                                            st.groups.extend(
+                                                                                imported.groups,
+                                                                            );
+                                                                            st.requests.extend(
+                                                                                imported.requests,
+                                                                            );
+                                                                        }
+                                                                        this.persist_rest_state_to_workspace_config(modal_cell_id);
+                                                                        this.persist_rest_expanded_groups(modal_cell_id);
+                                                                        this.rest_openapi_import_modal = None;
+                                                                        this.status_message = if is_es {
+                                                                            format!("Importadas {req_count} consultas desde OpenAPI")
+                                                                        } else {
+                                                                            format!("Imported {req_count} requests from OpenAPI")
+                                                                        };
+                                                                    }
+                                                                    Err(err) => {
+                                                                        if let Some(m) = this
+                                                                            .rest_openapi_import_modal
+                                                                            .as_mut()
+                                                                        {
+                                                                            m.loading = false;
+                                                                            m.error = Some(err);
+                                                                        }
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        );
+                                                    }
+                                                })
+                                                .detach();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let rest_body_kind_menu_overlay: Option<AnyElement> =
+            self.rest_body_kind_menu.as_ref().map(|menu| {
+                let menu_cell_id = menu.cell_id;
+                let pos = menu.position;
+                let hover_item_bg = theme.secondary;
+                let is_es = self.state.locale == Locale::Es;
+                let menu_w = 185.0_f32;
+                let menu_x = f32::from(pos.x).max(8.0);
+                let menu_y = f32::from(pos.y) + 12.0;
+                let active_kind = self
+                    .rest_clients
+                    .get(&menu_cell_id)
+                    .and_then(|st| st.current_session())
+                    .map(|t| t.body_kind);
+
+                let kind_items: Vec<AnyElement> = RestBodyKind::ALL
+                    .into_iter()
+                    .map(|kind| {
+                        let is_current = active_kind == Some(kind);
+                        div()
+                            .id(ElementId::Name(
+                                format!("rest-body-kind-opt-{}", kind.as_str()).into(),
+                            ))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .text_xs()
+                            .bg(if is_current {
+                                theme.secondary
+                            } else {
+                                theme.transparent
+                            })
+                            .text_color(if is_current {
+                                theme.primary
+                            } else {
+                                theme.foreground
+                            })
+                            .hover(move |s| s.bg(hover_item_bg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.rest_body_kind_menu = None;
+                                let updated =
+                                    if let Some(st) = this.rest_clients.get_mut(&menu_cell_id) {
+                                        if let Some(tab) = st.current_session_mut() {
+                                            tab.set_body_kind(kind, window, cx);
+                                        }
+                                        st.sync_active_tab(cx)
+                                    } else {
+                                        None
+                                    };
+                                if updated.is_some() {
+                                    this.persist_rest_state_to_workspace_config(menu_cell_id);
+                                }
+                                cx.notify();
+                            }))
+                            .child(kind.label(is_es))
+                            .into_any_element()
+                    })
+                    .collect();
+
+                div()
+                    .id("rest-body-kind-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_body_kind_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_body_kind_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("rest-body-kind-menu")
+                            .occlude()
+                            .v_flex()
+                            .absolute()
+                            .left(px(menu_x))
+                            .top(px(menu_y))
+                            .w(px(menu_w))
+                            .p_1()
+                            .gap_0p5()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_md()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .children(kind_items),
+                    )
+                    .into_any_element()
+            });
+
+        let rest_delete_confirm_overlay: Option<AnyElement> =
+            self.rest_delete_confirm.as_ref().map(|confirm| {
+                let cell_id = confirm.cell_id;
+                let target = confirm.target.clone();
+                let item_name = confirm.name.clone();
+                let is_es = self.state.locale == Locale::Es;
+                let (title, prompt_text) = match (&target, is_es) {
+                    (RestEditTarget::Group(_), true) => (
+                        "Eliminar grupo",
+                        format!("¿Deseas eliminar el grupo \"{item_name}\" y sus consultas?"),
+                    ),
+                    (RestEditTarget::Group(_), false) => (
+                        "Delete Group",
+                        format!("Are you sure you want to delete group \"{item_name}\" and its requests?"),
+                    ),
+                    (RestEditTarget::Request(_), true) => (
+                        "Eliminar consulta",
+                        format!("¿Deseas eliminar \"{item_name}\"?"),
+                    ),
+                    (RestEditTarget::Request(_), false) => (
+                        "Delete Request",
+                        format!("Are you sure you want to delete \"{item_name}\"?"),
+                    ),
+                    (RestEditTarget::VariableStore(_), true) => (
+                        "Eliminar almacén",
+                        format!("¿Deseas eliminar el almacén \"{item_name}\" y sus variables?"),
+                    ),
+                    (RestEditTarget::VariableStore(_), false) => (
+                        "Delete Store",
+                        format!("Are you sure you want to delete store \"{item_name}\" and its variables?"),
+                    ),
+                };
+                let lbl_no = "No";
+                let lbl_yes = if is_es { "Sí" } else { "Yes" };
+
+                div()
+                    .id("rest-delete-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_delete_confirm = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_delete_confirm = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("rest-delete-modal")
+                            .occlude()
+                            .v_flex()
+                            .w(px(380.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(prompt_text),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("rest-delete-no")
+                                            .small()
+                                            .outline()
+                                            .label(lbl_no)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.rest_delete_confirm = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("rest-delete-yes")
+                                            .small()
+                                            .danger()
+                                            .label(lbl_yes)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.rest_delete_confirm = None;
+                                                match &target {
+                                                    RestEditTarget::Request(req_id) => {
+                                                        if let Some(st) =
+                                                            this.rest_clients.get_mut(&cell_id)
+                                                        {
+                                                            st.requests.retain(|r| r.id != *req_id);
+                                                            st.remove_request_tabs(&[req_id.clone()]);
+                                                            if st.selected_tree_item.as_ref()
+                                                                == Some(&RestEditTarget::Request(
+                                                                    req_id.clone(),
+                                                                ))
+                                                            {
+                                                                st.selected_tree_item = None;
+                                                            }
+                                                        }
+                                                        this.status_message = if is_es {
+                                                            "Consulta REST eliminada".into()
+                                                        } else {
+                                                            "REST request deleted".into()
+                                                        };
+                                                    }
+                                                    RestEditTarget::Group(grp_id) => {
+                                                        if let Some(st) =
+                                                            this.rest_clients.get_mut(&cell_id)
+                                                        {
+                                                            let mut to_remove: HashSet<String> =
+                                                                HashSet::new();
+                                                            to_remove.insert(grp_id.clone());
+                                                            let mut changed = true;
+                                                            while changed {
+                                                                changed = false;
+                                                                for g in &st.groups {
+                                                                    if let Some(ref pid) = g.parent_id
+                                                                        && to_remove.contains(pid)
+                                                                        && to_remove
+                                                                            .insert(g.id.clone())
+                                                                    {
+                                                                        changed = true;
+                                                                    }
+                                                                }
+                                                            }
+                                                            let removed_ids: Vec<String> = st
+                                                                .requests
+                                                                .iter()
+                                                                .filter(|r| {
+                                                                    r.group_id.as_deref().is_some_and(
+                                                                        |gid| {
+                                                                            to_remove.contains(gid)
+                                                                        },
+                                                                    )
+                                                                })
+                                                                .map(|r| r.id.clone())
+                                                                .collect();
+                                                            st.groups.retain(|g| {
+                                                                !to_remove.contains(&g.id)
+                                                            });
+                                                            for rid in &to_remove {
+                                                                st.expanded_groups.remove(rid);
+                                                            }
+                                                            st.requests.retain(|r| {
+                                                                !r.group_id.as_deref().is_some_and(
+                                                                    |gid| to_remove.contains(gid),
+                                                                )
+                                                            });
+                                                            st.remove_request_tabs(&removed_ids);
+                                                            if st
+                                                                .selected_group_id
+                                                                .as_deref()
+                                                                .is_some_and(|gid| {
+                                                                    to_remove.contains(gid)
+                                                                })
+                                                            {
+                                                                st.selected_group_id = None;
+                                                            }
+                                                            let clear_sel =
+                                                                match st.selected_tree_item.as_ref()
+                                                                {
+                                                                    Some(RestEditTarget::Group(
+                                                                        id,
+                                                                    )) => to_remove.contains(id),
+                                                                    Some(
+                                                                        RestEditTarget::Request(id),
+                                                                    ) => removed_ids
+                                                                        .iter()
+                                                                        .any(|rid| rid == id),
+                                                                    Some(
+                                                                        RestEditTarget::VariableStore(_),
+                                                                    )
+                                                                    | None => false,
+                                                                };
+                                                            if clear_sel {
+                                                                st.selected_tree_item = None;
+                                                            }
+                                                        }
+                                                        this.status_message = if is_es {
+                                                            "Grupo REST eliminado".into()
+                                                        } else {
+                                                            "REST group deleted".into()
+                                                        };
+                                                        this.persist_rest_expanded_groups(cell_id);
+                                                    }
+                                                    RestEditTarget::VariableStore(store_id) => {
+                                                        let del_id = store_id.clone();
+                                                        let storage = this.state.storage.clone();
+                                                        this.state.runtime.spawn(async move {
+                                                            let _ = storage
+                                                                .delete_rest_variable_store(&del_id)
+                                                                .await;
+                                                        });
+                                                        if let Some(st) =
+                                                            this.rest_clients.get_mut(&cell_id)
+                                                        {
+                                                            st.variable_stores
+                                                                .retain(|s| s.id != *store_id);
+                                                            if st
+                                                                .selected_variable_store_id
+                                                                .as_deref()
+                                                                == Some(store_id.as_str())
+                                                            {
+                                                                st.selected_variable_store_id = st
+                                                                    .variable_stores
+                                                                    .first()
+                                                                    .map(|s| s.id.clone());
+                                                            }
+                                                        }
+                                                        this.status_message = if is_es {
+                                                            "Almacén de variables eliminado".into()
+                                                        } else {
+                                                            "Variable store deleted".into()
+                                                        };
+                                                    }
+                                                }
+                                                this.persist_rest_state_to_workspace_config(
+                                                    cell_id,
+                                                );
+                                                this.persist_rest_open_tabs(cell_id);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+        let rest_header_preset_menu_overlay: Option<AnyElement> =
+            self.rest_header_preset_menu.as_ref().map(|menu| {
+                let menu_cell_id = menu.cell_id;
+                let menu_row_id = menu.row_id.clone();
+                let pos = menu.position;
+                let hover_item_bg = theme.secondary;
+                let menu_w = 200.0_f32;
+                let menu_x = (f32::from(pos.x) - menu_w + 16.0).max(8.0);
+                let menu_y = f32::from(pos.y) + 12.0;
+
+                let preset_items: Vec<AnyElement> = COMMON_HTTP_HEADERS
+                    .iter()
+                    .map(|header_name| {
+                        let name_str = (*header_name).to_string();
+                        let row_id_click = menu_row_id.clone();
+                        div()
+                            .id(ElementId::Name(
+                                format!("rest-hdr-preset-{header_name}").into(),
+                            ))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .hover(move |s| s.bg(hover_item_bg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.rest_header_preset_menu = None;
+                                let updated =
+                                    if let Some(st) = this.rest_clients.get_mut(&menu_cell_id) {
+                                        if let Some(row) = st
+                                            .current_session()
+                                            .and_then(|t| {
+                                                t.headers.iter().find(|r| r.id == row_id_click)
+                                            })
+                                        {
+                                            let key_input = row.key_input.clone();
+                                            let val = name_str.clone();
+                                            key_input.update(cx, |input_st, cx| {
+                                                input_st.set_value(val, window, cx);
+                                            });
+                                        }
+                                        st.sync_active_tab(cx)
+                                    } else {
+                                        None
+                                    };
+                                if updated.is_some() {
+                                    this.persist_rest_state_to_workspace_config(menu_cell_id);
+                                }
+                                cx.notify();
+                            }))
+                            .child(*header_name)
+                            .into_any_element()
+                    })
+                    .collect();
+
+                div()
+                    .id("rest-hdr-preset-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_header_preset_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_header_preset_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("rest-hdr-preset-menu")
+                            .occlude()
+                            .v_flex()
+                            .absolute()
+                            .left(px(menu_x))
+                            .top(px(menu_y))
+                            .w(px(menu_w))
+                            .max_h(px(260.0))
+                            .overflow_y_scroll()
+                            .p_1()
+                            .gap_0p5()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_md()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .children(preset_items),
+                    )
+                    .into_any_element()
+            });
+
+        let rest_method_menu_overlay: Option<AnyElement> =
+            self.rest_method_menu.as_ref().map(|menu| {
+                let menu_cell_id = menu.cell_id;
+                let pos = menu.position;
+                let hover_item_bg = theme.secondary;
+                let menu_w = 120.0_f32;
+                let menu_x = f32::from(pos.x).max(8.0);
+                let menu_y = f32::from(pos.y) + 12.0;
+                let active_method = self
+                    .rest_clients
+                    .get(&menu_cell_id)
+                    .and_then(|st| st.current_session())
+                    .map(|t| t.method);
+
+                let method_items: Vec<AnyElement> = HttpMethod::ALL
+                    .into_iter()
+                    .map(|method| {
+                        let is_current = active_method == Some(method);
+                        div()
+                            .id(ElementId::Name(
+                                format!("rest-method-opt-{}", method.as_str()).into(),
+                            ))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .text_xs()
+                            .font_semibold()
+                            .bg(if is_current {
+                                theme.secondary
+                            } else {
+                                theme.transparent
+                            })
+                            .text_color(if is_current {
+                                theme.primary
+                            } else {
+                                theme.foreground
+                            })
+                            .hover(move |s| s.bg(hover_item_bg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.rest_method_menu = None;
+                                let updated =
+                                    if let Some(st) = this.rest_clients.get_mut(&menu_cell_id) {
+                                        if let Some(tab) = st.current_session_mut() {
+                                            tab.method = method;
+                                        }
+                                        st.sync_active_tab(cx)
+                                    } else {
+                                        None
+                                    };
+                                if updated.is_some() {
+                                    this.persist_rest_state_to_workspace_config(menu_cell_id);
+                                }
+                                cx.notify();
+                            }))
+                            .child(method.as_str())
+                            .into_any_element()
+                    })
+                    .collect();
+
+                div()
+                    .id("rest-method-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_method_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_method_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("rest-method-menu")
+                            .occlude()
+                            .v_flex()
+                            .absolute()
+                            .left(px(menu_x))
+                            .top(px(menu_y))
+                            .w(px(menu_w))
+                            .p_1()
+                            .gap_0p5()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_md()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .children(method_items),
+                    )
+                    .into_any_element()
+            });
+
+        let rest_add_menu_overlay: Option<AnyElement> =
+            self.rest_add_menu.as_ref().map(|menu| {
+                let menu_cell_id = menu.cell_id;
+                let pos = menu.position;
+                let hover_item_bg = theme.secondary;
+                let menu_w = 170.0_f32;
+                let menu_x = (f32::from(pos.x) - menu_w + 16.0).max(8.0);
+                let menu_y = f32::from(pos.y) + 12.0;
+                let is_es = self.state.locale == Locale::Es;
+                let lbl_group = if is_es { "Grupo" } else { "Group" };
+                let lbl_request = if is_es { "Consulta" } else { "Request" };
+
+                div()
+                    .id("rest-add-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_add_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.rest_add_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("rest-add-menu")
+                            .occlude()
+                            .v_flex()
+                            .absolute()
+                            .left(px(menu_x))
+                            .top(px(menu_y))
+                            .w(px(menu_w))
+                            .p_1()
+                            .gap_0p5()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_md()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .id("rest-add-group")
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.rest_add_menu = None;
+                                        let new_id = Uuid::new_v4().to_string();
+                                        if let Some(st) = this.rest_clients.get_mut(&menu_cell_id) {
+                                            let parent_id = match st.selected_tree_item.as_ref() {
+                                                Some(RestEditTarget::Group(gid))
+                                                    if st.groups.iter().any(|g| &g.id == gid) =>
+                                                {
+                                                    Some(gid.clone())
+                                                }
+                                                _ => None,
+                                            };
+                                            if let Some(ref pid) = parent_id {
+                                                st.expanded_groups.insert(pid.clone());
+                                            }
+                                            st.groups.push(RestGroup {
+                                                id: new_id.clone(),
+                                                parent_id,
+                                                name: String::new(),
+                                                import_source: None,
+                                                openapi: None,
+                                            });
+                                            st.expanded_groups.insert(new_id.clone());
+                                            st.selected_group_id = Some(new_id.clone());
+                                            st.selected_tree_item =
+                                                Some(RestEditTarget::Group(new_id.clone()));
+                                        }
+                                        this.persist_rest_expanded_groups(menu_cell_id);
+                                        this.start_rest_inline_edit(
+                                            menu_cell_id,
+                                            RestEditTarget::Group(new_id),
+                                            String::new(),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_FOLDER_PLUS_OUTLINE)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme.foreground),
+                                    )
+                                    .child(lbl_group),
+                            )
+                            .child(
+                                div()
+                                    .id("rest-add-request")
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.rest_add_menu = None;
+                                        let prev_spec = this
+                                            .rest_clients
+                                            .get_mut(&menu_cell_id)
+                                            .and_then(|st| st.sync_active_tab(cx));
+                                        if prev_spec.is_some() {
+                                            this.persist_rest_state_to_workspace_config(menu_cell_id);
+                                        }
+                                        let new_id = Uuid::new_v4().to_string();
+                                        if let Some(st) = this.rest_clients.get_mut(&menu_cell_id) {
+                                            let target_group = st
+                                                .selected_group_id
+                                                .clone()
+                                                .filter(|gid| st.groups.iter().any(|g| g.id == *gid));
+                                            if let Some(ref gid) = target_group {
+                                                st.expanded_groups.insert(gid.clone());
+                                            }
+                                            st.requests.push(RestRequestSpec {
+                                                id: new_id.clone(),
+                                                group_id: target_group,
+                                                name: String::new(),
+                                                method: HttpMethod::Get,
+                                                url: String::new(),
+                                                headers: Vec::new(),
+                                                body_kind: RestBodyKind::Json,
+                                                body: String::new(),
+                                                form_fields: Vec::new(),
+                                                binary_file_path: None,
+                                            });
+                                            st.open_or_focus_tab(&new_id, window, cx);
+                                        }
+                                        this.persist_rest_expanded_groups(menu_cell_id);
+                                        this.persist_rest_open_tabs(menu_cell_id);
+                                        this.start_rest_inline_edit(
+                                            menu_cell_id,
+                                            RestEditTarget::Request(new_id),
+                                            String::new(),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_FILE_PLUS_OUTLINE)
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme.foreground),
+                                    )
+                                    .child(lbl_request),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
         let terminal_options_overlay: Option<AnyElement> =
             self.terminal_options_menu.as_ref().map(|menu| {
                 let menu_pty_id = menu.pty_id;
@@ -15395,6 +19965,26 @@ impl Render for TilingGridView {
             .when_some(palette_overlay, |el, overlay| el.child(overlay))
             .when_some(fm_context_overlay, |el, overlay| el.child(overlay))
             .when_some(fm_options_overlay, |el, overlay| el.child(overlay))
+            .when_some(rest_add_menu_overlay, |el, overlay| el.child(overlay))
+            .when_some(rest_method_menu_overlay, |el, overlay| el.child(overlay))
+            .when_some(rest_header_preset_menu_overlay, |el, overlay| {
+                el.child(overlay)
+            })
+            .when_some(rest_delete_confirm_overlay, |el, overlay| {
+                el.child(overlay)
+            })
+            .when_some(rest_body_kind_menu_overlay, |el, overlay| {
+                el.child(overlay)
+            })
+            .when_some(rest_import_menu_overlay, |el, overlay| {
+                el.child(overlay)
+            })
+            .when_some(rest_openapi_import_modal_overlay, |el, overlay| {
+                el.child(overlay)
+            })
+            .when_some(rest_sidebar_mode_menu_overlay, |el, overlay| {
+                el.child(overlay)
+            })
             .when_some(fm_delete_confirm_overlay, |el, overlay| el.child(overlay))
             .when_some(terminal_options_overlay, |el, overlay| el.child(overlay))
             .when_some(code_editor_options_overlay, |el, overlay| el.child(overlay))
