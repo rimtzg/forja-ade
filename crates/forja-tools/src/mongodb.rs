@@ -583,6 +583,204 @@ pub fn document_to_item(doc: &Document) -> MongoDocumentItem {
     }
 }
 
+/// Tipo BSON editable en el editor in situ de documentos MongoDB.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MongoFieldType {
+    ObjectId,
+    String,
+    Int32,
+    Int64,
+    Double,
+    Decimal128,
+    Boolean,
+    Date,
+    Null,
+    Object,
+    Array,
+}
+
+impl MongoFieldType {
+    pub const ALL: &'static [Self] = &[
+        Self::String,
+        Self::Int32,
+        Self::Int64,
+        Self::Double,
+        Self::Decimal128,
+        Self::Boolean,
+        Self::Date,
+        Self::ObjectId,
+        Self::Null,
+        Self::Object,
+        Self::Array,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ObjectId => "ObjectId",
+            Self::String => "String",
+            Self::Int32 => "Int32",
+            Self::Int64 => "Int64",
+            Self::Double => "Double",
+            Self::Decimal128 => "Decimal128",
+            Self::Boolean => "Boolean",
+            Self::Date => "Date",
+            Self::Null => "Null",
+            Self::Object => "Object",
+            Self::Array => "Array",
+        }
+    }
+
+    /// Extrae el tipo editable y el texto crudo de un `MongoValue`.
+    pub fn from_mongo_value(value: &MongoValue) -> (Self, String) {
+        match value {
+            MongoValue::ObjectId(hex) => (Self::ObjectId, hex.clone()),
+            MongoValue::String(s) => (Self::String, s.clone()),
+            MongoValue::Int32(n) => (Self::Int32, n.to_string()),
+            MongoValue::Int64(n) => (Self::Int64, n.to_string()),
+            MongoValue::Double(f) => (Self::Double, f.to_string()),
+            MongoValue::Decimal128(d) => (Self::Decimal128, d.clone()),
+            MongoValue::Boolean(b) => (Self::Boolean, b.to_string()),
+            MongoValue::DateTime(dt) => (Self::Date, dt.clone()),
+            MongoValue::Null => (Self::Null, String::new()),
+            MongoValue::Document(_) => (
+                Self::Object,
+                serde_json::to_string(&mongo_value_to_extjson(value))
+                    .unwrap_or_else(|_| "{}".to_string()),
+            ),
+            MongoValue::Array(_) => (
+                Self::Array,
+                serde_json::to_string(&mongo_value_to_extjson(value))
+                    .unwrap_or_else(|_| "[]".to_string()),
+            ),
+            MongoValue::Other(s) => (Self::String, s.clone()),
+        }
+    }
+}
+
+/// Convierte un `MongoValue` a `serde_json::Value` en formato Relaxed Extended JSON.
+pub fn mongo_value_to_extjson(value: &MongoValue) -> JsonValue {
+    match value {
+        MongoValue::ObjectId(hex) => {
+            let mut m = serde_json::Map::new();
+            m.insert("$oid".into(), JsonValue::String(hex.clone()));
+            JsonValue::Object(m)
+        }
+        MongoValue::String(s) => JsonValue::String(s.clone()),
+        MongoValue::Int32(n) => JsonValue::Number((*n).into()),
+        MongoValue::Int64(n) => JsonValue::Number((*n).into()),
+        MongoValue::Double(f) => serde_json::Number::from_f64(*f)
+            .map(JsonValue::Number)
+            .unwrap_or(JsonValue::Null),
+        MongoValue::Decimal128(d) => {
+            let mut m = serde_json::Map::new();
+            m.insert("$numberDecimal".into(), JsonValue::String(d.clone()));
+            JsonValue::Object(m)
+        }
+        MongoValue::Boolean(b) => JsonValue::Bool(*b),
+        MongoValue::DateTime(dt) => {
+            let mut m = serde_json::Map::new();
+            m.insert("$date".into(), JsonValue::String(dt.clone()));
+            JsonValue::Object(m)
+        }
+        MongoValue::Null => JsonValue::Null,
+        MongoValue::Array(items) => {
+            JsonValue::Array(items.iter().map(mongo_value_to_extjson).collect())
+        }
+        MongoValue::Document(entries) => {
+            let mut m = serde_json::Map::new();
+            for (k, v) in entries {
+                m.insert(k.clone(), mongo_value_to_extjson(v));
+            }
+            JsonValue::Object(m)
+        }
+        MongoValue::Other(s) => JsonValue::String(s.clone()),
+    }
+}
+
+/// Serializa una lista de campos editados `(clave, tipo, texto)` a Relaxed Extended JSON válido para MongoDB.
+pub fn build_extjson_from_fields(fields: &[(String, MongoFieldType, String)]) -> Result<String> {
+    let mut map = serde_json::Map::new();
+    for (raw_key, field_type, raw_val) in fields {
+        let key = raw_key.trim();
+        if key.is_empty() {
+            anyhow::bail!("El nombre del campo no puede estar vacío");
+        }
+        let trimmed = raw_val.trim();
+        let json_val = match field_type {
+            MongoFieldType::String => JsonValue::String(raw_val.clone()),
+            MongoFieldType::ObjectId => {
+                if !is_hex_24(trimmed) {
+                    anyhow::bail!("'{key}': ObjectId inválido (deben ser 24 caracteres hex)");
+                }
+                let mut m = serde_json::Map::new();
+                m.insert("$oid".into(), JsonValue::String(trimmed.to_string()));
+                JsonValue::Object(m)
+            }
+            MongoFieldType::Int32 => {
+                let n = i32::from_str(trimmed)
+                    .with_context(|| format!("'{key}': Int32 inválido ('{trimmed}')"))?;
+                JsonValue::Number(n.into())
+            }
+            MongoFieldType::Int64 => {
+                let n = i64::from_str(trimmed)
+                    .with_context(|| format!("'{key}': Int64 inválido ('{trimmed}')"))?;
+                JsonValue::Number(n.into())
+            }
+            MongoFieldType::Double => {
+                let f = f64::from_str(trimmed)
+                    .with_context(|| format!("'{key}': Double inválido ('{trimmed}')"))?;
+                let num = serde_json::Number::from_f64(f)
+                    .ok_or_else(|| anyhow::anyhow!("'{key}': el número debe ser finito"))?;
+                JsonValue::Number(num)
+            }
+            MongoFieldType::Decimal128 => {
+                if trimmed.is_empty() {
+                    anyhow::bail!("'{key}': Decimal128 no puede estar vacío");
+                }
+                let mut m = serde_json::Map::new();
+                m.insert("$numberDecimal".into(), JsonValue::String(trimmed.to_string()));
+                JsonValue::Object(m)
+            }
+            MongoFieldType::Boolean => {
+                if trimmed.eq_ignore_ascii_case("true") {
+                    JsonValue::Bool(true)
+                } else if trimmed.eq_ignore_ascii_case("false") {
+                    JsonValue::Bool(false)
+                } else {
+                    anyhow::bail!("'{key}': Boolean debe ser 'true' o 'false'");
+                }
+            }
+            MongoFieldType::Date => {
+                let dt = chrono::DateTime::parse_from_rfc3339(trimmed)
+                    .with_context(|| format!("'{key}': fecha ISO-8601 inválida ('{trimmed}')"))?;
+                let mut m = serde_json::Map::new();
+                m.insert("$date".into(), JsonValue::String(dt.to_rfc3339()));
+                JsonValue::Object(m)
+            }
+            MongoFieldType::Null => JsonValue::Null,
+            MongoFieldType::Object => {
+                let val: JsonValue = serde_json::from_str(trimmed)
+                    .with_context(|| format!("'{key}': JSON Object inválido"))?;
+                if !val.is_object() {
+                    anyhow::bail!("'{key}': el valor debe ser un objeto JSON ({{ ... }})");
+                }
+                val
+            }
+            MongoFieldType::Array => {
+                let val: JsonValue = serde_json::from_str(trimmed)
+                    .with_context(|| format!("'{key}': JSON Array inválido"))?;
+                if !val.is_array() {
+                    anyhow::bail!("'{key}': el valor debe ser un arreglo JSON ([ ... ])");
+                }
+                val
+            }
+        };
+        map.insert(key.to_string(), json_val);
+    }
+    serde_json::to_string(&JsonValue::Object(map))
+        .with_context(|| "No se pudo serializar el documento a JSON")
+}
+
 /// Recolecta rutas de campos (incluyendo subdocumentos con notación de punto hasta profundidad 3).
 pub fn collect_field_paths(
     doc: &Document,
@@ -805,5 +1003,45 @@ mod tests {
         assert!(matches!(item.fields[5].1, MongoValue::Array(_)));
         let id_bson = parse_extjson_bson(item.id_extjson.as_deref().unwrap()).unwrap();
         assert_eq!(id_bson, doc.get("_id").unwrap().clone());
+    }
+
+    #[test]
+    fn build_extjson_from_fields_roundtrips_typed_values() {
+        let fields = vec![
+            ("email".into(), MongoFieldType::String, "user@example.com".into()),
+            ("age".into(), MongoFieldType::Int32, "36".into()),
+            ("active".into(), MongoFieldType::Boolean, "true".into()),
+            ("photo_url".into(), MongoFieldType::Null, String::new()),
+            (
+                "ref_id".into(),
+                MongoFieldType::ObjectId,
+                "61c520466e22440afbbaa794".into(),
+            ),
+            (
+                "createdAt".into(),
+                MongoFieldType::Date,
+                "2026-04-17T04:41:27.865+00:00".into(),
+            ),
+            ("meta".into(), MongoFieldType::Object, r#"{"role":"admin"}"#.into()),
+            ("tags".into(), MongoFieldType::Array, r#"["a","b"]"#.into()),
+        ];
+        let json = build_extjson_from_fields(&fields).unwrap();
+        let doc = parse_extjson_document(&json).unwrap();
+        assert_eq!(doc.get_str("email").unwrap(), "user@example.com");
+        assert_eq!(doc.get_i32("age").unwrap(), 36);
+        assert!(doc.get_bool("active").unwrap());
+        assert_eq!(doc.get("photo_url").unwrap(), &Bson::Null);
+        assert!(matches!(doc.get("ref_id").unwrap(), Bson::ObjectId(_)));
+        assert!(matches!(doc.get("createdAt").unwrap(), Bson::DateTime(_)));
+        assert!(doc.get_document("meta").is_ok());
+        assert_eq!(doc.get_array("tags").unwrap().len(), 2);
+
+        let err = build_extjson_from_fields(&[(
+            "bad".into(),
+            MongoFieldType::ObjectId,
+            "not-hex".into(),
+        )])
+        .unwrap_err();
+        assert!(err.to_string().contains("ObjectId"));
     }
 }

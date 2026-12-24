@@ -58,11 +58,12 @@ pub use mobile::{
     parse_ios_simctl_json, shutdown_device,
 };
 pub use mongodb::{
-    MongoDocumentItem, MongoFilterCondition, MongoFilterOperator, MongoFindSpec,
+    MongoDocumentItem, MongoFieldType, MongoFilterCondition, MongoFilterOperator, MongoFindSpec,
     MongoLogicalCombinator, MongoQueryResult, MongoSortDirection, MongoSortSpec, MongoValue,
-    build_mongo_filter_doc, build_mongo_projection_doc, build_mongo_sort_doc,
-    format_mongo_datetime, format_mongo_id_display, mongo_uri_database_name,
-    parse_extjson_bson, parse_extjson_document, parse_mongo_scalar_value,
+    build_extjson_from_fields, build_mongo_filter_doc, build_mongo_projection_doc,
+    build_mongo_sort_doc, format_mongo_datetime, format_mongo_id_display,
+    mongo_uri_database_name, mongo_value_to_extjson, parse_extjson_bson, parse_extjson_document,
+    parse_mongo_scalar_value,
 };
 pub use process::{ProcessOrchestrator, ProcessSnapshot, ProcessStatus};
 pub use pty::{

@@ -1,7 +1,8 @@
 use forja_core::config::{DatabaseConnectionConfig, WorkspaceConfig};
 use forja_tools::{
-    DbQueryResult, DbTable, MongoFilterOperator, MongoLogicalCombinator, MongoQueryResult,
-    MongoSortDirection, TableFilterColumn, TableFilterOperator, TableSortDirection,
+    DbQueryResult, DbTable, MongoFieldType, MongoFilterOperator, MongoLogicalCombinator,
+    MongoQueryResult, MongoSortDirection, TableFilterColumn, TableFilterOperator,
+    TableSortDirection,
 };
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::{App, AppContext, Entity, Hsla, ScrollHandle, Window, rgba};
@@ -129,13 +130,25 @@ pub struct MongoProjectRowState {
     pub field_input: Entity<InputState>,
 }
 
+/// Fila editable individual en el editor in situ de un documento MongoDB.
+#[derive(Clone)]
+pub struct MongoEditFieldRow {
+    pub key_input: Entity<InputState>,
+    pub field_type: MongoFieldType,
+    pub value_input: Entity<InputState>,
+    pub is_id: bool,
+}
+
 /// Modo del borrador editable de un documento MongoDB.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum MongoDocumentDraftMode {
-    Insert,
+    Insert {
+        editor: Entity<EditorState>,
+    },
     Edit {
         doc_index: usize,
         id_extjson: String,
+        rows: Vec<MongoEditFieldRow>,
     },
 }
 
@@ -143,7 +156,6 @@ pub enum MongoDocumentDraftMode {
 #[derive(Clone)]
 pub struct MongoDocumentDraft {
     pub mode: MongoDocumentDraftMode,
-    pub editor: Entity<EditorState>,
     pub saving: bool,
     pub error: Option<String>,
 }
