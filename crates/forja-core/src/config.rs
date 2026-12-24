@@ -31,6 +31,8 @@ pub enum DatabaseConnectionKind {
     SqliteFile,
     #[serde(alias = "sql_server")]
     Postgres,
+    #[serde(rename = "mongodb", alias = "mongo_db")]
+    MongoDb,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -750,6 +752,14 @@ mod tests {
                 color: None,
                 autoconnect: false,
             },
+            DatabaseConnectionConfig {
+                id: "db-3".into(),
+                name: "Local MongoDB".into(),
+                kind: DatabaseConnectionKind::MongoDb,
+                target: "mongodb://localhost:27017/app".into(),
+                color: Some("#00838f".into()),
+                autoconnect: false,
+            },
         ];
 
         cfg.save_to_file(&save_path).unwrap();
@@ -757,6 +767,7 @@ mod tests {
         assert!(raw_json.contains("\"databases\""));
         assert!(raw_json.contains("\"sqlite_file\""));
         assert!(raw_json.contains("\"postgres\""));
+        assert!(raw_json.contains("\"mongodb\""));
         assert!(raw_json.contains("\"#2e7d32\""));
         let loaded = WorkspaceConfig::load_from_file(&save_path).unwrap();
         assert_eq!(loaded.databases, cfg.databases);

@@ -505,14 +505,53 @@ fn shell_command(command: &str) -> Command {
     }
 }
 
+#[cfg(unix)]
+fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = VecDeque::new();
+    let mut descendants = Vec::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+
+    while let Some(parent) = queue.pop_front() {
+        let Ok(out) = std::process::Command::new("pgrep")
+            .args(["-P", &parent.to_string()])
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Ok(child_pid) = line.trim().parse::<u32>()
+                && visited.insert(child_pid)
+            {
+                descendants.push(child_pid);
+                queue.push_back(child_pid);
+            }
+        }
+    }
+    descendants
+}
+
 fn terminate_process_tree_graceful(pid: u32) {
     #[cfg(unix)]
     {
+        let descendants = collect_descendant_pids(pid);
         let _ = std::process::Command::new("kill")
             .args(["-TERM", &format!("-{pid}")])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        for child_pid in descendants.into_iter().rev() {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &child_pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
     #[cfg(windows)]
     {
@@ -527,11 +566,19 @@ fn terminate_process_tree_graceful(pid: u32) {
 fn kill_process_tree_force(pid: u32) {
     #[cfg(unix)]
     {
+        let descendants = collect_descendant_pids(pid);
         let _ = std::process::Command::new("kill")
             .args(["-KILL", &format!("-{pid}")])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        for child_pid in descendants.into_iter().rev() {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &child_pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
     #[cfg(windows)]
     {

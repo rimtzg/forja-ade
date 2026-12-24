@@ -43,28 +43,12 @@ impl DockerPanelState {
         app_started_ids: Arc<Mutex<HashSet<String>>>,
     ) -> Self {
         let configured_services = load_configured_services(workspace_config_path.as_ref());
-        let snapshot = inspect_docker();
-        let selected_container_id = {
-            let started = app_started_ids
-                .lock()
-                .expect("mutex app_started_docker_ids envenenado");
-            snapshot
-                .containers
-                .iter()
-                .find(|c| {
-                    let is_ours = started.iter().any(|id| matches_container_id(&c.id, id))
-                        || (c.managed_by_app
-                            && c.workspace_id
-                                .as_deref()
-                                .is_none_or(|ws| ws == workspace_id));
-                    is_ours && c.state.eq_ignore_ascii_case("running")
-                })
-                .map(|c| c.id.clone())
+        let snapshot = DockerSnapshot {
+            daemon_available: false,
+            daemon_error: None,
+            containers: Vec::new(),
+            images: Vec::new(),
         };
-        let selected_logs = selected_container_id
-            .as_deref()
-            .and_then(|id| container_logs(id, 120).ok())
-            .unwrap_or_default();
         Self {
             workspace_id,
             workspace_config_path,
@@ -72,8 +56,8 @@ impl DockerPanelState {
             busy_services: HashSet::new(),
             app_started_ids,
             snapshot,
-            selected_container_id,
-            selected_logs,
+            selected_container_id: None,
+            selected_logs: String::new(),
             last_error: None,
             logs_scroll: ScrollHandle::new(),
             auto_refresh_logs: true,

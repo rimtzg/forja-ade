@@ -1,7 +1,62 @@
 use forja_core::config::DockerServiceConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const DOCKER_INSPECT_TIMEOUT: Duration = Duration::from_secs(4);
+
+fn run_docker_with_timeout(args: &[&str], timeout: Duration) -> std::io::Result<Output> {
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe.take() {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe.take() {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("docker {} timed out after {}s", args.join(" "), timeout.as_secs()),
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 /// Contenedor Docker reportado por `docker ps -a --format '{{json .}}'`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,10 +200,10 @@ pub fn parse_images_ndjson(stdout: &str) -> Vec<DockerImage> {
 
 /// Inspecciona contenedores e imágenes locales mediante la CLI `docker`.
 pub fn inspect_docker() -> DockerSnapshot {
-    let ps_out = match Command::new("docker")
-        .args(["ps", "-a", "--format", "{{json .}}"])
-        .output()
-    {
+    let ps_out = match run_docker_with_timeout(
+        &["ps", "-a", "--format", "{{json .}}"],
+        DOCKER_INSPECT_TIMEOUT,
+    ) {
         Ok(out) => out,
         Err(err) => {
             return DockerSnapshot {
@@ -175,9 +230,10 @@ pub fn inspect_docker() -> DockerSnapshot {
     }
 
     let containers = parse_containers_ndjson(&String::from_utf8_lossy(&ps_out.stdout));
-    let images = Command::new("docker")
-        .args(["images", "--format", "{{json .}}"])
-        .output()
+    let images = run_docker_with_timeout(
+        &["images", "--format", "{{json .}}"],
+        DOCKER_INSPECT_TIMEOUT,
+    )
         .ok()
         .filter(|o| o.status.success())
         .map(|o| parse_images_ndjson(&String::from_utf8_lossy(&o.stdout)))
@@ -253,9 +309,10 @@ pub fn split_shell_args(input: &str) -> Vec<String> {
 
 /// Lista los volúmenes Docker locales existentes.
 pub fn list_docker_volumes() -> Vec<String> {
-    Command::new("docker")
-        .args(["volume", "ls", "--format", "{{.Name}}"])
-        .output()
+    run_docker_with_timeout(
+        &["volume", "ls", "--format", "{{.Name}}"],
+        DOCKER_INSPECT_TIMEOUT,
+    )
         .ok()
         .filter(|o| o.status.success())
         .map(|o| {
@@ -272,9 +329,10 @@ pub fn list_docker_volumes() -> Vec<String> {
 /// Lista las redes Docker locales asegurando `bridge`, `host` y `none` con `bridge` primero.
 pub fn list_docker_networks() -> Vec<String> {
     let mut result = vec!["bridge".to_string(), "host".to_string(), "none".to_string()];
-    if let Ok(out) = Command::new("docker")
-        .args(["network", "ls", "--format", "{{.Name}}"])
-        .output()
+    if let Ok(out) = run_docker_with_timeout(
+        &["network", "ls", "--format", "{{.Name}}"],
+        DOCKER_INSPECT_TIMEOUT,
+    )
         && out.status.success()
     {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -463,9 +521,10 @@ pub fn stop_containers_sync(container_ids: &[String]) {
 /// Obtiene las últimas `tail` líneas de logs de un contenedor Docker.
 pub fn container_logs(container_id: &str, tail: usize) -> anyhow::Result<String> {
     let tail_str = tail.clamp(1, 2000).to_string();
-    let out = Command::new("docker")
-        .args(["logs", "--tail", &tail_str, container_id])
-        .output()?;
+    let out = run_docker_with_timeout(
+        &["logs", "--tail", &tail_str, container_id],
+        DOCKER_INSPECT_TIMEOUT,
+    )?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         anyhow::bail!(

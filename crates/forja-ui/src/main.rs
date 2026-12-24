@@ -46,6 +46,72 @@ fn stop_all_docker_containers_sync(ids: &Arc<Mutex<HashSet<String>>>) {
     }
 }
 
+fn install_shutdown_signal_handler(ctx: &LauncherContext) {
+    let is_quitting = Arc::clone(&ctx.is_quitting);
+    let active_orch = Arc::clone(&ctx.active_orchestrator);
+    let active_docker = Arc::clone(&ctx.active_docker_ids);
+
+    ctx.runtime.spawn(async move {
+        #[cfg(unix)]
+        let exit_code = {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sighup = signal(SignalKind::hangup()).ok();
+            tokio::select! {
+                _ = async {
+                    if let Some(s) = sigint.as_mut() {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => 130,
+                _ = async {
+                    if let Some(s) = sigterm.as_mut() {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => 143,
+                _ = async {
+                    if let Some(s) = sighup.as_mut() {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => 129,
+            }
+        };
+
+        #[cfg(not(unix))]
+        let exit_code = {
+            let _ = tokio::signal::ctrl_c().await;
+            130
+        };
+
+        is_quitting.store(true, Ordering::SeqCst);
+        let orch = active_orch
+            .lock()
+            .expect("mutex active_orchestrator envenenado")
+            .take();
+        if let Some(orch) = orch {
+            let _ = tokio::task::spawn_blocking(move || {
+                orch.stop_all_sync();
+            })
+            .await;
+        }
+        let docker_ids = Arc::clone(&active_docker);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                stop_all_docker_containers_sync(&docker_ids);
+            }),
+        )
+        .await;
+        std::process::exit(exit_code);
+    });
+}
+
 fn parse_workspace_arg<I>(args: I) -> Option<PathBuf>
 where
     I: IntoIterator<Item = String>,
@@ -383,6 +449,7 @@ fn main() -> anyhow::Result<()> {
         active_orchestrator: Arc::new(Mutex::new(None)),
         active_docker_ids: Arc::new(Mutex::new(HashSet::new())),
     };
+    install_shutdown_signal_handler(&launcher_ctx);
 
     gpui_kit::application()
         .with_assets(icons::ForjaAssets)

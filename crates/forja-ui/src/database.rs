@@ -1,5 +1,8 @@
 use forja_core::config::{DatabaseConnectionConfig, WorkspaceConfig};
-use forja_tools::{DbQueryResult, DbTable, TableFilterColumn, TableFilterOperator, TableSortDirection};
+use forja_tools::{
+    DbQueryResult, DbTable, MongoFilterOperator, MongoLogicalCombinator, MongoQueryResult,
+    MongoSortDirection, TableFilterColumn, TableFilterOperator, TableSortDirection,
+};
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::{App, AppContext, Entity, Hsla, ScrollHandle, Window, rgba};
 use std::collections::{HashMap, HashSet};
@@ -97,7 +100,96 @@ pub struct TableFilterRowState {
     pub _subscription: Option<Arc<gpui_kit::Subscription>>,
 }
 
-/// Pestaña abierta de una tabla dentro de una instancia de la herramienta de Bases de datos.
+/// Pestaña desplegable del panel de consulta de MongoDB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MongoQueryPanelTab {
+    Query,
+    Sort,
+    Project,
+}
+
+/// Estado de una fila de filtro `Query` en MongoDB.
+#[derive(Clone)]
+pub struct MongoFilterRowState {
+    pub field_input: Entity<InputState>,
+    pub operator: MongoFilterOperator,
+    pub value_input: Entity<InputState>,
+}
+
+/// Estado de una fila de ordenamiento `Sort` en MongoDB.
+#[derive(Clone)]
+pub struct MongoSortRowState {
+    pub field_input: Entity<InputState>,
+    pub direction: MongoSortDirection,
+}
+
+/// Estado de una fila de proyección (campo oculto) `Project` en MongoDB.
+#[derive(Clone)]
+pub struct MongoProjectRowState {
+    pub field_input: Entity<InputState>,
+}
+
+/// Modo del borrador editable de un documento MongoDB.
+#[derive(Clone, PartialEq, Eq)]
+pub enum MongoDocumentDraftMode {
+    Insert,
+    Edit {
+        doc_index: usize,
+        id_extjson: String,
+    },
+}
+
+/// Borrador editable de un documento MongoDB (nuevo, clonado o en edición in situ).
+#[derive(Clone)]
+pub struct MongoDocumentDraft {
+    pub mode: MongoDocumentDraftMode,
+    pub editor: Entity<EditorState>,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+/// Estado específico de una pestaña abierta de colección MongoDB.
+pub struct MongoTabState {
+    pub result: Arc<Mutex<Option<Result<MongoQueryResult, String>>>>,
+    pub query_panel: Option<MongoQueryPanelTab>,
+    pub combinator: MongoLogicalCombinator,
+    pub filters: Vec<MongoFilterRowState>,
+    pub sorts: Vec<MongoSortRowState>,
+    pub projections: Vec<MongoProjectRowState>,
+    pub draft: Option<MongoDocumentDraft>,
+    pub collapsed_docs: HashSet<usize>,
+    pub expanded_paths: HashSet<(usize, String)>,
+}
+
+impl MongoTabState {
+    pub fn new(window: &mut Window, cx: &mut App) -> Self {
+        let filter_row = MongoFilterRowState {
+            field_input: cx.new(|cx| InputState::new(window, cx).placeholder("field")),
+            operator: MongoFilterOperator::Equals,
+            value_input: cx.new(|cx| InputState::new(window, cx).placeholder("value")),
+        };
+        let sort_row = MongoSortRowState {
+            field_input: cx.new(|cx| InputState::new(window, cx).placeholder("field")),
+            direction: MongoSortDirection::Asc,
+        };
+        let project_row = MongoProjectRowState {
+            field_input: cx.new(|cx| InputState::new(window, cx).placeholder("field")),
+        };
+        Self {
+            result: Arc::new(Mutex::new(None)),
+            query_panel: None,
+            combinator: MongoLogicalCombinator::And,
+            filters: vec![filter_row],
+            sorts: vec![sort_row],
+            projections: vec![project_row],
+            draft: None,
+            collapsed_docs: HashSet::new(),
+            expanded_paths: HashSet::new(),
+        }
+    }
+}
+
+/// Pestaña abierta de una tabla o colección dentro de una instancia de la herramienta de Bases de datos.
 pub struct DatabaseTableTab {
     pub id: Uuid,
     pub connection_id: String,
@@ -115,6 +207,7 @@ pub struct DatabaseTableTab {
     pub hidden_columns: Vec<String>,
     pub known_columns: Vec<String>,
     pub known_column_types: Vec<String>,
+    pub mongo: Option<MongoTabState>,
 }
 
 /// Estado local del cliente de base de datos (SQLite / PostgreSQL) en una celda del grid.

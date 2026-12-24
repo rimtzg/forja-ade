@@ -59,6 +59,12 @@ pub const ICON_CLOCK_OUTLINE: &str = "icons/mdi/clock-outline.svg";
 pub const ICON_DATABASE: &str = "icons/mdi/database.svg";
 pub const ICON_SERVER: &str = "icons/mdi/server.svg";
 pub const ICON_POWER_PLUG_OFF: &str = "icons/mdi/power-plug-off.svg";
+pub const ICON_PENCIL_OUTLINE: &str = "icons/mdi/pencil-outline.svg";
+pub const ICON_CONTENT_COPY: &str = "icons/mdi/content-copy.svg";
+pub const ICON_CONTENT_DUPLICATE: &str = "icons/mdi/content-duplicate.svg";
+pub const ICON_SORT: &str = "icons/mdi/sort.svg";
+pub const ICON_EYE_OFF_OUTLINE: &str = "icons/mdi/eye-off-outline.svg";
+pub const ICON_LEAF: &str = "icons/mdi/leaf.svg";
 
 const MDI_ICONS: &[(&str, &[u8])] = &[
     (
@@ -309,6 +315,30 @@ const MDI_ICONS: &[(&str, &[u8])] = &[
         ICON_POWER_PLUG_OFF,
         include_bytes!("../assets/icons/mdi/power-plug-off.svg"),
     ),
+    (
+        ICON_PENCIL_OUTLINE,
+        include_bytes!("../assets/icons/mdi/pencil-outline.svg"),
+    ),
+    (
+        ICON_CONTENT_COPY,
+        include_bytes!("../assets/icons/mdi/content-copy.svg"),
+    ),
+    (
+        ICON_CONTENT_DUPLICATE,
+        include_bytes!("../assets/icons/mdi/content-duplicate.svg"),
+    ),
+    (
+        ICON_SORT,
+        include_bytes!("../assets/icons/mdi/sort.svg"),
+    ),
+    (
+        ICON_EYE_OFF_OUTLINE,
+        include_bytes!("../assets/icons/mdi/eye-off-outline.svg"),
+    ),
+    (
+        ICON_LEAF,
+        include_bytes!("../assets/icons/mdi/leaf.svg"),
+    ),
 ];
 
 /// Fuente de assets de Forja ADE que combina los SVG MDI embebidos con los de `gpui_kit::assets::Assets`.
@@ -447,6 +477,12 @@ mod tests {
             ICON_DATABASE,
             ICON_SERVER,
             ICON_POWER_PLUG_OFF,
+            ICON_PENCIL_OUTLINE,
+            ICON_CONTENT_COPY,
+            ICON_CONTENT_DUPLICATE,
+            ICON_SORT,
+            ICON_EYE_OFF_OUTLINE,
+            ICON_LEAF,
         ] {
             let bytes = ForjaAssets
                 .load(path)

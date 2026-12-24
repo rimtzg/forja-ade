@@ -2,8 +2,9 @@ use crate::cdp::{CdpPanelState, CdpPanelTab};
 use crate::chat::ChatHub;
 use crate::database::{
     DB_CONNECTION_COLORS, DatabasePanelState, DatabaseQueryPanelTab, DatabaseTableTab,
-    OpenDatabaseConnectionState, TableFilterRowState, TableRowDraft, TableRowDraftMode,
-    parse_hex_color,
+    MongoDocumentDraft, MongoDocumentDraftMode, MongoFilterRowState, MongoProjectRowState,
+    MongoQueryPanelTab, MongoSortRowState, MongoTabState, OpenDatabaseConnectionState,
+    TableFilterRowState, TableRowDraft, TableRowDraftMode, parse_hex_color,
 };
 use crate::diff::{DiffLineKind, DiffViewMode, compute_line_diff, to_split_rows};
 use crate::docker::DockerPanelState;
@@ -14,7 +15,9 @@ use crate::git::{GitPanelState, UnifiedDiffLineKind, parse_unified_diff};
 use crate::icons::{
     ICON_CALENDAR_OUTLINE, ICON_CHEVRON_DOWN, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT,
     ICON_CHEVRON_UP, ICON_CLOCK_OUTLINE, ICON_CODE_TAGS,
-    ICON_COLLAPSE_ALL_OUTLINE, ICON_FILTER_OUTLINE, ICON_MINUS, ICON_UNFOLD_MORE_HORIZONTAL,
+    ICON_COLLAPSE_ALL_OUTLINE, ICON_CONTENT_COPY, ICON_CONTENT_DUPLICATE, ICON_EYE_OFF_OUTLINE,
+    ICON_FILTER_OUTLINE, ICON_LEAF, ICON_MINUS, ICON_PENCIL_OUTLINE, ICON_SORT,
+    ICON_UNFOLD_MORE_HORIZONTAL,
     ICON_CONNECTION, ICON_CONSOLE, ICON_DATABASE, ICON_DOTS_VERTICAL, ICON_EXPAND_ALL_OUTLINE,
     ICON_FILE_CODE_OUTLINE, ICON_FILE_DOCUMENT_OUTLINE, ICON_FILE_IMAGE, ICON_FILE_MINUS,
     ICON_FILE_PLUS_OUTLINE, ICON_FILE_TREE, ICON_FOLDER_HOME_OUTLINE, ICON_FOLDER_OUTLINE,
@@ -52,7 +55,9 @@ use forja_storage::{
 use forja_tools::{
     COMMON_HTTP_HEADERS, CdpController, ColumnDefaultSpec, CreateTableColumnSpec, CreateTableSpec,
     AlterTableColumnSpec, DbPoolManager, ExistingTableColumn, HttpMethod, MediaKind,
-    MobilePlatform, OpenApiImportResult, ProcessOrchestrator, ProcessStatus,
+    MobilePlatform, MongoDocumentItem, MongoFilterCondition, MongoFilterOperator, MongoFindSpec,
+    MongoLogicalCombinator, MongoSortDirection, MongoSortSpec, MongoValue,
+    OpenApiImportResult, ProcessOrchestrator, ProcessStatus,
     PtyManager, RestBodyKind, RestFormField, RestGroup, RestHeader, RestOpenApiSource,
     RestRequestSpec, TableColumnFilterCategory, TableDestructiveAction, TableFilterColumn,
     TableFilterOperator,
@@ -65,7 +70,8 @@ use forja_tools::{
     container_logs, create_branch, create_directory_in, create_file_in, delete_file,
     execute_rest_request, file_diff, forja_container_name, format_byte_size, format_json_body,
     format_xml_body, import_openapi_from_url, init_repo,
-    inspect_docker, inspect_repo, list_docker_networks, list_docker_volumes, open_existing_repo,
+    inspect_docker, inspect_repo, list_docker_networks, list_docker_volumes,
+    mongo_uri_database_name, open_existing_repo,
     open_in_system_viewer, parse_ansi_lines, postgres_uri_database_name, pull_repo, push_repo,
     quote_shell_path, run_configured_service, shutdown_device, squash_and_merge,
     stage_file, start_docker_daemon, stop_and_remove_container, to_virtual_miller_path,
@@ -1278,7 +1284,7 @@ impl ColumnDefaultMode {
                 Self::IdentityAlways,
                 Self::IdentityByDefault,
             ],
-            DatabaseConnectionKind::SqliteFile => &[
+            DatabaseConnectionKind::SqliteFile | DatabaseConnectionKind::MongoDb => &[
                 Self::None,
                 Self::Constant,
                 Self::Expression,
@@ -1422,6 +1428,34 @@ struct GitCloneRepoModal {
     error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MongoDropdownKind {
+    FilterField(usize),
+    FilterOperator(usize),
+    SortField(usize),
+    ProjectField(usize),
+}
+
+struct MongoDropdownMenu {
+    cell_id: Uuid,
+    tab_id: Uuid,
+    kind: MongoDropdownKind,
+    fields: Vec<String>,
+    position: Point<Pixels>,
+}
+
+struct MongoDeleteConfirmModal {
+    cell_id: Uuid,
+    tab_id: Uuid,
+    connection_id: String,
+    database_name: String,
+    collection_name: String,
+    id_extjson: String,
+    id_display: String,
+    deleting: bool,
+    error: Option<String>,
+}
+
 struct ProcessLogSelection {
     process_id: String,
     anchor: usize,
@@ -1495,6 +1529,8 @@ pub struct TilingGridView {
     database_connection_modal: Option<DatabaseConnectionModal>,
     database_create_table_modal: Option<DatabaseCreateTableModal>,
     database_table_action_confirm: Option<DatabaseTableActionConfirmModal>,
+    mongo_dropdown_menu: Option<MongoDropdownMenu>,
+    mongo_delete_confirm: Option<MongoDeleteConfirmModal>,
     last_database_connection_kind: DatabaseConnectionKind,
     git_repo_menu: Option<GitRepoMenu>,
     git_clone_modal: Option<GitCloneRepoModal>,
@@ -1812,6 +1848,8 @@ impl TilingGridView {
             database_connection_modal: None,
             database_create_table_modal: None,
             database_table_action_confirm: None,
+            mongo_dropdown_menu: None,
+            mongo_delete_confirm: None,
             last_database_connection_kind,
             git_repo_menu: None,
             git_clone_modal: None,
@@ -10805,6 +10843,129 @@ impl TilingGridView {
         let kind = conn.kind;
         let target = conn.target.clone();
 
+        if kind == DatabaseConnectionKind::MongoDb {
+            if let Some(db_name) = mongo_uri_database_name(&target) {
+                let db_for_task = db_name.clone();
+                let handle = self.state.runtime.spawn(async move {
+                    pools
+                        .list_tables(DatabaseConnectionKind::MongoDb, &target, Some(&db_for_task))
+                        .await
+                });
+                cx.spawn(async move |this, cx| {
+                    let outcome = handle.await;
+                    let _ = this.update(cx, |view, cx| {
+                        connecting_flag.store(false, Ordering::SeqCst);
+                        match outcome {
+                            Ok(Ok(tables)) => {
+                                let count = tables.len();
+                                *dbs_slot.lock().expect("mutex db databases envenenado") =
+                                    vec![db_name.clone()];
+                                db_tables_slot
+                                    .lock()
+                                    .expect("mutex db database_tables envenenado")
+                                    .insert(db_name.clone(), tables);
+                                if let Some(p) = view.database_panels.get_mut(&cell_id) {
+                                    p.selected_connection_id = Some(conn_id.clone());
+                                    p.selected_database = Some(db_name.clone());
+                                    p.expanded_databases.insert((conn_id, db_name));
+                                }
+                                *err_slot.lock().expect("mutex db error envenenado") = None;
+                                view.status_message = if is_es {
+                                    format!("Conectado a '{conn_name}' ({count} colecciones)")
+                                } else {
+                                    format!("Connected to '{conn_name}' ({count} collections)")
+                                };
+                            }
+                            Ok(Err(err)) => {
+                                let msg = format!("{err:#}");
+                                dbs_slot.lock().expect("mutex db databases envenenado").clear();
+                                db_tables_slot
+                                    .lock()
+                                    .expect("mutex db database_tables envenenado")
+                                    .clear();
+                                *err_slot.lock().expect("mutex db error envenenado") =
+                                    Some(msg.clone());
+                                view.status_message = if is_es {
+                                    format!("Error al conectar: {msg}")
+                                } else {
+                                    format!("Connection error: {msg}")
+                                };
+                            }
+                            Err(join_err) => {
+                                let msg = join_err.to_string();
+                                dbs_slot.lock().expect("mutex db databases envenenado").clear();
+                                db_tables_slot
+                                    .lock()
+                                    .expect("mutex db database_tables envenenado")
+                                    .clear();
+                                *err_slot.lock().expect("mutex db error envenenado") =
+                                    Some(msg.clone());
+                                view.status_message = if is_es {
+                                    format!("Error al conectar: {msg}")
+                                } else {
+                                    format!("Connection error: {msg}")
+                                };
+                            }
+                        }
+                        layout_rev.fetch_add(1, Ordering::Relaxed);
+                        cx.notify();
+                    });
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+            let handle = self
+                .state
+                .runtime
+                .spawn(async move { pools.list_mongo_databases(&target).await });
+            cx.spawn(async move |this, cx| {
+                let outcome = handle.await;
+                let _ = this.update(cx, |view, cx| {
+                    connecting_flag.store(false, Ordering::SeqCst);
+                    match outcome {
+                        Ok(Ok(dbs)) => {
+                            let count = dbs.len();
+                            *dbs_slot.lock().expect("mutex db databases envenenado") = dbs;
+                            *err_slot.lock().expect("mutex db error envenenado") = None;
+                            view.status_message = if is_es {
+                                format!("Conectado a '{conn_name}' ({count} bases de datos)")
+                            } else {
+                                format!("Connected to '{conn_name}' ({count} databases)")
+                            };
+                        }
+                        Ok(Err(err)) => {
+                            let msg = format!("{err:#}");
+                            dbs_slot.lock().expect("mutex db databases envenenado").clear();
+                            *err_slot.lock().expect("mutex db error envenenado") =
+                                Some(msg.clone());
+                            view.status_message = if is_es {
+                                format!("Error al conectar: {msg}")
+                            } else {
+                                format!("Connection error: {msg}")
+                            };
+                        }
+                        Err(join_err) => {
+                            let msg = join_err.to_string();
+                            dbs_slot.lock().expect("mutex db databases envenenado").clear();
+                            *err_slot.lock().expect("mutex db error envenenado") =
+                                Some(msg.clone());
+                            view.status_message = if is_es {
+                                format!("Error al conectar: {msg}")
+                            } else {
+                                format!("Connection error: {msg}")
+                            };
+                        }
+                    }
+                    layout_rev.fetch_add(1, Ordering::Relaxed);
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
         if kind == DatabaseConnectionKind::Postgres {
             if let Some(db_name) = postgres_uri_database_name(&target) {
                 let db_for_task = db_name.clone();
@@ -11232,6 +11393,11 @@ impl TilingGridView {
             .unwrap_or(0);
 
         for (idx, t) in valid_tabs.into_iter().enumerate() {
+            let is_mongo_conn = self
+                .database_panels
+                .get(&instance_id)
+                .and_then(|p| p.connections.iter().find(|c| c.id == t.connection_id))
+                .is_some_and(|c| c.kind == DatabaseConnectionKind::MongoDb);
             let sql_init = t.sql.clone();
             let sql_input = cx.new(|cx| {
                 let mut st = gpui_kit::component::input::EditorState::new(window, cx)
@@ -11260,6 +11426,7 @@ impl TilingGridView {
                 hidden_columns: Vec::new(),
                 known_columns: Vec::new(),
                 known_column_types: Vec::new(),
+                mongo: is_mongo_conn.then(|| MongoTabState::new(window, cx)),
             });
         }
 
@@ -11307,7 +11474,16 @@ impl TilingGridView {
             self.connect_database_connection(instance_id, conn, cx);
         }
         if let (Some(_), Some((active_tid, sql))) = (active_meta, active_sql) {
-            self.run_database_query(instance_id, Some(active_tid), sql, cx);
+            let is_mongo_active = self
+                .database_panels
+                .get(&instance_id)
+                .and_then(|p| p.table_tabs.iter().find(|t| t.id == active_tid))
+                .is_some_and(|t| t.mongo.is_some());
+            if is_mongo_active {
+                self.run_mongo_find_query(instance_id, active_tid, cx);
+            } else {
+                self.run_database_query(instance_id, Some(active_tid), sql, cx);
+            }
         }
     }
 
@@ -11345,6 +11521,11 @@ impl TilingGridView {
             return;
         }
 
+        let is_mongo_conn = self
+            .database_panels
+            .get(&cell_id)
+            .and_then(|p| p.connections.iter().find(|c| c.id == connection_id))
+            .is_some_and(|c| c.kind == DatabaseConnectionKind::MongoDb);
         let quoted = if let Some((schema, tn)) = table_name.split_once('.') {
             format!(
                 "\"{}\".\"{}\"",
@@ -11354,7 +11535,11 @@ impl TilingGridView {
         } else {
             format!("\"{}\"", table_name.replace('"', "\"\""))
         };
-        let sql = format!("SELECT * FROM {quoted} LIMIT 100;");
+        let sql = if is_mongo_conn {
+            "{}".to_string()
+        } else {
+            format!("SELECT * FROM {quoted} LIMIT 100;")
+        };
         let sql_for_init = sql.clone();
         let sql_input = cx.new(|cx| {
             let mut st = gpui_kit::component::input::EditorState::new(window, cx)
@@ -11363,6 +11548,7 @@ impl TilingGridView {
             st
         });
         let new_tab_id = Uuid::new_v4();
+        let mongo_state = is_mongo_conn.then(|| MongoTabState::new(window, cx));
         if let Some(panel) = self.database_panels.get_mut(&cell_id) {
             panel.table_tabs.push(DatabaseTableTab {
                 id: new_tab_id,
@@ -11381,11 +11567,16 @@ impl TilingGridView {
                 hidden_columns: Vec::new(),
                 known_columns: Vec::new(),
                 known_column_types: Vec::new(),
+                mongo: mongo_state,
             });
             panel.active_table_tab_id = Some(new_tab_id);
         }
         self.persist_database_table_tabs(cell_id, cx);
-        self.run_database_query(cell_id, Some(new_tab_id), sql, cx);
+        if is_mongo_conn {
+            self.run_mongo_find_query(cell_id, new_tab_id, cx);
+        } else {
+            self.run_database_query(cell_id, Some(new_tab_id), sql, cx);
+        }
     }
 
     fn run_database_query(
@@ -11516,6 +11707,9 @@ impl TilingGridView {
             DatabaseConnectionKind::Postgres => {
                 "postgresql://postgres:postgres@localhost:5432/postgres"
             }
+            DatabaseConnectionKind::MongoDb => {
+                "mongodb://localhost:27017"
+            }
         }
     }
 
@@ -11556,7 +11750,7 @@ impl TilingGridView {
                 ColumnDefaultMode::IdentityAlways,
                 "text".to_string(),
             ),
-            DatabaseConnectionKind::SqliteFile => (
+            DatabaseConnectionKind::SqliteFile | DatabaseConnectionKind::MongoDb => (
                 "INTEGER".to_string(),
                 ColumnDefaultMode::SqliteAutoincrement,
                 "TEXT".to_string(),
@@ -12029,6 +12223,11 @@ impl TilingGridView {
             });
             let new_tid = Uuid::new_v4();
             let has_res = dragged.result.is_some();
+            let is_mongo_conn = self
+                .database_panels
+                .get(&target_panel_id)
+                .and_then(|p| p.connections.iter().find(|c| c.id == dragged.connection_id))
+                .is_some_and(|c| c.kind == DatabaseConnectionKind::MongoDb);
             let new_tab = DatabaseTableTab {
                 id: new_tid,
                 connection_id: dragged.connection_id.clone(),
@@ -12046,6 +12245,7 @@ impl TilingGridView {
                 hidden_columns: Vec::new(),
                 known_columns: Vec::new(),
                 known_column_types: Vec::new(),
+                mongo: is_mongo_conn.then(|| MongoTabState::new(window, cx)),
             };
             let conn_cfg = if let Some(p) = self.database_panels.get_mut(&target_panel_id) {
                 if let Some(target_tid) = insert_before_tab_id
@@ -12593,6 +12793,2033 @@ impl TilingGridView {
         }
     }
 
+    fn run_mongo_find_query(
+        &mut self,
+        cell_id: Uuid,
+        tab_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let is_es = self.state.locale == Locale::Es;
+        let Some(panel) = self.database_panels.get(&cell_id) else {
+            return;
+        };
+        let Some(tab) = panel.table_tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let Some(mongo) = tab.mongo.as_ref() else {
+            return;
+        };
+        let Some(conn) = panel.connections.iter().find(|c| c.id == tab.connection_id) else {
+            return;
+        };
+        if tab.in_flight.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let target = conn.target.clone();
+        let db_name = tab.database_name.clone();
+        let coll_name = tab.table_name.clone();
+        let result_slot = Arc::clone(&mongo.result);
+        let in_flight = Arc::clone(&tab.in_flight);
+        let filters: Vec<MongoFilterCondition> = mongo
+            .filters
+            .iter()
+            .map(|f| MongoFilterCondition {
+                field: f.field_input.read(cx).value().to_string(),
+                operator: f.operator,
+                value: f.value_input.read(cx).value().to_string(),
+            })
+            .collect();
+        let sort: Vec<MongoSortSpec> = mongo
+            .sorts
+            .iter()
+            .map(|s| MongoSortSpec {
+                field: s.field_input.read(cx).value().to_string(),
+                direction: s.direction,
+            })
+            .collect();
+        let hidden_fields: Vec<String> = mongo
+            .projections
+            .iter()
+            .map(|p| p.field_input.read(cx).value().to_string())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let spec = MongoFindSpec {
+            combinator: mongo.combinator,
+            filters,
+            sort,
+            hidden_fields,
+            limit: 50,
+        };
+        let layout_rev = Arc::clone(&self.state.layout_revision);
+        let pools = self.state.db_pools.clone();
+        self.status_message = if is_es {
+            "Consultando MongoDB...".into()
+        } else {
+            "Querying MongoDB...".into()
+        };
+        let handle = self.state.runtime.spawn(async move {
+            pools
+                .find_mongo_documents(&target, &db_name, &coll_name, &spec)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            let _ = this.update(cx, |view, cx| {
+                let res = match outcome {
+                    Ok(Ok(data)) => {
+                        view.status_message = if is_es {
+                            format!("{} documentos cargados", data.documents.len())
+                        } else {
+                            format!("{} documents loaded", data.documents.len())
+                        };
+                        Ok(data)
+                    }
+                    Ok(Err(err)) => {
+                        let msg = format!("{err:#}");
+                        view.status_message = if is_es {
+                            format!("Error MongoDB: {msg}")
+                        } else {
+                            format!("MongoDB error: {msg}")
+                        };
+                        Err(msg)
+                    }
+                    Err(join_err) => {
+                        let msg = join_err.to_string();
+                        view.status_message = msg.clone();
+                        Err(msg)
+                    }
+                };
+                *result_slot.lock().expect("mutex mongo result envenenado") = Some(res);
+                in_flight.store(false, Ordering::SeqCst);
+                layout_rev.fetch_add(1, Ordering::Relaxed);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_mongo_value_rows(
+        &self,
+        cell_id: Uuid,
+        tab_id: Uuid,
+        doc_index: usize,
+        entries: &[(String, MongoValue)],
+        prefix: &str,
+        depth: usize,
+        expanded_paths: &HashSet<(usize, String)>,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let oid_color = Hsla::from(rgb(0xe06c53));
+        let str_color = if is_dark {
+            Hsla::from(rgb(0x4ec970))
+        } else {
+            Hsla::from(rgb(0x16a34a))
+        };
+        let date_color = if is_dark {
+            Hsla::from(rgb(0x4fc1ff))
+        } else {
+            Hsla::from(rgb(0x0284c7))
+        };
+        let num_color = Hsla::from(rgb(0xd19a66));
+        let bool_color = theme.foreground;
+        let null_color = theme.muted_foreground;
+        let indent = px((depth as f32) * 16.0);
+        let mut rows: Vec<AnyElement> = Vec::new();
+
+        for (idx, (key, value)) in entries.iter().enumerate() {
+            let full_path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            match value {
+                MongoValue::Document(sub_fields) => {
+                    let is_expanded = expanded_paths.contains(&(doc_index, full_path.clone()));
+                    let path_toggle = full_path.clone();
+                    let chevron = if is_expanded {
+                        ICON_CHEVRON_DOWN
+                    } else {
+                        ICON_CHEVRON_RIGHT
+                    };
+                    rows.push(
+                        div()
+                            .id(ElementId::Name(
+                                format!("mg-node-{cell_id}-{doc_index}-{full_path}-{idx}").into(),
+                            ))
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .pl(indent)
+                            .py_0p5()
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                    && let Some(t) = p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                    && let Some(m) = t.mongo.as_mut()
+                                {
+                                    let k = (doc_index, path_toggle.clone());
+                                    if !m.expanded_paths.remove(&k) {
+                                        m.expanded_paths.insert(k);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .path(chevron)
+                                    .size(px(12.0))
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(key.clone()),
+                            )
+                            .child(div().text_color(theme.muted_foreground).child(":"))
+                            .child(div().text_color(theme.muted_foreground).child("Object"))
+                            .into_any_element(),
+                    );
+                    if is_expanded {
+                        rows.extend(self.render_mongo_value_rows(
+                            cell_id,
+                            tab_id,
+                            doc_index,
+                            sub_fields,
+                            &full_path,
+                            depth + 1,
+                            expanded_paths,
+                            is_dark,
+                            cx,
+                        ));
+                    }
+                }
+                MongoValue::Array(items) => {
+                    let is_expanded = expanded_paths.contains(&(doc_index, full_path.clone()));
+                    let path_toggle = full_path.clone();
+                    let chevron = if is_expanded {
+                        ICON_CHEVRON_DOWN
+                    } else {
+                        ICON_CHEVRON_RIGHT
+                    };
+                    let count = items.len();
+                    rows.push(
+                        div()
+                            .id(ElementId::Name(
+                                format!("mg-arr-{cell_id}-{doc_index}-{full_path}-{idx}").into(),
+                            ))
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .pl(indent)
+                            .py_0p5()
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                    && let Some(t) = p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                    && let Some(m) = t.mongo.as_mut()
+                                {
+                                    let k = (doc_index, path_toggle.clone());
+                                    if !m.expanded_paths.remove(&k) {
+                                        m.expanded_paths.insert(k);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .path(chevron)
+                                    .size(px(12.0))
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(key.clone()),
+                            )
+                            .child(div().text_color(theme.muted_foreground).child(":"))
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("Array ({count})")),
+                            )
+                            .into_any_element(),
+                    );
+                    if is_expanded {
+                        let indexed: Vec<(String, MongoValue)> = items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| (i.to_string(), v.clone()))
+                            .collect();
+                        rows.extend(self.render_mongo_value_rows(
+                            cell_id,
+                            tab_id,
+                            doc_index,
+                            &indexed,
+                            &full_path,
+                            depth + 1,
+                            expanded_paths,
+                            is_dark,
+                            cx,
+                        ));
+                    }
+                }
+                leaf => {
+                    let (val_text, val_color) = match leaf {
+                        MongoValue::ObjectId(hex) => (format!("ObjectId('{hex}')"), oid_color),
+                        MongoValue::String(s) => (format!("\"{s}\""), str_color),
+                        MongoValue::Int32(n) => (n.to_string(), num_color),
+                        MongoValue::Int64(n) => (n.to_string(), num_color),
+                        MongoValue::Double(f) => (f.to_string(), num_color),
+                        MongoValue::Decimal128(d) => (d.clone(), num_color),
+                        MongoValue::Boolean(b) => (b.to_string(), bool_color),
+                        MongoValue::DateTime(dt) => (dt.clone(), date_color),
+                        MongoValue::Null => ("null".to_string(), null_color),
+                        MongoValue::Other(s) => (s.clone(), null_color),
+                        MongoValue::Document(_) | MongoValue::Array(_) => unreachable!(),
+                    };
+                    rows.push(
+                        div()
+                            .h_flex()
+                            .items_start()
+                            .gap_1()
+                            .pl(indent + px(14.0))
+                            .py_0p5()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(key.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(theme.muted_foreground)
+                                    .child(":"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_color(val_color)
+                                    .child(val_text),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        rows
+    }
+
+    fn render_mongo_tab_content(
+        &mut self,
+        cell_id: Uuid,
+        tab_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, AnyElement) {
+        let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let is_es = self.state.locale == Locale::Es;
+        let _ = window;
+
+        let Some(panel) = self.database_panels.get(&cell_id) else {
+            return (div().into_any_element(), div().into_any_element());
+        };
+        let Some(tab) = panel.table_tabs.iter().find(|t| t.id == tab_id) else {
+            return (div().into_any_element(), div().into_any_element());
+        };
+        let Some(mongo) = tab.mongo.as_ref() else {
+            return (div().into_any_element(), div().into_any_element());
+        };
+
+        let conn_id = tab.connection_id.clone();
+        let db_name = tab.database_name.clone();
+        let coll_name = tab.table_name.clone();
+        let in_flight = tab.in_flight.load(Ordering::Relaxed);
+        let result_scroll = tab.result_scroll.clone();
+        let query_panel = mongo.query_panel;
+        let combinator = mongo.combinator;
+        let filter_rows = mongo.filters.clone();
+        let sort_rows = mongo.sorts.clone();
+        let project_rows = mongo.projections.clone();
+        let draft = mongo.draft.clone();
+        let collapsed_docs = mongo.collapsed_docs.clone();
+        let expanded_paths = mongo.expanded_paths.clone();
+        let result = mongo
+            .result
+            .lock()
+            .expect("mutex mongo result envenenado")
+            .clone();
+        let known_fields: Vec<String> = result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|r| r.known_fields.clone())
+            .unwrap_or_default();
+        let filter_preview: String = result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|r| r.filter_preview.clone())
+            .unwrap_or_else(|| "{}".to_string());
+
+        let tab_hover_bg = theme.background;
+        let row_btn_hover = theme.secondary;
+
+        let icon_tab_btn = |id: String, icon: &'static str, target_tab: MongoQueryPanelTab| {
+            let active = query_panel == Some(target_tab);
+            div()
+                .id(ElementId::Name(id.into()))
+                .h_flex()
+                .items_center()
+                .justify_center()
+                .p_1()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(if active {
+                    theme.border
+                } else {
+                    theme.transparent
+                })
+                .bg(if active {
+                    theme.background
+                } else {
+                    theme.transparent
+                })
+                .cursor_pointer()
+                .hover(move |s| s.bg(tab_hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(p) = this.database_panels.get_mut(&cell_id)
+                        && let Some(t) = p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                        && let Some(m) = t.mongo.as_mut()
+                    {
+                        m.query_panel = if m.query_panel == Some(target_tab) {
+                            None
+                        } else {
+                            Some(target_tab)
+                        };
+                    }
+                    this.mongo_dropdown_menu = None;
+                    cx.notify();
+                }))
+                .child(svg().path(icon).size(px(14.0)).text_color(if active {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                }))
+        };
+
+        let toolbar = div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .flex_shrink_0()
+            .w_full()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(icon_tab_btn(
+                        format!("mg-qtab-query-{cell_id}"),
+                        ICON_FILTER_OUTLINE,
+                        MongoQueryPanelTab::Query,
+                    ))
+                    .child(icon_tab_btn(
+                        format!("mg-qtab-sort-{cell_id}"),
+                        ICON_SORT,
+                        MongoQueryPanelTab::Sort,
+                    ))
+                    .child(icon_tab_btn(
+                        format!("mg-qtab-proj-{cell_id}"),
+                        ICON_EYE_OFF_OUTLINE,
+                        MongoQueryPanelTab::Project,
+                    )),
+            )
+            .when(query_panel.is_some(), |el| {
+                el.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new(ElementId::Name(format!("mg-reset-{cell_id}").into()))
+                                .small()
+                                .outline()
+                                .label(if is_es { "Restablecer" } else { "Reset" })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let f_row = MongoFilterRowState {
+                                        field_input: cx.new(|cx| {
+                                            InputState::new(window, cx).placeholder("field")
+                                        }),
+                                        operator: MongoFilterOperator::Equals,
+                                        value_input: cx.new(|cx| {
+                                            InputState::new(window, cx).placeholder("value")
+                                        }),
+                                    };
+                                    let s_row = MongoSortRowState {
+                                        field_input: cx.new(|cx| {
+                                            InputState::new(window, cx).placeholder("field")
+                                        }),
+                                        direction: MongoSortDirection::Asc,
+                                    };
+                                    let p_row = MongoProjectRowState {
+                                        field_input: cx.new(|cx| {
+                                            InputState::new(window, cx).placeholder("field")
+                                        }),
+                                    };
+                                    if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                        && let Some(t) =
+                                            p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                        && let Some(m) = t.mongo.as_mut()
+                                    {
+                                        m.combinator = MongoLogicalCombinator::And;
+                                        m.filters = vec![f_row];
+                                        m.sorts = vec![s_row];
+                                        m.projections = vec![p_row];
+                                    }
+                                    this.mongo_dropdown_menu = None;
+                                    this.run_mongo_find_query(cell_id, tab_id, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(ElementId::Name(format!("mg-run-{cell_id}").into()))
+                                .small()
+                                .primary()
+                                .label(if in_flight {
+                                    "..."
+                                } else if is_es {
+                                    "Ejecutar"
+                                } else {
+                                    "Run"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mongo_dropdown_menu = None;
+                                    this.run_mongo_find_query(cell_id, tab_id, cx);
+                                })),
+                        ),
+                )
+            });
+
+        let drawer: Option<AnyElement> = match query_panel {
+            None => None,
+            Some(MongoQueryPanelTab::Query) => {
+                let rows_ui: Vec<AnyElement> = filter_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, row)| {
+                        let fields_for_dd = known_fields.clone();
+                        let fields_for_op = known_fields.clone();
+                        let is_raw = row.operator == MongoFilterOperator::RawJson;
+                        let show_val = is_raw || row.operator.needs_value();
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .w_full()
+                            .gap_1p5()
+                            .when(!is_raw, |el| {
+                                el.child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .w(px(170.0))
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Input::new(&row.field_input)),
+                                        )
+                                        .when(!fields_for_dd.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!("mg-ff-dd-{cell_id}-{idx}").into(),
+                                                    ))
+                                                    .flex_shrink_0()
+                                                    .p_1()
+                                                    .rounded(px(4.0))
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .bg(theme.secondary)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(row_btn_hover))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            move |this,
+                                                                  ev: &MouseDownEvent,
+                                                                  _,
+                                                                  cx| {
+                                                                this.mongo_dropdown_menu =
+                                                                    Some(MongoDropdownMenu {
+                                                                        cell_id,
+                                                                        tab_id,
+                                                                        kind: MongoDropdownKind::FilterField(idx),
+                                                                        fields: fields_for_dd.clone(),
+                                                                        position: ev.position,
+                                                                    });
+                                                                cx.notify();
+                                                            },
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        svg()
+                                                            .path(ICON_UNFOLD_MORE_HORIZONTAL)
+                                                            .size(px(12.0))
+                                                            .text_color(theme.muted_foreground),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("mg-fo-{cell_id}-{idx}").into()))
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_shrink_0()
+                                    .w(px(120.0))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(row_btn_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            this.mongo_dropdown_menu = Some(MongoDropdownMenu {
+                                                cell_id,
+                                                tab_id,
+                                                kind: MongoDropdownKind::FilterOperator(idx),
+                                                fields: fields_for_op.clone(),
+                                                position: ev.position,
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .child(row.operator.label()),
+                                    )
+                                    .child(
+                                        svg()
+                                            .path(ICON_UNFOLD_MORE_HORIZONTAL)
+                                            .size(px(12.0))
+                                            .flex_shrink_0()
+                                            .text_color(theme.muted_foreground),
+                                    ),
+                            )
+                            .child(if show_val {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&row.value_input))
+                                    .into_any_element()
+                            } else {
+                                div().flex_1().min_w_0().into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("mg-f-rem-{cell_id}-{idx}").into()))
+                                    .flex_shrink_0()
+                                    .p_1()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(row_btn_hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let len = this
+                                            .database_panels
+                                            .get(&cell_id)
+                                            .and_then(|p| p.table_tabs.iter().find(|t| t.id == tab_id))
+                                            .and_then(|t| t.mongo.as_ref())
+                                            .map(|m| m.filters.len())
+                                            .unwrap_or(0);
+                                        if len <= 1 {
+                                            let fresh = MongoFilterRowState {
+                                                field_input: cx.new(|cx| {
+                                                    InputState::new(window, cx).placeholder("field")
+                                                }),
+                                                operator: MongoFilterOperator::Equals,
+                                                value_input: cx.new(|cx| {
+                                                    InputState::new(window, cx).placeholder("value")
+                                                }),
+                                            };
+                                            if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                                && let Some(t) =
+                                                    p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                                && let Some(m) = t.mongo.as_mut()
+                                            {
+                                                m.filters = vec![fresh];
+                                            }
+                                        } else if let Some(p) =
+                                            this.database_panels.get_mut(&cell_id)
+                                            && let Some(t) =
+                                                p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && let Some(m) = t.mongo.as_mut()
+                                            && idx < m.filters.len()
+                                        {
+                                            m.filters.remove(idx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(svg().path(ICON_MINUS).size(px(12.0)).text_color(theme.foreground)),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("mg-f-add-{cell_id}-{idx}").into()))
+                                    .flex_shrink_0()
+                                    .p_1()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(row_btn_hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let fresh = MongoFilterRowState {
+                                            field_input: cx.new(|cx| {
+                                                InputState::new(window, cx).placeholder("field")
+                                            }),
+                                            operator: MongoFilterOperator::Equals,
+                                            value_input: cx.new(|cx| {
+                                                InputState::new(window, cx).placeholder("value")
+                                            }),
+                                        };
+                                        if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                            && let Some(t) =
+                                                p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && let Some(m) = t.mongo.as_mut()
+                                        {
+                                            let at = (idx + 1).min(m.filters.len());
+                                            m.filters.insert(at, fresh);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(svg().path(ICON_PLUS).size(px(12.0)).text_color(theme.foreground)),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                let comb_btn = |label: &'static str, target_c: MongoLogicalCombinator| {
+                    let active = combinator == target_c;
+                    div()
+                        .id(ElementId::Name(
+                            format!("mg-comb-{cell_id}-{label}").into(),
+                        ))
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(if active { theme.primary } else { theme.border })
+                        .bg(if active {
+                            theme.primary
+                        } else {
+                            theme.secondary
+                        })
+                        .text_xs()
+                        .text_color(if active {
+                            theme.primary_foreground
+                        } else {
+                            theme.foreground
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                && let Some(t) = p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                && let Some(m) = t.mongo.as_mut()
+                            {
+                                m.combinator = target_c;
+                            }
+                            cx.notify();
+                        }))
+                        .child(label)
+                };
+
+                Some(
+                    div()
+                        .id(ElementId::Name(format!("mg-query-panel-{cell_id}").into()))
+                        .v_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .max_h(px(210.0))
+                        .overflow_y_scroll()
+                        .gap_1p5()
+                        .p_2()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(comb_btn("$and", MongoLogicalCombinator::And))
+                                        .child(comb_btn("$or", MongoLogicalCombinator::Or)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(filter_preview),
+                                ),
+                        )
+                        .children(rows_ui)
+                        .into_any_element(),
+                )
+            }
+            Some(MongoQueryPanelTab::Sort) => {
+                let rows_ui: Vec<AnyElement> = sort_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, row)| {
+                        let fields_for_dd = known_fields.clone();
+                        let dir_label = match row.direction {
+                            MongoSortDirection::Asc => if is_es { "Asc (1)" } else { "Asc (1)" },
+                            MongoSortDirection::Desc => if is_es { "Desc (-1)" } else { "Desc (-1)" },
+                        };
+                        let dir_icon = match row.direction {
+                            MongoSortDirection::Asc => ICON_CHEVRON_UP,
+                            MongoSortDirection::Desc => ICON_CHEVRON_DOWN,
+                        };
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .w_full()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&row.field_input)),
+                            )
+                            .when(!fields_for_dd.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("mg-sf-dd-{cell_id}-{idx}").into(),
+                                        ))
+                                        .flex_shrink_0()
+                                        .p_1()
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.secondary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(row_btn_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                this.mongo_dropdown_menu = Some(MongoDropdownMenu {
+                                                    cell_id,
+                                                    tab_id,
+                                                    kind: MongoDropdownKind::SortField(idx),
+                                                    fields: fields_for_dd.clone(),
+                                                    position: ev.position,
+                                                });
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            svg()
+                                                .path(ICON_UNFOLD_MORE_HORIZONTAL)
+                                                .size(px(12.0))
+                                                .text_color(theme.muted_foreground),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("mg-sd-{cell_id}-{idx}").into()))
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(row_btn_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                            && let Some(t) =
+                                                p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && let Some(m) = t.mongo.as_mut()
+                                            && let Some(s) = m.sorts.get_mut(idx)
+                                        {
+                                            s.direction = s.direction.toggle();
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(svg().path(dir_icon).size(px(12.0)).text_color(theme.primary))
+                                    .child(dir_label),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("mg-s-rem-{cell_id}-{idx}").into()))
+                                    .flex_shrink_0()
+                                    .p_1()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(row_btn_hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let len = this
+                                            .database_panels
+                                            .get(&cell_id)
+                                            .and_then(|p| p.table_tabs.iter().find(|t| t.id == tab_id))
+                                            .and_then(|t| t.mongo.as_ref())
+                                            .map(|m| m.sorts.len())
+                                            .unwrap_or(0);
+                                        if len <= 1 {
+                                            let fresh = MongoSortRowState {
+                                                field_input: cx.new(|cx| {
+                                                    InputState::new(window, cx).placeholder("field")
+                                                }),
+                                                direction: MongoSortDirection::Asc,
+                                            };
+                                            if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                                && let Some(t) =
+                                                    p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                                && let Some(m) = t.mongo.as_mut()
+                                            {
+                                                m.sorts = vec![fresh];
+                                            }
+                                        } else if let Some(p) =
+                                            this.database_panels.get_mut(&cell_id)
+                                            && let Some(t) =
+                                                p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && let Some(m) = t.mongo.as_mut()
+                                            && idx < m.sorts.len()
+                                        {
+                                            m.sorts.remove(idx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(svg().path(ICON_MINUS).size(px(12.0)).text_color(theme.foreground)),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("mg-s-add-{cell_id}-{idx}").into()))
+                                    .flex_shrink_0()
+                                    .p_1()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(row_btn_hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let fresh = MongoSortRowState {
+                                            field_input: cx.new(|cx| {
+                                                InputState::new(window, cx).placeholder("field")
+                                            }),
+                                            direction: MongoSortDirection::Asc,
+                                        };
+                                        if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                            && let Some(t) =
+                                                p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && let Some(m) = t.mongo.as_mut()
+                                        {
+                                            let at = (idx + 1).min(m.sorts.len());
+                                            m.sorts.insert(at, fresh);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(svg().path(ICON_PLUS).size(px(12.0)).text_color(theme.foreground)),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                Some(
+                    div()
+                        .id(ElementId::Name(format!("mg-sort-panel-{cell_id}").into()))
+                        .v_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .max_h(px(180.0))
+                        .overflow_y_scroll()
+                        .gap_1p5()
+                        .p_2()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .children(rows_ui)
+                        .into_any_element(),
+                )
+            }
+            Some(MongoQueryPanelTab::Project) => {
+                let rows_ui: Vec<AnyElement> = project_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, row)| {
+                        let fields_for_dd = known_fields.clone();
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .w_full()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&row.field_input)),
+                            )
+                            .when(!fields_for_dd.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("mg-pf-dd-{cell_id}-{idx}").into(),
+                                        ))
+                                        .flex_shrink_0()
+                                        .p_1()
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.secondary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(row_btn_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                this.mongo_dropdown_menu = Some(MongoDropdownMenu {
+                                                    cell_id,
+                                                    tab_id,
+                                                    kind: MongoDropdownKind::ProjectField(idx),
+                                                    fields: fields_for_dd.clone(),
+                                                    position: ev.position,
+                                                });
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            svg()
+                                                .path(ICON_UNFOLD_MORE_HORIZONTAL)
+                                                .size(px(12.0))
+                                                .text_color(theme.muted_foreground),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("mg-p-rem-{cell_id}-{idx}").into()))
+                                    .flex_shrink_0()
+                                    .p_1()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(row_btn_hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let len = this
+                                            .database_panels
+                                            .get(&cell_id)
+                                            .and_then(|p| p.table_tabs.iter().find(|t| t.id == tab_id))
+                                            .and_then(|t| t.mongo.as_ref())
+                                            .map(|m| m.projections.len())
+                                            .unwrap_or(0);
+                                        if len <= 1 {
+                                            let fresh = MongoProjectRowState {
+                                                field_input: cx.new(|cx| {
+                                                    InputState::new(window, cx).placeholder("field")
+                                                }),
+                                            };
+                                            if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                                && let Some(t) =
+                                                    p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                                && let Some(m) = t.mongo.as_mut()
+                                            {
+                                                m.projections = vec![fresh];
+                                            }
+                                        } else if let Some(p) =
+                                            this.database_panels.get_mut(&cell_id)
+                                            && let Some(t) =
+                                                p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && let Some(m) = t.mongo.as_mut()
+                                            && idx < m.projections.len()
+                                        {
+                                            m.projections.remove(idx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(svg().path(ICON_MINUS).size(px(12.0)).text_color(theme.foreground)),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("mg-p-add-{cell_id}-{idx}").into()))
+                                    .flex_shrink_0()
+                                    .p_1()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(row_btn_hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let fresh = MongoProjectRowState {
+                                            field_input: cx.new(|cx| {
+                                                InputState::new(window, cx).placeholder("field")
+                                            }),
+                                        };
+                                        if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                            && let Some(t) =
+                                                p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && let Some(m) = t.mongo.as_mut()
+                                        {
+                                            let at = (idx + 1).min(m.projections.len());
+                                            m.projections.insert(at, fresh);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(svg().path(ICON_PLUS).size(px(12.0)).text_color(theme.foreground)),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                Some(
+                    div()
+                        .id(ElementId::Name(format!("mg-proj-panel-{cell_id}").into()))
+                        .v_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .max_h(px(180.0))
+                        .overflow_y_scroll()
+                        .gap_1p5()
+                        .p_2()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(if is_es {
+                                    "Campos a ocultar en el resultado (0)"
+                                } else {
+                                    "Fields to hide in results (0)"
+                                }),
+                        )
+                        .children(rows_ui)
+                        .into_any_element(),
+                )
+            }
+        };
+
+        let editor_panel = div()
+            .v_flex()
+            .flex_shrink_0()
+            .w_full()
+            .child(toolbar)
+            .children(drawer)
+            .into_any_element();
+
+        let card_bg = if is_dark {
+            Hsla::from(rgb(0x0b222c))
+        } else {
+            theme.background
+        };
+        let card_border = if is_dark {
+            Hsla::from(rgb(0x1f4959))
+        } else {
+            theme.border
+        };
+        let btn_bg = theme.secondary;
+        let btn_hover = theme.border;
+
+        let mut cards: Vec<AnyElement> = Vec::new();
+        if let Some(d) = draft.as_ref()
+            && d.mode == MongoDocumentDraftMode::Insert
+        {
+            let saving = d.saving;
+            let ed = d.editor.clone();
+            let err = d.error.clone();
+            let db_save = db_name.clone();
+            let coll_save = coll_name.clone();
+            let conn_save = conn_id.clone();
+            cards.push(
+                div()
+                    .v_flex()
+                    .w_full()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme.primary)
+                    .bg(card_bg)
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(if is_es {
+                                        "Nuevo documento"
+                                    } else {
+                                        "New Document"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new(ElementId::Name(
+                                            format!("mg-ins-cancel-{cell_id}").into(),
+                                        ))
+                                        .small()
+                                        .outline()
+                                        .label(t(self.state.locale, TextKey::BtnCancel))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if saving {
+                                                return;
+                                            }
+                                            if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                                && let Some(t) =
+                                                    p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                                && let Some(m) = t.mongo.as_mut()
+                                            {
+                                                m.draft = None;
+                                            }
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        Button::new(ElementId::Name(
+                                            format!("mg-ins-save-{cell_id}").into(),
+                                        ))
+                                        .small()
+                                        .primary()
+                                        .label(if saving {
+                                            if is_es { "Guardando..." } else { "Saving..." }
+                                        } else if is_es {
+                                            "Guardar"
+                                        } else {
+                                            "Save"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let Some((target, doc_json)) = this
+                                                .database_panels
+                                                .get(&cell_id)
+                                                .and_then(|p| {
+                                                    let t = p
+                                                        .table_tabs
+                                                        .iter()
+                                                        .find(|t| t.id == tab_id)?;
+                                                    let m = t.mongo.as_ref()?;
+                                                    let d = m.draft.as_ref()?;
+                                                    if d.saving {
+                                                        return None;
+                                                    }
+                                                    let c = p
+                                                        .connections
+                                                        .iter()
+                                                        .find(|c| c.id == conn_save)?;
+                                                    Some((
+                                                        c.target.clone(),
+                                                        d.editor.read(cx).value().to_string(),
+                                                    ))
+                                                })
+                                            else {
+                                                return;
+                                            };
+                                            if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                                && let Some(t) =
+                                                    p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                                && let Some(m) = t.mongo.as_mut()
+                                                && let Some(d) = m.draft.as_mut()
+                                            {
+                                                d.saving = true;
+                                                d.error = None;
+                                            }
+                                            let pools = this.state.db_pools.clone();
+                                            let db_exec = db_save.clone();
+                                            let coll_exec = coll_save.clone();
+                                            let handle = this.state.runtime.spawn(async move {
+                                                pools
+                                                    .insert_mongo_document(
+                                                        &target,
+                                                        &db_exec,
+                                                        &coll_exec,
+                                                        &doc_json,
+                                                    )
+                                                    .await
+                                            });
+                                            cx.spawn(async move |this, cx| {
+                                                let outcome = handle.await;
+                                                let _ = this.update(cx, |view, cx| {
+                                                    match outcome {
+                                                        Ok(Ok(id_str)) => {
+                                                            if let Some(p) = view
+                                                                .database_panels
+                                                                .get_mut(&cell_id)
+                                                                && let Some(t) = p
+                                                                    .table_tabs
+                                                                    .iter_mut()
+                                                                    .find(|t| t.id == tab_id)
+                                                                && let Some(m) = t.mongo.as_mut()
+                                                            {
+                                                                m.draft = None;
+                                                            }
+                                                            view.status_message = if is_es {
+                                                                format!("Documento creado: {id_str}")
+                                                            } else {
+                                                                format!("Document created: {id_str}")
+                                                            };
+                                                            view.run_mongo_find_query(
+                                                                cell_id, tab_id, cx,
+                                                            );
+                                                        }
+                                                        Ok(Err(err)) => {
+                                                            if let Some(p) = view
+                                                                .database_panels
+                                                                .get_mut(&cell_id)
+                                                                && let Some(t) = p
+                                                                    .table_tabs
+                                                                    .iter_mut()
+                                                                    .find(|t| t.id == tab_id)
+                                                                && let Some(m) = t.mongo.as_mut()
+                                                                && let Some(d) = m.draft.as_mut()
+                                                            {
+                                                                d.saving = false;
+                                                                d.error = Some(format!("{err:#}"));
+                                                            }
+                                                        }
+                                                        Err(join_err) => {
+                                                            if let Some(p) = view
+                                                                .database_panels
+                                                                .get_mut(&cell_id)
+                                                                && let Some(t) = p
+                                                                    .table_tabs
+                                                                    .iter_mut()
+                                                                    .find(|t| t.id == tab_id)
+                                                                && let Some(m) = t.mongo.as_mut()
+                                                                && let Some(d) = m.draft.as_mut()
+                                                            {
+                                                                d.saving = false;
+                                                                d.error =
+                                                                    Some(join_err.to_string());
+                                                            }
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(190.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .rounded(px(4.0))
+                            .overflow_hidden()
+                            .child(Editor::new(&ed).h_full().bordered(false)),
+                    )
+                    .when_some(err, |el, msg| {
+                        el.child(div().text_xs().text_color(theme.danger).child(msg))
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        let (summary, summary_color): (String, Hsla) = match &result {
+            None => (
+                if is_es {
+                    "Cargando documentos..."
+                } else {
+                    "Loading documents..."
+                }
+                .into(),
+                theme.muted_foreground,
+            ),
+            Some(Err(err)) => (err.clone(), theme.danger),
+            Some(Ok(res)) => {
+                let msg = format!(
+                    "{} {} · {} ms{}",
+                    res.documents.len(),
+                    if is_es { "documentos" } else { "documents" },
+                    res.elapsed_ms,
+                    if res.truncated {
+                        if is_es {
+                            " · truncado"
+                        } else {
+                            " · truncated"
+                        }
+                    } else {
+                        ""
+                    }
+                );
+                for (doc_idx, doc_item) in res.documents.iter().enumerate() {
+                    let doc_item_ref: &MongoDocumentItem = doc_item;
+                    let is_editing = draft.as_ref().is_some_and(|d| {
+                        matches!(&d.mode, MongoDocumentDraftMode::Edit { doc_index, .. } if *doc_index == doc_idx)
+                    });
+                    let is_collapsed = collapsed_docs.contains(&doc_idx);
+                    let id_ext = doc_item_ref.id_extjson.clone();
+                    let id_disp = doc_item_ref.id_display.clone();
+                    let json_copy = doc_item_ref.pretty_json.clone();
+                    let json_edit = doc_item_ref.pretty_json.clone();
+                    let json_clone = doc_item_ref.pretty_json_without_id.clone();
+
+                    if is_editing && let Some(d) = draft.as_ref() {
+                        let saving = d.saving;
+                        let ed = d.editor.clone();
+                        let err = d.error.clone();
+                        let id_ext_save = match &d.mode {
+                            MongoDocumentDraftMode::Edit { id_extjson, .. } => id_extjson.clone(),
+                            MongoDocumentDraftMode::Insert => String::new(),
+                        };
+                        let db_save = db_name.clone();
+                        let coll_save = coll_name.clone();
+                        let conn_save = conn_id.clone();
+                        cards.push(
+                            div()
+                                .v_flex()
+                                .w_full()
+                                .gap_2()
+                                .p_3()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(theme.primary)
+                                .bg(card_bg)
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child(if is_es {
+                                                    format!("Editando {id_disp}")
+                                                } else {
+                                                    format!("Editing {id_disp}")
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    Button::new(ElementId::Name(
+                                                        format!(
+                                                            "mg-edit-cancel-{cell_id}-{doc_idx}"
+                                                        )
+                                                        .into(),
+                                                    ))
+                                                    .small()
+                                                    .outline()
+                                                    .label(t(self.state.locale, TextKey::BtnCancel))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if saving {
+                                                            return;
+                                                        }
+                                                        if let Some(p) =
+                                                            this.database_panels.get_mut(&cell_id)
+                                                            && let Some(t) = p
+                                                                .table_tabs
+                                                                .iter_mut()
+                                                                .find(|t| t.id == tab_id)
+                                                            && let Some(m) = t.mongo.as_mut()
+                                                        {
+                                                            m.draft = None;
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    Button::new(ElementId::Name(
+                                                        format!(
+                                                            "mg-edit-save-{cell_id}-{doc_idx}"
+                                                        )
+                                                        .into(),
+                                                    ))
+                                                    .small()
+                                                    .primary()
+                                                    .label(if saving {
+                                                        if is_es {
+                                                            "Guardando..."
+                                                        } else {
+                                                            "Saving..."
+                                                        }
+                                                    } else if is_es {
+                                                        "Guardar"
+                                                    } else {
+                                                        "Save"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let Some((target, doc_json)) = this
+                                                            .database_panels
+                                                            .get(&cell_id)
+                                                            .and_then(|p| {
+                                                                let t = p
+                                                                    .table_tabs
+                                                                    .iter()
+                                                                    .find(|t| t.id == tab_id)?;
+                                                                let m = t.mongo.as_ref()?;
+                                                                let d = m.draft.as_ref()?;
+                                                                if d.saving {
+                                                                    return None;
+                                                                }
+                                                                let c = p
+                                                                    .connections
+                                                                    .iter()
+                                                                    .find(|c| c.id == conn_save)?;
+                                                                Some((
+                                                                    c.target.clone(),
+                                                                    d.editor
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .to_string(),
+                                                                ))
+                                                            })
+                                                        else {
+                                                            return;
+                                                        };
+                                                        if let Some(p) =
+                                                            this.database_panels.get_mut(&cell_id)
+                                                            && let Some(t) = p
+                                                                .table_tabs
+                                                                .iter_mut()
+                                                                .find(|t| t.id == tab_id)
+                                                            && let Some(m) = t.mongo.as_mut()
+                                                            && let Some(d) = m.draft.as_mut()
+                                                        {
+                                                            d.saving = true;
+                                                            d.error = None;
+                                                        }
+                                                        let pools = this.state.db_pools.clone();
+                                                        let db_exec = db_save.clone();
+                                                        let coll_exec = coll_save.clone();
+                                                        let id_exec = id_ext_save.clone();
+                                                        let handle =
+                                                            this.state.runtime.spawn(async move {
+                                                                pools
+                                                                    .replace_mongo_document(
+                                                                        &target,
+                                                                        &db_exec,
+                                                                        &coll_exec,
+                                                                        &id_exec,
+                                                                        &doc_json,
+                                                                    )
+                                                                    .await
+                                                            });
+                                                        cx.spawn(async move |this, cx| {
+                                                            let outcome = handle.await;
+                                                            let _ = this.update(cx, |view, cx| {
+                                                                match outcome {
+                                                                    Ok(Ok(())) => {
+                                                                        if let Some(p) = view
+                                                                            .database_panels
+                                                                            .get_mut(&cell_id)
+                                                                            && let Some(t) = p
+                                                                                .table_tabs
+                                                                                .iter_mut()
+                                                                                .find(|t| {
+                                                                                    t.id == tab_id
+                                                                                })
+                                                                            && let Some(m) =
+                                                                                t.mongo.as_mut()
+                                                                        {
+                                                                            m.draft = None;
+                                                                        }
+                                                                        view.status_message =
+                                                                            if is_es {
+                                                                                "Documento actualizado"
+                                                                                    .into()
+                                                                            } else {
+                                                                                "Document updated"
+                                                                                    .into()
+                                                                            };
+                                                                        view.run_mongo_find_query(
+                                                                            cell_id, tab_id, cx,
+                                                                        );
+                                                                    }
+                                                                    Ok(Err(err)) => {
+                                                                        if let Some(p) = view
+                                                                            .database_panels
+                                                                            .get_mut(&cell_id)
+                                                                            && let Some(t) = p
+                                                                                .table_tabs
+                                                                                .iter_mut()
+                                                                                .find(|t| {
+                                                                                    t.id == tab_id
+                                                                                })
+                                                                            && let Some(m) =
+                                                                                t.mongo.as_mut()
+                                                                            && let Some(d) =
+                                                                                m.draft.as_mut()
+                                                                        {
+                                                                            d.saving = false;
+                                                                            d.error = Some(format!(
+                                                                                "{err:#}"
+                                                                            ));
+                                                                        }
+                                                                    }
+                                                                    Err(join_err) => {
+                                                                        if let Some(p) = view
+                                                                            .database_panels
+                                                                            .get_mut(&cell_id)
+                                                                            && let Some(t) = p
+                                                                                .table_tabs
+                                                                                .iter_mut()
+                                                                                .find(|t| {
+                                                                                    t.id == tab_id
+                                                                                })
+                                                                            && let Some(m) =
+                                                                                t.mongo.as_mut()
+                                                                            && let Some(d) =
+                                                                                m.draft.as_mut()
+                                                                        {
+                                                                            d.saving = false;
+                                                                            d.error = Some(
+                                                                                join_err
+                                                                                    .to_string(),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .detach();
+                                                        cx.notify();
+                                                    })),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(210.0))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .rounded(px(4.0))
+                                        .overflow_hidden()
+                                        .child(Editor::new(&ed).h_full().bordered(false)),
+                                )
+                                .when_some(err, |el, msg| {
+                                    el.child(div().text_xs().text_color(theme.danger).child(msg))
+                                })
+                                .into_any_element(),
+                        );
+                        continue;
+                    }
+
+                    let can_mutate = id_ext.is_some();
+                    let id_ext_for_edit = id_ext.clone();
+                    let id_ext_for_del = id_ext;
+                    let db_for_del = db_name.clone();
+                    let coll_for_del = coll_name.clone();
+                    let conn_for_del = conn_id.clone();
+
+                    let action_btn = |id: String, icon: &'static str, enabled: bool| {
+                        div()
+                            .id(ElementId::Name(id.into()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(24.0))
+                            .h(px(22.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(card_border)
+                            .bg(btn_bg)
+                            .opacity(if enabled { 1.0 } else { 0.4 })
+                            .when(enabled, |el| {
+                                el.cursor_pointer().hover(move |s| s.bg(btn_hover))
+                            })
+                            .child(svg().path(icon).size(px(13.0)).text_color(theme.foreground))
+                    };
+
+                    let body_rows = if is_collapsed {
+                        Vec::new()
+                    } else {
+                        self.render_mongo_value_rows(
+                            cell_id,
+                            tab_id,
+                            doc_idx,
+                            &doc_item_ref.fields,
+                            "",
+                            0,
+                            &expanded_paths,
+                            is_dark,
+                            cx,
+                        )
+                    };
+
+                    cards.push(
+                        div()
+                            .h_flex()
+                            .items_start()
+                            .justify_between()
+                            .w_full()
+                            .gap_2()
+                            .p_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(card_border)
+                            .bg(card_bg)
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("mg-doc-toggle-{cell_id}-{doc_idx}").into(),
+                                    ))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(card_border)
+                                    .bg(btn_bg)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(btn_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                            && let Some(t) =
+                                                p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && let Some(m) = t.mongo.as_mut()
+                                        {
+                                            if !m.collapsed_docs.remove(&doc_idx) {
+                                                m.collapsed_docs.insert(doc_idx);
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(if is_collapsed {
+                                                ICON_CHEVRON_RIGHT
+                                            } else {
+                                                ICON_CHEVRON_DOWN
+                                            })
+                                            .size(px(12.0))
+                                            .text_color(theme.foreground),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .when(is_collapsed, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("_id: {id_disp}")),
+                                        )
+                                    })
+                                    .children(body_rows),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .child(
+                                        action_btn(
+                                            format!("mg-doc-edit-{cell_id}-{doc_idx}"),
+                                            ICON_PENCIL_OUTLINE,
+                                            can_mutate,
+                                        )
+                                        .when(can_mutate, |el| {
+                                            let id_opt = id_ext_for_edit.clone();
+                                            let initial = json_edit.clone();
+                                            el.on_click(cx.listener(move |this, _, window, cx| {
+                                                let Some(id_extjson) = id_opt.clone() else {
+                                                    return;
+                                                };
+                                                let ed_val = initial.clone();
+                                                let editor = cx.new(|cx| {
+                                                    let mut st = gpui_kit::component::input::EditorState::new(window, cx)
+                                                        .placeholder("{ ... }");
+                                                    st.set_value(ed_val, window, cx);
+                                                    st
+                                                });
+                                                if let Some(p) =
+                                                    this.database_panels.get_mut(&cell_id)
+                                                    && let Some(t) = p
+                                                        .table_tabs
+                                                        .iter_mut()
+                                                        .find(|t| t.id == tab_id)
+                                                    && let Some(m) = t.mongo.as_mut()
+                                                {
+                                                    m.collapsed_docs.remove(&doc_idx);
+                                                    m.draft = Some(MongoDocumentDraft {
+                                                        mode: MongoDocumentDraftMode::Edit {
+                                                            doc_index: doc_idx,
+                                                            id_extjson,
+                                                        },
+                                                        editor,
+                                                        saving: false,
+                                                        error: None,
+                                                    });
+                                                }
+                                                cx.notify();
+                                            }))
+                                        }),
+                                    )
+                                    .child(
+                                        action_btn(
+                                            format!("mg-doc-copy-{cell_id}-{doc_idx}"),
+                                            ICON_CONTENT_COPY,
+                                            true,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                json_copy.clone(),
+                                            ));
+                                            this.status_message = if is_es {
+                                                "Documento JSON copiado al portapapeles".into()
+                                            } else {
+                                                "Document JSON copied to clipboard".into()
+                                            };
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        action_btn(
+                                            format!("mg-doc-clone-{cell_id}-{doc_idx}"),
+                                            ICON_CONTENT_DUPLICATE,
+                                            true,
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let initial = json_clone.clone();
+                                            let editor = cx.new(|cx| {
+                                                let mut st = gpui_kit::component::input::EditorState::new(window, cx)
+                                                    .placeholder("{ ... }");
+                                                st.set_value(initial, window, cx);
+                                                st
+                                            });
+                                            if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                                && let Some(t) =
+                                                    p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                            {
+                                                if let Some(m) = t.mongo.as_mut() {
+                                                    m.draft = Some(MongoDocumentDraft {
+                                                        mode: MongoDocumentDraftMode::Insert,
+                                                        editor,
+                                                        saving: false,
+                                                        error: None,
+                                                    });
+                                                }
+                                                t.result_scroll.set_offset(point(px(0.0), px(0.0)));
+                                            }
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        action_btn(
+                                            format!("mg-doc-del-{cell_id}-{doc_idx}"),
+                                            ICON_TRASH_CAN_OUTLINE,
+                                            can_mutate,
+                                        )
+                                        .when(can_mutate, |el| {
+                                            let id_opt = id_ext_for_del.clone();
+                                            let disp = id_disp.clone();
+                                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                                let Some(id_extjson) = id_opt.clone() else {
+                                                    return;
+                                                };
+                                                this.mongo_delete_confirm =
+                                                    Some(MongoDeleteConfirmModal {
+                                                        cell_id,
+                                                        tab_id,
+                                                        connection_id: conn_for_del.clone(),
+                                                        database_name: db_for_del.clone(),
+                                                        collection_name: coll_for_del.clone(),
+                                                        id_extjson,
+                                                        id_display: disp.clone(),
+                                                        deleting: false,
+                                                        error: None,
+                                                    });
+                                                cx.notify();
+                                            }))
+                                        }),
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                (msg, theme.muted_foreground)
+            }
+        };
+
+        let docs_list = div()
+            .id(ElementId::Name(format!("mg-docs-scroll-{cell_id}").into()))
+            .v_flex()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&result_scroll)
+            .p_2()
+            .gap_2()
+            .bg(theme.background)
+            .when(cards.is_empty() && matches!(result, Some(Ok(_))), |el| {
+                el.child(
+                    div()
+                        .p_4()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(if is_es {
+                            "Sin documentos para mostrar."
+                        } else {
+                            "No documents to display."
+                        }),
+                )
+            })
+            .children(cards);
+
+        let show_add_btn = !matches!(
+            draft.as_ref().map(|d| &d.mode),
+            Some(MongoDocumentDraftMode::Insert)
+        );
+        let add_hover_bg = theme.secondary;
+        let status_bar = div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .flex_shrink_0()
+            .w_full()
+            .px_2()
+            .py_1()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_xs()
+                    .text_color(summary_color)
+                    .child(summary),
+            )
+            .when(show_add_btn, |el| {
+                el.child(
+                    div()
+                        .id(ElementId::Name(format!("mg-doc-add-{cell_id}").into()))
+                        .h_flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(add_hover_bg))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let editor = cx.new(|cx| {
+                                let mut st = gpui_kit::component::input::EditorState::new(window, cx)
+                                    .placeholder("{\n  \"field\": \"value\"\n}");
+                                st.set_value("{\n  \n}", window, cx);
+                                st
+                            });
+                            if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                && let Some(t) = p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                            {
+                                if let Some(m) = t.mongo.as_mut() {
+                                    m.draft = Some(MongoDocumentDraft {
+                                        mode: MongoDocumentDraftMode::Insert,
+                                        editor,
+                                        saving: false,
+                                        error: None,
+                                    });
+                                }
+                                t.result_scroll.set_offset(point(px(0.0), px(0.0)));
+                            }
+                            cx.notify();
+                        }))
+                        .child(svg().path(ICON_PLUS).size(px(12.0)).text_color(theme.foreground))
+                        .child(if is_es { "Añadir" } else { "Add" }),
+                )
+            });
+
+        let result_panel = div()
+            .v_flex()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(docs_list)
+            .child(status_bar)
+            .into_any_element();
+
+        (editor_panel, result_panel)
+    }
+
     fn render_database_body(
         &mut self,
         cell_id: Uuid,
@@ -12752,6 +14979,7 @@ impl TilingGridView {
                     let kind_icon = match conn.kind {
                         DatabaseConnectionKind::Postgres => ICON_SERVER,
                         DatabaseConnectionKind::SqliteFile => ICON_DATABASE,
+                        DatabaseConnectionKind::MongoDb => ICON_LEAF,
                     };
                     let chevron_icon = if is_expanded {
                         ICON_CHEVRON_DOWN
@@ -13297,6 +15525,8 @@ impl TilingGridView {
                                                                     .child(
                                                                         if table.kind == "view" {
                                                                             "V"
+                                                                        } else if table.kind == "collection" {
+                                                                            "C"
                                                                         } else {
                                                                             "T"
                                                                         },
@@ -15042,6 +17272,19 @@ impl TilingGridView {
                     ))
                     .into_any_element(),
             )
+        };
+
+        let active_is_mongo = self
+            .database_panels
+            .get(&cell_id)
+            .and_then(|p| p.active_table_tab_id.and_then(|id| p.table_tabs.iter().find(|t| t.id == id)))
+            .is_some_and(|t| t.mongo.is_some());
+        let (editor_panel, result_panel) = if active_is_mongo
+            && let Some(tid) = active_tab_id
+        {
+            self.render_mongo_tab_content(cell_id, tid, window, cx)
+        } else {
+            (editor_panel.into_any_element(), result_panel.into_any_element())
         };
 
         div()
@@ -23534,6 +25777,7 @@ impl Render for TilingGridView {
                 let target_for_browse = target_input.clone();
                 let target_for_sqlite = target_input.clone();
                 let target_for_postgres = target_input.clone();
+                let target_for_mongo = target_input.clone();
                 let hover_opt_bg = theme.secondary;
                 let sqlite_label = if is_es {
                     "Archivo SQLite"
@@ -23541,9 +25785,11 @@ impl Render for TilingGridView {
                     "SQLite File"
                 };
                 let postgres_label = "PostgreSQL";
+                let mongo_label = "MongoDB";
                 let kind_label = match current_kind {
                     DatabaseConnectionKind::SqliteFile => sqlite_label,
                     DatabaseConnectionKind::Postgres => postgres_label,
+                    DatabaseConnectionKind::MongoDb => mongo_label,
                 };
 
                 let mut color_row = div().h_flex().items_center().gap_2();
@@ -23818,6 +26064,45 @@ impl Render for TilingGridView {
                                                                         },
                                                                     ))
                                                                     .child(postgres_label),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("db-kind-opt-mongodb")
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .rounded(px(4.0))
+                                                                    .text_xs()
+                                                                    .text_color(theme.foreground)
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| {
+                                                                        s.bg(hover_opt_bg)
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            if let Some(m) = this
+                                                                                .database_connection_modal
+                                                                                .as_mut()
+                                                                            {
+                                                                                m.kind = DatabaseConnectionKind::MongoDb;
+                                                                                m.kind_dropdown_open = false;
+                                                                            }
+                                                                            target_for_mongo.update(cx, |st, cx| {
+                                                                                st.set_placeholder(
+                                                                                    Self::database_target_placeholder(
+                                                                                        DatabaseConnectionKind::MongoDb,
+                                                                                        is_es,
+                                                                                    ),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            });
+                                                                            this.remember_database_connection_kind(
+                                                                                DatabaseConnectionKind::MongoDb,
+                                                                            );
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child(mongo_label),
                                                             ),
                                                     )
                                                     .with_priority(1),
@@ -23913,7 +26198,10 @@ impl Render for TilingGridView {
                                         ),
                                 )
                             })
-                            .when(current_kind == DatabaseConnectionKind::Postgres, |el| {
+                            .when(
+                                current_kind == DatabaseConnectionKind::Postgres
+                                    || current_kind == DatabaseConnectionKind::MongoDb,
+                                |el| {
                                 el.child(
                                     div()
                                         .v_flex()
@@ -25566,6 +27854,331 @@ impl Render for TilingGridView {
                     .into_any_element()
             });
 
+        let mongo_dropdown_overlay: Option<AnyElement> =
+            self.mongo_dropdown_menu.as_ref().map(|menu| {
+                let cell_id = menu.cell_id;
+                let tab_id = menu.tab_id;
+                let kind = menu.kind.clone();
+                let fields = menu.fields.clone();
+                let pos = menu.position;
+                let hover_item_bg = theme.secondary;
+                let items: Vec<AnyElement> = match &kind {
+                    MongoDropdownKind::FilterOperator(row_idx) => {
+                        let r_idx = *row_idx;
+                        MongoFilterOperator::ALL
+                            .iter()
+                            .copied()
+                            .map(|op| {
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("mg-dd-op-{cell_id}-{r_idx}-{}", op.label()).into(),
+                                    ))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                            && let Some(t) =
+                                                p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && let Some(m) = t.mongo.as_mut()
+                                            && let Some(row) = m.filters.get_mut(r_idx)
+                                        {
+                                            row.operator = op;
+                                        }
+                                        this.mongo_dropdown_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child(op.label())
+                                    .into_any_element()
+                            })
+                            .collect()
+                    }
+                    MongoDropdownKind::FilterField(row_idx)
+                    | MongoDropdownKind::SortField(row_idx)
+                    | MongoDropdownKind::ProjectField(row_idx) => {
+                        let r_idx = *row_idx;
+                        let target_kind = kind.clone();
+                        fields
+                            .into_iter()
+                            .enumerate()
+                            .map(|(f_i, fname)| {
+                                let fname_set = fname.clone();
+                                let tk = target_kind.clone();
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("mg-dd-fld-{cell_id}-{r_idx}-{f_i}").into(),
+                                    ))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_item_bg))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let input_opt = this
+                                            .database_panels
+                                            .get(&cell_id)
+                                            .and_then(|p| p.table_tabs.iter().find(|t| t.id == tab_id))
+                                            .and_then(|t| t.mongo.as_ref())
+                                            .and_then(|m| match tk {
+                                                MongoDropdownKind::FilterField(i) => {
+                                                    m.filters.get(i).map(|r| r.field_input.clone())
+                                                }
+                                                MongoDropdownKind::SortField(i) => {
+                                                    m.sorts.get(i).map(|r| r.field_input.clone())
+                                                }
+                                                MongoDropdownKind::ProjectField(i) => {
+                                                    m.projections.get(i).map(|r| r.field_input.clone())
+                                                }
+                                                MongoDropdownKind::FilterOperator(_) => None,
+                                            });
+                                        if let Some(input) = input_opt {
+                                            let val = fname_set.clone();
+                                            input.update(cx, |st, cx| {
+                                                st.set_value(val, window, cx);
+                                            });
+                                        }
+                                        this.mongo_dropdown_menu = None;
+                                        cx.notify();
+                                    }))
+                                    .child(fname)
+                                    .into_any_element()
+                            })
+                            .collect()
+                    }
+                };
+                div()
+                    .id("mg-dropdown-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.mongo_dropdown_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("mg-dropdown-panel")
+                            .occlude()
+                            .absolute()
+                            .left(pos.x)
+                            .top(pos.y + px(4.0))
+                            .min_w(px(170.0))
+                            .max_h(px(260.0))
+                            .overflow_y_scroll()
+                            .v_flex()
+                            .p_1()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .children(items),
+                    )
+                    .into_any_element()
+            });
+
+        let mongo_delete_confirm_overlay: Option<AnyElement> =
+            self.mongo_delete_confirm.as_ref().map(|modal| {
+                let is_es = self.state.locale == Locale::Es;
+                let cell_id = modal.cell_id;
+                let tab_id = modal.tab_id;
+                let connection_id = modal.connection_id.clone();
+                let database_name = modal.database_name.clone();
+                let collection_name = modal.collection_name.clone();
+                let id_extjson = modal.id_extjson.clone();
+                let id_display = modal.id_display.clone();
+                let deleting = modal.deleting;
+                let err_msg = modal.error.clone();
+                div()
+                    .id("mg-del-confirm-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if !deleting {
+                                this.mongo_delete_confirm = None;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("mg-del-confirm-modal")
+                            .occlude()
+                            .v_flex()
+                            .w(px(400.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(if is_es {
+                                        "Eliminar documento"
+                                    } else {
+                                        "Delete Document"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(if is_es {
+                                        format!(
+                                            "¿Deseas eliminar el documento {id_display} de la colección '{collection_name}'?"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Do you want to delete document {id_display} from collection '{collection_name}'?"
+                                        )
+                                    }),
+                            )
+                            .when_some(err_msg, |el, msg| {
+                                el.child(div().text_xs().text_color(theme.danger).child(msg))
+                            })
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("mg-del-cancel")
+                                            .small()
+                                            .outline()
+                                            .label(t(self.state.locale, TextKey::BtnCancel))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !deleting {
+                                                    this.mongo_delete_confirm = None;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("mg-del-confirm")
+                                            .small()
+                                            .danger()
+                                            .label(if deleting {
+                                                if is_es { "Eliminando..." } else { "Deleting..." }
+                                            } else if is_es {
+                                                "Eliminar"
+                                            } else {
+                                                "Delete"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let Some(target) = this
+                                                    .database_panels
+                                                    .get(&cell_id)
+                                                    .and_then(|p| {
+                                                        p.connections
+                                                            .iter()
+                                                            .find(|c| c.id == connection_id)
+                                                            .map(|c| c.target.clone())
+                                                    })
+                                                else {
+                                                    return;
+                                                };
+                                                if let Some(m) = this.mongo_delete_confirm.as_mut()
+                                                {
+                                                    if m.deleting {
+                                                        return;
+                                                    }
+                                                    m.deleting = true;
+                                                    m.error = None;
+                                                }
+                                                let pools = this.state.db_pools.clone();
+                                                let db_exec = database_name.clone();
+                                                let coll_exec = collection_name.clone();
+                                                let id_exec = id_extjson.clone();
+                                                let handle = this.state.runtime.spawn(async move {
+                                                    pools
+                                                        .delete_mongo_document(
+                                                            &target,
+                                                            &db_exec,
+                                                            &coll_exec,
+                                                            &id_exec,
+                                                        )
+                                                        .await
+                                                });
+                                                cx.spawn(async move |this, cx| {
+                                                    let outcome = handle.await;
+                                                    let _ = this.update(cx, |view, cx| {
+                                                        match outcome {
+                                                            Ok(Ok(())) => {
+                                                                view.mongo_delete_confirm = None;
+                                                                view.status_message = if is_es {
+                                                                    "Documento eliminado".into()
+                                                                } else {
+                                                                    "Document deleted".into()
+                                                                };
+                                                                view.run_mongo_find_query(
+                                                                    cell_id, tab_id, cx,
+                                                                );
+                                                            }
+                                                            Ok(Err(err)) => {
+                                                                if let Some(m) = view
+                                                                    .mongo_delete_confirm
+                                                                    .as_mut()
+                                                                {
+                                                                    m.deleting = false;
+                                                                    m.error =
+                                                                        Some(format!("{err:#}"));
+                                                                }
+                                                            }
+                                                            Err(join_err) => {
+                                                                if let Some(m) = view
+                                                                    .mongo_delete_confirm
+                                                                    .as_mut()
+                                                                {
+                                                                    m.deleting = false;
+                                                                    m.error = Some(
+                                                                        join_err.to_string(),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
         let database_table_action_confirm_overlay: Option<AnyElement> =
             self.database_table_action_confirm.as_ref().map(|modal| {
                 let is_es = self.state.locale == Locale::Es;
@@ -25759,6 +28372,142 @@ impl Render for TilingGridView {
                                                 else {
                                                     return;
                                                 };
+                                                if kind == DatabaseConnectionKind::MongoDb {
+                                                    if let Some(m) =
+                                                        this.database_table_action_confirm.as_mut()
+                                                    {
+                                                        if m.executing {
+                                                            return;
+                                                        }
+                                                        m.executing = true;
+                                                        m.error = None;
+                                                    }
+                                                    let pools = this.state.db_pools.clone();
+                                                    let db_m = database_name.clone();
+                                                    let coll_m = table_name.clone();
+                                                    let conn_after = connection_id.clone();
+                                                    let db_after = database_name.clone();
+                                                    let tbl_after = table_name.clone();
+                                                    let handle = this.state.runtime.spawn(async move {
+                                                        pools
+                                                            .mongo_collection_action(
+                                                                &target,
+                                                                &db_m,
+                                                                &coll_m,
+                                                                action,
+                                                            )
+                                                            .await
+                                                    });
+                                                    cx.spawn(async move |this, cx| {
+                                                        let outcome = handle.await;
+                                                        let _ = this.update(cx, |view, cx| {
+                                                            match outcome {
+                                                                Ok(Ok(())) => {
+                                                                    view.database_table_action_confirm =
+                                                                        None;
+                                                                    if action
+                                                                        == TableDestructiveAction::Drop
+                                                                    {
+                                                                        if let Some(p) = view
+                                                                            .database_panels
+                                                                            .get_mut(&cell_id)
+                                                                        {
+                                                                            p.table_tabs.retain(|t| {
+                                                                                !(t.connection_id
+                                                                                    == conn_after
+                                                                                    && t.database_name
+                                                                                        == db_after
+                                                                                    && t.table_name
+                                                                                        == tbl_after)
+                                                                            });
+                                                                            if p.selected_table
+                                                                                .as_ref()
+                                                                                .is_some_and(
+                                                                                    |(cid, dbn, tn)| {
+                                                                                        cid == &conn_after
+                                                                                            && dbn == &db_after
+                                                                                            && tn == &tbl_after
+                                                                                    },
+                                                                                )
+                                                                            {
+                                                                                p.selected_table = None;
+                                                                            }
+                                                                            if p.active_table_tab_id
+                                                                                .is_some_and(|tid| {
+                                                                                    !p.table_tabs
+                                                                                        .iter()
+                                                                                        .any(|t| {
+                                                                                            t.id == tid
+                                                                                        })
+                                                                                })
+                                                                            {
+                                                                                p.active_table_tab_id =
+                                                                                    p.table_tabs
+                                                                                        .last()
+                                                                                        .map(|t| t.id);
+                                                                            }
+                                                                        }
+                                                                        view.persist_database_table_tabs(
+                                                                            cell_id, cx,
+                                                                        );
+                                                                        view.load_database_node_tables(
+                                                                            cell_id, conn_after,
+                                                                            db_after, cx,
+                                                                        );
+                                                                    } else {
+                                                                        let tid_opt = view
+                                                                            .database_panels
+                                                                            .get(&cell_id)
+                                                                            .and_then(|p| {
+                                                                                p.table_tabs
+                                                                                    .iter()
+                                                                                    .find(|t| {
+                                                                                        t.connection_id
+                                                                                            == conn_after
+                                                                                            && t.database_name
+                                                                                                == db_after
+                                                                                            && t.table_name
+                                                                                                == tbl_after
+                                                                                    })
+                                                                                    .map(|t| t.id)
+                                                                            });
+                                                                        if let Some(tid) = tid_opt {
+                                                                            view.run_mongo_find_query(
+                                                                                cell_id, tid, cx,
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
+                                                                Ok(Err(err)) => {
+                                                                    if let Some(m) = view
+                                                                        .database_table_action_confirm
+                                                                        .as_mut()
+                                                                    {
+                                                                        m.executing = false;
+                                                                        m.error = Some(format!(
+                                                                            "{err:#}"
+                                                                        ));
+                                                                    }
+                                                                }
+                                                                Err(join_err) => {
+                                                                    if let Some(m) = view
+                                                                        .database_table_action_confirm
+                                                                        .as_mut()
+                                                                    {
+                                                                        m.executing = false;
+                                                                        m.error = Some(
+                                                                            join_err.to_string(),
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .detach();
+                                                    cx.notify();
+                                                    return;
+                                                }
                                                 let sql = match build_table_action_sql(
                                                     kind,
                                                     &table_name,
@@ -26059,7 +28808,9 @@ impl Render for TilingGridView {
 
                 let type_options: &'static [&'static str] = match kind {
                     DatabaseConnectionKind::Postgres => PG_COLUMN_TYPES,
-                    DatabaseConnectionKind::SqliteFile => SQLITE_COLUMN_TYPES,
+                    DatabaseConnectionKind::SqliteFile | DatabaseConnectionKind::MongoDb => {
+                        SQLITE_COLUMN_TYPES
+                    }
                 };
                 let default_options = ColumnDefaultMode::options_for(kind);
 
@@ -27055,7 +29806,8 @@ impl Render for TilingGridView {
                                             {
                                                 let default_type = match m.kind {
                                                     DatabaseConnectionKind::Postgres => "text",
-                                                    DatabaseConnectionKind::SqliteFile => "TEXT",
+                                                    DatabaseConnectionKind::SqliteFile
+                                                    | DatabaseConnectionKind::MongoDb => "TEXT",
                                                 };
                                                 m.columns.push(CreateTableColumnDraft {
                                                     original_name: None,
@@ -28838,6 +31590,10 @@ impl Render for TilingGridView {
                 el.child(overlay)
             })
             .when_some(database_table_action_confirm_overlay, |el, overlay| {
+                el.child(overlay)
+            })
+            .when_some(mongo_dropdown_overlay, |el, overlay| el.child(overlay))
+            .when_some(mongo_delete_confirm_overlay, |el, overlay| {
                 el.child(overlay)
             })
             .when_some(database_connection_modal_overlay, |el, overlay| {

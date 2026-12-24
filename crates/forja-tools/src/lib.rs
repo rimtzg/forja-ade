@@ -7,6 +7,7 @@ pub mod files;
 pub mod git;
 pub mod media;
 pub mod mobile;
+pub mod mongodb;
 pub mod process;
 pub mod pty;
 pub mod rest;
@@ -55,6 +56,13 @@ pub use mobile::{
     MobileDevice, MobilePlatform, MobileSnapshot, boot_device, capture_device_logs,
     capture_screenshot, inspect_mobile_devices, parse_android_avds_and_devices,
     parse_ios_simctl_json, shutdown_device,
+};
+pub use mongodb::{
+    MongoDocumentItem, MongoFilterCondition, MongoFilterOperator, MongoFindSpec,
+    MongoLogicalCombinator, MongoQueryResult, MongoSortDirection, MongoSortSpec, MongoValue,
+    build_mongo_filter_doc, build_mongo_projection_doc, build_mongo_sort_doc,
+    format_mongo_datetime, format_mongo_id_display, mongo_uri_database_name,
+    parse_extjson_bson, parse_extjson_document, parse_mongo_scalar_value,
 };
 pub use process::{ProcessOrchestrator, ProcessSnapshot, ProcessStatus};
 pub use pty::{

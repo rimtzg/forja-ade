@@ -1,5 +1,13 @@
+use crate::mongodb::{
+    MongoFindSpec, MongoQueryResult, build_mongo_filter_doc, build_mongo_projection_doc,
+    build_mongo_sort_doc, collect_field_paths, document_to_item, format_mongo_id_display,
+    parse_extjson_bson, parse_extjson_document,
+};
 use anyhow::Context;
 use forja_core::config::DatabaseConnectionKind;
+use futures_util::StreamExt;
+use mongodb::bson::{Bson, Document, doc};
+use mongodb::options::ClientOptions;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
@@ -98,6 +106,9 @@ pub fn build_table_action_sql(
         TableDestructiveAction::Truncate => match kind {
             DatabaseConnectionKind::Postgres => format!("TRUNCATE TABLE {quoted};"),
             DatabaseConnectionKind::SqliteFile => format!("DELETE FROM {quoted};"),
+            DatabaseConnectionKind::MongoDb => {
+                anyhow::bail!("MongoDB no usa sentencias SQL")
+            }
         },
         TableDestructiveAction::Drop => {
             if table_kind.eq_ignore_ascii_case("view") {
@@ -2019,6 +2030,9 @@ pub async fn list_connection_tables(
     match kind {
         DatabaseConnectionKind::SqliteFile => list_tables(Path::new(target)).await,
         DatabaseConnectionKind::Postgres => list_postgres_tables(target).await,
+        DatabaseConnectionKind::MongoDb => {
+            anyhow::bail!("Use DbPoolManager::list_tables con el nombre de base de datos para MongoDB")
+        }
     }
 }
 
@@ -2038,6 +2052,9 @@ pub async fn run_connection_query_in_db(
         DatabaseConnectionKind::Postgres => {
             run_postgres_query_in_db(target, database, sql, read_only, max_rows).await
         }
+        DatabaseConnectionKind::MongoDb => {
+            anyhow::bail!("MongoDB no soporta consultas SQL")
+        }
     }
 }
 
@@ -2053,6 +2070,7 @@ struct PoolKey {
 enum PoolEntry {
     Sqlite(sqlx::SqlitePool),
     Postgres(sqlx::PgPool),
+    Mongo(mongodb::Client),
 }
 
 /// Gestor compartido de pools de conexión (SQLite y PostgreSQL) reutilizable entre grids y ventanas.
@@ -2145,6 +2163,195 @@ impl DbPoolManager {
         Ok(pool)
     }
 
+    async fn mongo_client(&self, uri: &str) -> anyhow::Result<mongodb::Client> {
+        let trimmed_uri = uri.trim();
+        if trimmed_uri.is_empty() {
+            anyhow::bail!("La URI de MongoDB no puede estar vacía");
+        }
+        let key = PoolKey {
+            kind: DatabaseConnectionKind::MongoDb,
+            target: trimmed_uri.to_string(),
+            database: None,
+            read_only: false,
+        };
+        if let Some(PoolEntry::Mongo(client)) = self.pools.read().await.get(&key).cloned() {
+            return Ok(client);
+        }
+        let mut opts = ClientOptions::parse(trimmed_uri)
+            .await
+            .with_context(|| "URI de MongoDB inválida")?;
+        opts.server_selection_timeout = Some(Duration::from_secs(10));
+        let client = mongodb::Client::with_options(opts)
+            .with_context(|| "no se pudo crear el cliente de MongoDB")?;
+        self.pools
+            .write()
+            .await
+            .insert(key, PoolEntry::Mongo(client.clone()));
+        Ok(client)
+    }
+
+    /// Lista las bases de datos de un servidor MongoDB reutilizando el cliente en caché.
+    pub async fn list_mongo_databases(&self, uri: &str) -> anyhow::Result<Vec<String>> {
+        let client = self.mongo_client(uri).await?;
+        let mut names = tokio::time::timeout(Duration::from_secs(10), client.list_database_names())
+            .await
+            .map_err(|_| anyhow::anyhow!("tiempo de espera agotado al conectar con MongoDB (10s)"))?
+            .with_context(|| "no se pudieron listar las bases de datos de MongoDB")?;
+        names.sort();
+        Ok(names)
+    }
+
+    /// Ejecuta una consulta `find` sobre una colección MongoDB.
+    pub async fn find_mongo_documents(
+        &self,
+        uri: &str,
+        database: &str,
+        collection: &str,
+        spec: &MongoFindSpec,
+    ) -> anyhow::Result<MongoQueryResult> {
+        let started = Instant::now();
+        let client = self.mongo_client(uri).await?;
+        let db = client.database(database.trim());
+        let coll = db.collection::<Document>(collection.trim());
+
+        let filter = build_mongo_filter_doc(spec.combinator, &spec.filters)?;
+        let filter_preview =
+            serde_json::to_string(&Bson::Document(filter.clone()).into_relaxed_extjson())
+                .unwrap_or_else(|_| "{}".to_string());
+        let sort_doc = build_mongo_sort_doc(&spec.sort);
+        let proj_doc = build_mongo_projection_doc(&spec.hidden_fields);
+        let limit = spec.limit.max(1);
+
+        let mut find_action = coll.find(filter).limit(limit + 1);
+        if !sort_doc.is_empty() {
+            find_action = find_action.sort(sort_doc);
+        }
+        if let Some(proj) = proj_doc {
+            find_action = find_action.projection(proj);
+        }
+
+        let mut cursor = tokio::time::timeout(Duration::from_secs(15), find_action.into_future())
+            .await
+            .map_err(|_| anyhow::anyhow!("tiempo de espera agotado al consultar MongoDB (15s)"))?
+            .with_context(|| "error al ejecutar find en MongoDB")?;
+
+        let mut raw_docs: Vec<Document> = Vec::new();
+        while let Some(res) = cursor.next().await {
+            let doc = res.with_context(|| "error al leer documento de MongoDB")?;
+            raw_docs.push(doc);
+            if raw_docs.len() > limit as usize {
+                break;
+            }
+        }
+        let truncated = raw_docs.len() > limit as usize;
+        if truncated {
+            raw_docs.truncate(limit as usize);
+        }
+
+        let mut field_set = std::collections::BTreeSet::new();
+        let mut documents = Vec::with_capacity(raw_docs.len());
+        for doc in &raw_docs {
+            collect_field_paths(doc, "", 0, &mut field_set);
+            documents.push(document_to_item(doc));
+        }
+
+        Ok(MongoQueryResult {
+            documents,
+            known_fields: field_set.into_iter().collect(),
+            filter_preview,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            truncated,
+        })
+    }
+
+    /// Inserta un nuevo documento en una colección MongoDB y devuelve su `_id` formateado.
+    pub async fn insert_mongo_document(
+        &self,
+        uri: &str,
+        database: &str,
+        collection: &str,
+        doc_json: &str,
+    ) -> anyhow::Result<String> {
+        let doc = parse_extjson_document(doc_json)?;
+        let client = self.mongo_client(uri).await?;
+        let coll = client
+            .database(database.trim())
+            .collection::<Document>(collection.trim());
+        let res = coll
+            .insert_one(doc)
+            .await
+            .with_context(|| "error al insertar documento en MongoDB")?;
+        Ok(format_mongo_id_display(&res.inserted_id))
+    }
+
+    /// Reemplaza un documento existente por su `_id` en Extended JSON.
+    pub async fn replace_mongo_document(
+        &self,
+        uri: &str,
+        database: &str,
+        collection: &str,
+        id_extjson: &str,
+        doc_json: &str,
+    ) -> anyhow::Result<()> {
+        let id_bson = parse_extjson_bson(id_extjson)?;
+        let mut doc = parse_extjson_document(doc_json)?;
+        doc.insert("_id", id_bson.clone());
+        let client = self.mongo_client(uri).await?;
+        let coll = client
+            .database(database.trim())
+            .collection::<Document>(collection.trim());
+        coll.replace_one(doc! { "_id": id_bson }, doc)
+            .await
+            .with_context(|| "error al actualizar documento en MongoDB")?;
+        Ok(())
+    }
+
+    /// Elimina un documento por su `_id` en Extended JSON.
+    pub async fn delete_mongo_document(
+        &self,
+        uri: &str,
+        database: &str,
+        collection: &str,
+        id_extjson: &str,
+    ) -> anyhow::Result<()> {
+        let id_bson = parse_extjson_bson(id_extjson)?;
+        let client = self.mongo_client(uri).await?;
+        let coll = client
+            .database(database.trim())
+            .collection::<Document>(collection.trim());
+        coll.delete_one(doc! { "_id": id_bson })
+            .await
+            .with_context(|| "error al eliminar documento en MongoDB")?;
+        Ok(())
+    }
+
+    /// Ejecuta una acción destructiva sobre una colección MongoDB (vaciar o eliminar).
+    pub async fn mongo_collection_action(
+        &self,
+        uri: &str,
+        database: &str,
+        collection: &str,
+        action: TableDestructiveAction,
+    ) -> anyhow::Result<()> {
+        let client = self.mongo_client(uri).await?;
+        let coll = client
+            .database(database.trim())
+            .collection::<Document>(collection.trim());
+        match action {
+            TableDestructiveAction::Empty | TableDestructiveAction::Truncate => {
+                coll.delete_many(doc! {})
+                    .await
+                    .with_context(|| "error al vaciar la colección en MongoDB")?;
+            }
+            TableDestructiveAction::Drop => {
+                coll.drop()
+                    .await
+                    .with_context(|| "error al eliminar la colección en MongoDB")?;
+            }
+        }
+        Ok(())
+    }
+
     /// Cierra y elimina todos los pools asociados a `(kind, target)`.
     pub async fn close_target(&self, kind: DatabaseConnectionKind, target: &str) {
         let trimmed = target.trim();
@@ -2161,6 +2368,7 @@ impl DbPoolManager {
             match entry {
                 PoolEntry::Sqlite(pool) => pool.close().await,
                 PoolEntry::Postgres(pool) => pool.close().await,
+                PoolEntry::Mongo(client) => client.shutdown().await,
             }
         }
     }
@@ -2260,6 +2468,28 @@ impl DbPoolManager {
                             name: display_name,
                             kind: kind.into(),
                         }
+                    })
+                    .collect())
+            }
+            DatabaseConnectionKind::MongoDb => {
+                let db_name = database
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("Se requiere el nombre de la base de datos MongoDB"))?;
+                let client = self.mongo_client(target).await?;
+                let mut names = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    client.database(db_name).list_collection_names(),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("tiempo de espera agotado al listar colecciones de MongoDB (10s)"))?
+                .with_context(|| format!("no se pudieron listar las colecciones de '{db_name}'"))?;
+                names.sort();
+                Ok(names
+                    .into_iter()
+                    .map(|name| DbTable {
+                        name,
+                        kind: "collection".into(),
                     })
                     .collect())
             }
@@ -2403,6 +2633,9 @@ impl DbPoolManager {
                         }
                     })
                     .collect())
+            }
+            DatabaseConnectionKind::MongoDb => {
+                anyhow::bail!("MongoDB no tiene esquema de columnas SQL fijo")
             }
         }
     }
@@ -2549,6 +2782,9 @@ impl DbPoolManager {
                         truncated: false,
                     })
                 }
+            }
+            DatabaseConnectionKind::MongoDb => {
+                anyhow::bail!("MongoDB no soporta consultas SQL; usa DbPoolManager::find_mongo_documents")
             }
         }
     }
