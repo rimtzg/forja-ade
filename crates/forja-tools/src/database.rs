@@ -3,7 +3,7 @@ use forja_core::config::DatabaseConnectionKind;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
-use sqlx::{Column, ConnectOptions, Row, TypeInfo, ValueRef};
+use sqlx::{Column, ConnectOptions, Executor, Row, SqlSafeStr, TypeInfo, ValueRef};
 use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
@@ -21,6 +21,8 @@ pub struct DbTable {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DbQueryResult {
     pub columns: Vec<String>,
+    #[serde(default)]
+    pub column_types: Vec<String>,
     pub rows: Vec<Vec<String>>,
     pub rows_affected: Option<u64>,
     pub elapsed_ms: u64,
@@ -61,6 +63,1394 @@ pub struct CreateTableSpec {
 
 fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.trim().replace('"', "\"\""))
+}
+
+/// Acción destructiva desde el menú contextual de una tabla o vista en el árbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableDestructiveAction {
+    Empty,
+    Truncate,
+    Drop,
+}
+
+fn quote_qualified_table(table_name: &str) -> String {
+    let trimmed = table_name.trim();
+    if let Some((schema, tn)) = trimmed.split_once('.') {
+        format!("{}.{}", quote_ident(schema), quote_ident(tn))
+    } else {
+        quote_ident(trimmed)
+    }
+}
+
+/// Construye la sentencia SQL para vaciar (`DELETE`), truncar (`TRUNCATE`) o eliminar (`DROP`) una tabla/vista.
+pub fn build_table_action_sql(
+    kind: DatabaseConnectionKind,
+    table_name: &str,
+    table_kind: &str,
+    action: TableDestructiveAction,
+) -> anyhow::Result<String> {
+    if table_name.trim().is_empty() {
+        anyhow::bail!("El nombre de la tabla no puede estar vacío");
+    }
+    let quoted = quote_qualified_table(table_name);
+    let sql = match action {
+        TableDestructiveAction::Empty => format!("DELETE FROM {quoted};"),
+        TableDestructiveAction::Truncate => match kind {
+            DatabaseConnectionKind::Postgres => format!("TRUNCATE TABLE {quoted};"),
+            DatabaseConnectionKind::SqliteFile => format!("DELETE FROM {quoted};"),
+        },
+        TableDestructiveAction::Drop => {
+            if table_kind.eq_ignore_ascii_case("view") {
+                format!("DROP VIEW {quoted};")
+            } else {
+                format!("DROP TABLE {quoted};")
+            }
+        }
+    };
+    Ok(sql)
+}
+
+fn format_sql_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("null") {
+        return "NULL".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("default") {
+        return "DEFAULT".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("true") {
+        return "TRUE".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("false") {
+        return "FALSE".to_string();
+    }
+    let unsigned = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    let has_bad_leading_zero = unsigned.len() > 1
+        && unsigned.starts_with('0')
+        && unsigned
+            .as_bytes()
+            .get(1)
+            .is_some_and(|b| b.is_ascii_digit());
+    if !has_bad_leading_zero
+        && (i64::from_str(trimmed).is_ok()
+            || f64::from_str(trimmed).is_ok_and(|f| f.is_finite()))
+    {
+        return trimmed.to_string();
+    }
+    format!("'{}'", raw.replace('\'', "''"))
+}
+
+/// Construye una sentencia `INSERT INTO` omitiendo columnas con valor vacío para usar sus defaults.
+pub fn build_insert_row_sql(
+    table_name: &str,
+    values: &[(String, String)],
+) -> anyhow::Result<String> {
+    if table_name.trim().is_empty() {
+        anyhow::bail!("El nombre de la tabla no puede estar vacío");
+    }
+    let quoted = quote_qualified_table(table_name);
+    let non_empty: Vec<(&str, &str)> = values
+        .iter()
+        .filter(|(_, val)| !val.trim().is_empty())
+        .map(|(col, val)| (col.as_str(), val.as_str()))
+        .collect();
+    if non_empty.is_empty() {
+        return Ok(format!("INSERT INTO {quoted} DEFAULT VALUES;"));
+    }
+    let cols = non_empty
+        .iter()
+        .map(|(col, _)| quote_ident(col))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let vals = non_empty
+        .iter()
+        .map(|(_, val)| format_sql_value(val))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!("INSERT INTO {quoted} ({cols}) VALUES ({vals});"))
+}
+
+/// Columna objetivo de un filtro de tabla (estilo Postico 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableFilterColumn {
+    AnyColumn,
+    Column(String),
+    CustomSql,
+}
+
+/// Categoría de columna usada para determinar los operadores de filtro disponibles (estilo Postico 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableColumnFilterCategory {
+    Any,
+    Text,
+    Numeric,
+    Temporal,
+    Boolean,
+    Uuid,
+}
+
+impl TableColumnFilterCategory {
+    pub fn from_sql_type(sql_type: &str) -> Self {
+        let upper = sql_type.trim().to_ascii_uppercase();
+        if upper.is_empty() {
+            return Self::Text;
+        }
+        if upper.contains("BOOL") {
+            return Self::Boolean;
+        }
+        if upper.contains("UUID") {
+            return Self::Uuid;
+        }
+        if upper.contains("DATE") || upper.contains("TIME") || upper.contains("INTERVAL") {
+            return Self::Temporal;
+        }
+        if upper.contains("INT")
+            || upper.contains("SERIAL")
+            || upper.contains("REAL")
+            || upper.contains("FLOAT")
+            || upper.contains("DOUBLE")
+            || upper.contains("NUMERIC")
+            || upper.contains("DECIMAL")
+            || upper.contains("MONEY")
+            || upper.contains("NUMBER")
+        {
+            return Self::Numeric;
+        }
+        Self::Text
+    }
+}
+
+/// Operador de un filtro de tabla (estilo Postico 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableFilterOperator {
+    Contains,
+    IsExactly,
+    BeginsWith,
+    EndsWith,
+    Like,
+    IsInList,
+    IsNotInList,
+    Equals,
+    NotEquals,
+    IsDistinctFrom,
+    LessThan,
+    GreaterThan,
+    LessOrEqual,
+    GreaterOrEqual,
+    IsNull,
+    IsNotNull,
+}
+
+impl TableFilterOperator {
+    pub const ALL: &'static [Self] = &[
+        Self::Contains,
+        Self::IsExactly,
+        Self::BeginsWith,
+        Self::EndsWith,
+        Self::Like,
+        Self::IsInList,
+        Self::IsNotInList,
+        Self::Equals,
+        Self::NotEquals,
+        Self::IsDistinctFrom,
+        Self::LessThan,
+        Self::GreaterThan,
+        Self::LessOrEqual,
+        Self::GreaterOrEqual,
+        Self::IsNull,
+        Self::IsNotNull,
+    ];
+
+    pub fn options_for(category: TableColumnFilterCategory) -> &'static [Self] {
+        match category {
+            TableColumnFilterCategory::Any => &[
+                Self::Contains,
+                Self::IsExactly,
+                Self::BeginsWith,
+                Self::EndsWith,
+                Self::Like,
+                Self::IsNull,
+                Self::IsNotNull,
+            ],
+            TableColumnFilterCategory::Text => &[
+                Self::Contains,
+                Self::IsExactly,
+                Self::BeginsWith,
+                Self::EndsWith,
+                Self::Like,
+                Self::IsInList,
+                Self::IsNotInList,
+                Self::NotEquals,
+                Self::IsDistinctFrom,
+                Self::IsNull,
+                Self::IsNotNull,
+            ],
+            TableColumnFilterCategory::Numeric | TableColumnFilterCategory::Temporal => &[
+                Self::IsInList,
+                Self::IsNotInList,
+                Self::Equals,
+                Self::NotEquals,
+                Self::IsDistinctFrom,
+                Self::LessThan,
+                Self::GreaterThan,
+                Self::LessOrEqual,
+                Self::GreaterOrEqual,
+                Self::IsNull,
+                Self::IsNotNull,
+            ],
+            TableColumnFilterCategory::Boolean => &[
+                Self::Equals,
+                Self::NotEquals,
+                Self::IsDistinctFrom,
+                Self::IsNull,
+                Self::IsNotNull,
+            ],
+            TableColumnFilterCategory::Uuid => &[
+                Self::Equals,
+                Self::NotEquals,
+                Self::IsInList,
+                Self::IsNotInList,
+                Self::IsDistinctFrom,
+                Self::IsNull,
+                Self::IsNotNull,
+            ],
+        }
+    }
+
+    pub fn default_for(category: TableColumnFilterCategory) -> Self {
+        match category {
+            TableColumnFilterCategory::Any | TableColumnFilterCategory::Text => Self::Contains,
+            TableColumnFilterCategory::Numeric
+            | TableColumnFilterCategory::Temporal
+            | TableColumnFilterCategory::Boolean
+            | TableColumnFilterCategory::Uuid => Self::Equals,
+        }
+    }
+
+    pub fn needs_value(self) -> bool {
+        !matches!(self, Self::IsNull | Self::IsNotNull)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Contains => "contains",
+            Self::IsExactly => "is exactly",
+            Self::BeginsWith => "begins with",
+            Self::EndsWith => "ends with",
+            Self::Like => "like",
+            Self::IsInList => "is in list",
+            Self::IsNotInList => "is not in list",
+            Self::Equals => "=",
+            Self::NotEquals => "≠",
+            Self::IsDistinctFrom => "is distinct from",
+            Self::LessThan => "<",
+            Self::GreaterThan => ">",
+            Self::LessOrEqual => "≤",
+            Self::GreaterOrEqual => "≥",
+            Self::IsNull => "is NULL",
+            Self::IsNotNull => "is not NULL",
+        }
+    }
+}
+
+/// Definición de un filtro individual por columna.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableFilterSpec {
+    pub column: TableFilterColumn,
+    pub operator: TableFilterOperator,
+    pub value: String,
+}
+
+fn format_single_filter_predicate(
+    kind: DatabaseConnectionKind,
+    col: &str,
+    operator: TableFilterOperator,
+    value: &str,
+) -> Option<String> {
+    let col_q = quote_ident(col);
+    let like_kw = if kind == DatabaseConnectionKind::Postgres {
+        "ILIKE"
+    } else {
+        "LIKE"
+    };
+    let esc = |s: &str| s.replace('\'', "''");
+    match operator {
+        TableFilterOperator::Contains => {
+            Some(format!("CAST({col_q} AS TEXT) {like_kw} '%{}%'", esc(value)))
+        }
+        TableFilterOperator::BeginsWith => {
+            Some(format!("CAST({col_q} AS TEXT) {like_kw} '{}%'", esc(value)))
+        }
+        TableFilterOperator::EndsWith => {
+            Some(format!("CAST({col_q} AS TEXT) {like_kw} '%{}'", esc(value)))
+        }
+        TableFilterOperator::Like => {
+            Some(format!("CAST({col_q} AS TEXT) {like_kw} '{}'", esc(value)))
+        }
+        TableFilterOperator::IsExactly | TableFilterOperator::Equals => {
+            let rhs = if kind == DatabaseConnectionKind::Postgres {
+                format!("'{}'", esc(value))
+            } else {
+                format_sql_value(value)
+            };
+            Some(format!("{col_q} = {rhs}"))
+        }
+        TableFilterOperator::NotEquals => {
+            let rhs = if kind == DatabaseConnectionKind::Postgres {
+                format!("'{}'", esc(value))
+            } else {
+                format_sql_value(value)
+            };
+            Some(format!("{col_q} <> {rhs}"))
+        }
+        TableFilterOperator::IsDistinctFrom => {
+            let rhs = if kind == DatabaseConnectionKind::Postgres {
+                format!("'{}'", esc(value))
+            } else {
+                format_sql_value(value)
+            };
+            Some(format!("{col_q} IS DISTINCT FROM {rhs}"))
+        }
+        TableFilterOperator::LessThan => {
+            let rhs = if kind == DatabaseConnectionKind::Postgres {
+                format!("'{}'", esc(value))
+            } else {
+                format_sql_value(value)
+            };
+            Some(format!("{col_q} < {rhs}"))
+        }
+        TableFilterOperator::GreaterThan => {
+            let rhs = if kind == DatabaseConnectionKind::Postgres {
+                format!("'{}'", esc(value))
+            } else {
+                format_sql_value(value)
+            };
+            Some(format!("{col_q} > {rhs}"))
+        }
+        TableFilterOperator::LessOrEqual => {
+            let rhs = if kind == DatabaseConnectionKind::Postgres {
+                format!("'{}'", esc(value))
+            } else {
+                format_sql_value(value)
+            };
+            Some(format!("{col_q} <= {rhs}"))
+        }
+        TableFilterOperator::GreaterOrEqual => {
+            let rhs = if kind == DatabaseConnectionKind::Postgres {
+                format!("'{}'", esc(value))
+            } else {
+                format_sql_value(value)
+            };
+            Some(format!("{col_q} >= {rhs}"))
+        }
+        TableFilterOperator::IsInList | TableFilterOperator::IsNotInList => {
+            let items: Vec<String> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    if kind == DatabaseConnectionKind::Postgres {
+                        format!("'{}'", esc(s))
+                    } else {
+                        format_sql_value(s)
+                    }
+                })
+                .collect();
+            if items.is_empty() {
+                None
+            } else {
+                let kw = if operator == TableFilterOperator::IsNotInList {
+                    "NOT IN"
+                } else {
+                    "IN"
+                };
+                Some(format!("{col_q} {kw} ({})", items.join(", ")))
+            }
+        }
+        TableFilterOperator::IsNull => Some(format!("{col_q} IS NULL")),
+        TableFilterOperator::IsNotNull => Some(format!("{col_q} IS NOT NULL")),
+    }
+}
+
+/// Construye `SELECT <cols|*> FROM <table> [WHERE ...] [ORDER BY ...] LIMIT <limit>;`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_table_query_sql(
+    kind: DatabaseConnectionKind,
+    table_name: &str,
+    visible_columns: Option<&[String]>,
+    all_columns: &[String],
+    filters: &[TableFilterSpec],
+    sort: Option<(&str, TableSortDirection)>,
+    limit: usize,
+) -> String {
+    let quoted = quote_qualified_table(table_name);
+    let projection = match visible_columns {
+        Some(cols) if !cols.is_empty() => cols
+            .iter()
+            .map(|c| quote_ident(c))
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => "*".to_string(),
+    };
+    let mut clauses = Vec::new();
+    for f in filters {
+        let trimmed = f.value.trim();
+        match &f.column {
+            TableFilterColumn::CustomSql => {
+                if !trimmed.is_empty() {
+                    clauses.push(format!("({trimmed})"));
+                }
+            }
+            TableFilterColumn::Column(col) => {
+                if f.operator.needs_value() && trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(p) = format_single_filter_predicate(kind, col, f.operator, &f.value) {
+                    clauses.push(p);
+                }
+            }
+            TableFilterColumn::AnyColumn => {
+                if f.operator.needs_value() && trimmed.is_empty() {
+                    continue;
+                }
+                if all_columns.is_empty() {
+                    continue;
+                }
+                let parts: Vec<String> = all_columns
+                    .iter()
+                    .filter_map(|col| {
+                        format_single_filter_predicate(kind, col, f.operator, &f.value)
+                    })
+                    .collect();
+                if parts.len() == 1 {
+                    clauses.push(parts[0].clone());
+                } else if !parts.is_empty() {
+                    clauses.push(format!("({})", parts.join(" OR ")));
+                }
+            }
+        }
+    }
+    let mut sql = format!("SELECT {projection} FROM {quoted}");
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    if let Some((col, dir)) = sort {
+        let dir_kw = match dir {
+            TableSortDirection::Asc => "ASC",
+            TableSortDirection::Desc => "DESC",
+        };
+        sql.push_str(&format!(" ORDER BY {} {dir_kw}", quote_ident(col)));
+    }
+    sql.push_str(&format!(" LIMIT {limit};"));
+    sql
+}
+
+/// Construye `SELECT * FROM <table> [WHERE ...] [ORDER BY ...] LIMIT <limit>;` a partir de filtros activos.
+pub fn build_filtered_table_select_sql(
+    kind: DatabaseConnectionKind,
+    table_name: &str,
+    all_columns: &[String],
+    filters: &[TableFilterSpec],
+    sort: Option<(&str, TableSortDirection)>,
+    limit: usize,
+) -> String {
+    build_table_query_sql(kind, table_name, None, all_columns, filters, sort, limit)
+}
+
+fn strip_outer_parens(s: &str) -> &str {
+    let t = s.trim();
+    if !(t.starts_with('(') && t.ends_with(')')) {
+        return t;
+    }
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 && i + 1 < bytes.len() {
+                        return t;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if depth == 0 {
+        t[1..t.len() - 1].trim()
+    } else {
+        t
+    }
+}
+
+fn split_top_level_keyword<'a>(input: &'a str, kw: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let bytes = input.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            _ if depth == 0 && i + kw_bytes.len() <= bytes.len() => {
+                if input[i..i + kw_bytes.len()].eq_ignore_ascii_case(kw) {
+                    let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
+                    let next_ok = i + kw_bytes.len() == bytes.len()
+                        || bytes[i + kw_bytes.len()].is_ascii_whitespace()
+                        || bytes[i + kw_bytes.len()] == b'(';
+                    if prev_ok && next_ok {
+                        parts.push(input[start..i].trim());
+                        i += kw_bytes.len();
+                        start = i;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn find_top_level_keyword(input: &str, kw: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            _ if depth == 0 && i + kw_bytes.len() <= bytes.len() => {
+                if input[i..i + kw_bytes.len()].eq_ignore_ascii_case(kw) {
+                    let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
+                    let next_ok = i + kw_bytes.len() == bytes.len()
+                        || bytes[i + kw_bytes.len()].is_ascii_whitespace()
+                        || bytes[i + kw_bytes.len()] == b'(';
+                    if prev_ok && next_ok {
+                        return Some(i);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unquote_sql_single(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        t[1..t.len() - 1].replace("''", "'")
+    } else {
+        t.to_string()
+    }
+}
+
+fn unquote_sql_ident(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        t[1..t.len() - 1].replace("\"\"", "\"")
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_single_filter_predicate(pred: &str) -> Option<(String, TableFilterOperator, String)> {
+    let p = pred.trim();
+    // Extraer columna desde CAST("col" AS TEXT) ... o "col" ...
+    let (col_name, after_col) = if p.len() > 5 && p[..5].eq_ignore_ascii_case("cast(") {
+        let rest = &p[5..];
+        let as_idx = rest.to_ascii_lowercase().find(" as ")?;
+        let col_part = rest[..as_idx].trim();
+        let close_idx = rest[as_idx..].find(')')?;
+        let after = rest[as_idx + close_idx + 1..].trim();
+        (unquote_sql_ident(col_part), after)
+    } else if p.starts_with('"') {
+        let bytes = p.as_bytes();
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        (unquote_sql_ident(&p[..=i]), p[i + 1..].trim())
+    } else {
+        if p.starts_with('(') {
+            return None;
+        }
+        let end = p.find(|c: char| c.is_ascii_whitespace() || c == '=' || c == '<' || c == '>')?;
+        let raw_col = &p[..end];
+        if raw_col.contains('(') || raw_col.contains(')') {
+            return None;
+        }
+        (raw_col.to_string(), p[end..].trim())
+    };
+    let lower_after = after_col.to_ascii_lowercase();
+    if lower_after == "is null" {
+        return Some((col_name, TableFilterOperator::IsNull, String::new()));
+    }
+    if lower_after == "is not null" {
+        return Some((col_name, TableFilterOperator::IsNotNull, String::new()));
+    }
+    if let Some(rest) = after_col
+        .strip_prefix("ILIKE ")
+        .or_else(|| after_col.strip_prefix("ilike "))
+        .or_else(|| after_col.strip_prefix("LIKE "))
+        .or_else(|| after_col.strip_prefix("like "))
+    {
+        let pat = unquote_sql_single(rest);
+        if let Some(inner) = pat.strip_prefix('%').and_then(|s| s.strip_suffix('%'))
+            && !inner.contains('%')
+        {
+            return Some((col_name, TableFilterOperator::Contains, inner.to_string()));
+        }
+        if let Some(inner) = pat.strip_suffix('%')
+            && !inner.contains('%')
+        {
+            return Some((col_name, TableFilterOperator::BeginsWith, inner.to_string()));
+        }
+        if let Some(inner) = pat.strip_prefix('%')
+            && !inner.contains('%')
+        {
+            return Some((col_name, TableFilterOperator::EndsWith, inner.to_string()));
+        }
+        return Some((col_name, TableFilterOperator::Like, pat));
+    }
+    if lower_after.starts_with("is distinct from ") {
+        let rest = after_col["is distinct from ".len()..].trim();
+        return Some((
+            col_name,
+            TableFilterOperator::IsDistinctFrom,
+            unquote_sql_single(rest),
+        ));
+    }
+    if let Some(rest) = after_col.strip_prefix("<=") {
+        return Some((
+            col_name,
+            TableFilterOperator::LessOrEqual,
+            unquote_sql_single(rest),
+        ));
+    }
+    if let Some(rest) = after_col.strip_prefix(">=") {
+        return Some((
+            col_name,
+            TableFilterOperator::GreaterOrEqual,
+            unquote_sql_single(rest),
+        ));
+    }
+    if let Some(rest) = after_col
+        .strip_prefix("<>")
+        .or_else(|| after_col.strip_prefix("!="))
+    {
+        return Some((
+            col_name,
+            TableFilterOperator::NotEquals,
+            unquote_sql_single(rest),
+        ));
+    }
+    if let Some(rest) = after_col.strip_prefix('<') {
+        return Some((
+            col_name,
+            TableFilterOperator::LessThan,
+            unquote_sql_single(rest),
+        ));
+    }
+    if let Some(rest) = after_col.strip_prefix('>') {
+        return Some((
+            col_name,
+            TableFilterOperator::GreaterThan,
+            unquote_sql_single(rest),
+        ));
+    }
+    if let Some(rest) = after_col.strip_prefix('=') {
+        return Some((
+            col_name,
+            TableFilterOperator::IsExactly,
+            unquote_sql_single(rest),
+        ));
+    }
+    if lower_after.starts_with("not in ") || lower_after.starts_with("not in(") {
+        let inner = after_col[6..].trim();
+        let inner = strip_outer_parens(inner);
+        let mut items = Vec::new();
+        let mut cur = String::new();
+        let mut in_single = false;
+        let bytes = inner.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_single {
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        cur.push('\'');
+                        cur.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+                cur.push(b as char);
+            } else if b == b'\'' {
+                in_single = true;
+                cur.push('\'');
+            } else if b == b',' {
+                let item = unquote_sql_single(&cur);
+                if !item.is_empty() {
+                    items.push(item);
+                }
+                cur.clear();
+            } else {
+                cur.push(b as char);
+            }
+            i += 1;
+        }
+        let item = unquote_sql_single(&cur);
+        if !item.is_empty() {
+            items.push(item);
+        }
+        return Some((col_name, TableFilterOperator::IsNotInList, items.join(", ")));
+    }
+    if lower_after.starts_with("in ") || lower_after.starts_with("in(") {
+        let inner = after_col[2..].trim();
+        let inner = strip_outer_parens(inner);
+        let mut items = Vec::new();
+        let mut cur = String::new();
+        let mut in_single = false;
+        let bytes = inner.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_single {
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        cur.push('\'');
+                        cur.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+                cur.push(b as char);
+            } else if b == b'\'' {
+                in_single = true;
+                cur.push('\'');
+            } else if b == b',' {
+                let item = unquote_sql_single(&cur);
+                if !item.is_empty() {
+                    items.push(item);
+                }
+                cur.clear();
+            } else {
+                cur.push(b as char);
+            }
+            i += 1;
+        }
+        let item = unquote_sql_single(&cur);
+        if !item.is_empty() {
+            items.push(item);
+        }
+        return Some((col_name, TableFilterOperator::IsInList, items.join(", ")));
+    }
+    None
+}
+
+/// Parsea los filtros `WHERE` de un `SELECT * FROM <table> ...` en filtros estructurados estilo Postico 2.
+/// Devuelve `None` si la consulta no es un `SELECT * FROM <table>` simple compatible.
+fn strip_select_from_table_prefix<'a>(sql: &'a str, table_name: &str) -> Option<&'a str> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("select ") {
+        return None;
+    }
+    let after_select = trimmed[7..].trim_start();
+    let from_idx = find_top_level_keyword(after_select, "from")?;
+    let projection = after_select[..from_idx].trim();
+    if projection.is_empty()
+        || projection.contains('(')
+        || projection.contains(')')
+        || (projection.len() >= 9 && projection[..9].eq_ignore_ascii_case("distinct "))
+    {
+        return None;
+    }
+    let after_from = after_select[from_idx + 4..].trim_start();
+    let quoted_tbl = quote_qualified_table(table_name);
+    let raw_tbl = table_name.trim();
+    let lower_after = after_from.to_ascii_lowercase();
+    let rest = if lower_after.starts_with(&quoted_tbl.to_ascii_lowercase()) {
+        &after_from[quoted_tbl.len()..]
+    } else if lower_after.starts_with(&raw_tbl.to_ascii_lowercase()) {
+        &after_from[raw_tbl.len()..]
+    } else {
+        return None;
+    };
+    if !rest.is_empty() && !rest.as_bytes()[0].is_ascii_whitespace() {
+        return None;
+    }
+    Some(rest.trim())
+}
+
+pub fn parse_table_select_filters(
+    sql: &str,
+    table_name: &str,
+    all_columns: &[String],
+) -> Option<Vec<TableFilterSpec>> {
+    let mut rest = strip_select_from_table_prefix(sql, table_name)?;
+    if let Some(limit_idx) = find_top_level_keyword(rest, "limit") {
+        rest = rest[..limit_idx].trim();
+    }
+    if let Some(order_idx) = find_top_level_keyword(rest, "order by") {
+        rest = rest[..order_idx].trim();
+    }
+    for forbidden in ["join", "group by", "having", "union", "intersect", "except"] {
+        if find_top_level_keyword(rest, forbidden).is_some() {
+            return None;
+        }
+    }
+    if rest.is_empty() {
+        return Some(Vec::new());
+    }
+    let where_body = if rest.len() > 6 && rest[..6].eq_ignore_ascii_case("where ") {
+        rest[6..].trim()
+    } else {
+        return None;
+    };
+    if where_body.is_empty() {
+        return Some(Vec::new());
+    }
+    let and_parts = split_top_level_keyword(where_body, "AND");
+    let mut result = Vec::new();
+    for part in and_parts {
+        let inner = strip_outer_parens(part);
+        let or_parts = split_top_level_keyword(inner, "OR");
+        if or_parts.len() > 1 {
+            let parsed_or: Option<Vec<_>> = or_parts
+                .iter()
+                .map(|op| parse_single_filter_predicate(op))
+                .collect();
+            if let Some(list) = parsed_or
+                && let Some((_, first_op, first_val)) = list.first()
+                && list.iter().all(|(_, op, val)| op == first_op && val == first_val)
+                && (all_columns.is_empty() || list.len() == all_columns.len())
+            {
+                result.push(TableFilterSpec {
+                    column: TableFilterColumn::AnyColumn,
+                    operator: *first_op,
+                    value: first_val.clone(),
+                });
+                continue;
+            }
+        }
+        if let Some((col, op, val)) = parse_single_filter_predicate(part) {
+            result.push(TableFilterSpec {
+                column: TableFilterColumn::Column(col),
+                operator: op,
+                value: val,
+            });
+        } else {
+            result.push(TableFilterSpec {
+                column: TableFilterColumn::CustomSql,
+                operator: TableFilterOperator::Contains,
+                value: strip_outer_parens(part).to_string(),
+            });
+        }
+    }
+    Some(result)
+}
+
+/// Dirección de ordenamiento para encabezados de tabla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableSortDirection {
+    Asc,
+    Desc,
+}
+
+/// Construye una consulta `SELECT * FROM <table> [ORDER BY <col> ASC|DESC] LIMIT <limit>;`.
+pub fn build_table_select_sql(
+    table_name: &str,
+    sort: Option<(&str, TableSortDirection)>,
+    limit: usize,
+) -> String {
+    let quoted = quote_qualified_table(table_name);
+    match sort {
+        Some((col, dir)) => {
+            let dir_kw = match dir {
+                TableSortDirection::Asc => "ASC",
+                TableSortDirection::Desc => "DESC",
+            };
+            format!(
+                "SELECT * FROM {quoted} ORDER BY {} {dir_kw} LIMIT {limit};",
+                quote_ident(col)
+            )
+        }
+        None => format!("SELECT * FROM {quoted} LIMIT {limit};"),
+    }
+}
+
+/// Detecta si `sql` es una consulta estándar `SELECT * FROM <table> [ORDER BY ...] [LIMIT <n>]`.
+/// Devuelve `Some(limit)` (100 por defecto si se omite `LIMIT`) o `None` si es una consulta personalizada.
+pub fn is_default_table_select_sql(sql: &str, table_name: &str) -> Option<usize> {
+    let normalized = sql
+        .trim()
+        .trim_end_matches(';')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = normalized.to_ascii_lowercase();
+    let quoted_prefix = format!("select * from {}", quote_qualified_table(table_name).to_ascii_lowercase());
+    let raw_prefix = format!("select * from {}", table_name.trim().to_ascii_lowercase());
+    let rest = if let Some(r) = lower.strip_prefix(&quoted_prefix) {
+        r.trim()
+    } else if let Some(r) = lower.strip_prefix(&raw_prefix) {
+        r.trim()
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return Some(100);
+    }
+    for forbidden in ["where ", "join ", "group by ", "having ", "union ", "intersect ", "except "]
+    {
+        if rest.starts_with(forbidden) || rest.contains(&format!(" {forbidden}")) {
+            return None;
+        }
+    }
+    let after_order = if let Some(r) = rest.strip_prefix("order by ") {
+        if let Some(idx) = r.rfind(" limit ") {
+            r[idx + 1..].trim()
+        } else {
+            return Some(100);
+        }
+    } else {
+        rest
+    };
+    if let Some(limit_str) = after_order.strip_prefix("limit ") {
+        let limit_str = limit_str.trim();
+        let limit = limit_str.parse::<usize>().ok()?;
+        Some(limit.max(1))
+    } else {
+        None
+    }
+}
+
+/// Construye una sentencia `DELETE FROM <table> WHERE ...;` usando los valores de la fila para identificarla.
+pub fn build_delete_row_sql(
+    kind: DatabaseConnectionKind,
+    table_name: &str,
+    columns: &[String],
+    row_values: &[String],
+) -> anyhow::Result<String> {
+    if table_name.trim().is_empty() {
+        anyhow::bail!("El nombre de la tabla no puede estar vacío");
+    }
+    if columns.is_empty() || columns.len() != row_values.len() {
+        anyhow::bail!("Las columnas y valores de la fila no coinciden");
+    }
+    let quoted = quote_qualified_table(table_name);
+    let where_clauses: Vec<String> = columns
+        .iter()
+        .zip(row_values.iter())
+        .map(|(col, val)| {
+            let col_q = quote_ident(col);
+            if val == "NULL" {
+                format!("{col_q} IS NULL")
+            } else if kind == DatabaseConnectionKind::Postgres {
+                format!("{col_q} = '{}'", val.replace('\'', "''"))
+            } else {
+                format!("{col_q} = {}", format_sql_value(val))
+            }
+        })
+        .collect();
+    Ok(format!(
+        "DELETE FROM {quoted} WHERE {};",
+        where_clauses.join(" AND ")
+    ))
+}
+
+/// Construye una sentencia `UPDATE` usando los valores originales en `WHERE` para identificar la fila.
+/// Devuelve `Ok(None)` si no hubo cambios respecto a los valores originales.
+pub fn build_update_row_sql(
+    kind: DatabaseConnectionKind,
+    table_name: &str,
+    columns: &[String],
+    original_values: &[String],
+    new_values: &[String],
+) -> anyhow::Result<Option<String>> {
+    if table_name.trim().is_empty() {
+        anyhow::bail!("El nombre de la tabla no puede estar vacío");
+    }
+    if columns.is_empty()
+        || columns.len() != original_values.len()
+        || columns.len() != new_values.len()
+    {
+        anyhow::bail!("Las columnas y valores de la fila no coinciden");
+    }
+    let quoted = quote_qualified_table(table_name);
+    let mut set_clauses = Vec::new();
+    for ((col, orig_val), new_val) in columns
+        .iter()
+        .zip(original_values.iter())
+        .zip(new_values.iter())
+    {
+        if new_val == orig_val {
+            continue;
+        }
+        let col_q = quote_ident(col);
+        let rhs = if new_val.trim().eq_ignore_ascii_case("null") {
+            "NULL".to_string()
+        } else if new_val.trim().eq_ignore_ascii_case("default") {
+            "DEFAULT".to_string()
+        } else if kind == DatabaseConnectionKind::Postgres {
+            format!("'{}'", new_val.replace('\'', "''"))
+        } else {
+            format_sql_value(new_val)
+        };
+        set_clauses.push(format!("{col_q} = {rhs}"));
+    }
+    if set_clauses.is_empty() {
+        return Ok(None);
+    }
+    let where_clauses: Vec<String> = columns
+        .iter()
+        .zip(original_values.iter())
+        .map(|(col, orig_val)| {
+            let col_q = quote_ident(col);
+            if orig_val == "NULL" {
+                format!("{col_q} IS NULL")
+            } else if kind == DatabaseConnectionKind::Postgres {
+                format!("{col_q} = '{}'", orig_val.replace('\'', "''"))
+            } else {
+                format!("{col_q} = {}", format_sql_value(orig_val))
+            }
+        })
+        .collect();
+    Ok(Some(format!(
+        "UPDATE {quoted} SET {} WHERE {};",
+        set_clauses.join(", "),
+        where_clauses.join(" AND ")
+    )))
+}
+
+/// Columna leída de una tabla existente (SQLite o PostgreSQL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingTableColumn {
+    pub name: String,
+    pub data_type: String,
+    pub default_spec: ColumnDefaultSpec,
+    pub primary_key: bool,
+    pub not_null: bool,
+    pub unique: bool,
+}
+
+/// Columna editada para generar sentencias `ALTER TABLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterTableColumnSpec {
+    pub original_name: Option<String>,
+    pub column: CreateTableColumnSpec,
+}
+
+fn normalize_pg_type(udt_name: &str) -> String {
+    match udt_name.to_ascii_lowercase().as_str() {
+        "int2" => "smallint".into(),
+        "int4" => "integer".into(),
+        "int8" => "bigint".into(),
+        "bool" => "boolean".into(),
+        "float4" => "real".into(),
+        "float8" => "double precision".into(),
+        "bpchar" | "varchar" => "varchar".into(),
+        "timestamptz" => "timestamptz".into(),
+        "timestamp" => "timestamp".into(),
+        other => other.to_string(),
+    }
+}
+
+fn format_column_def_fragment(
+    kind: DatabaseConnectionKind,
+    col: &CreateTableColumnSpec,
+) -> String {
+    let mut parts = vec![quote_ident(col.name.trim()), col.data_type.trim().to_string()];
+    match &col.default_spec {
+        ColumnDefaultSpec::None | ColumnDefaultSpec::SqliteAutoincrement => {}
+        ColumnDefaultSpec::Constant(val) => {
+            let v = val.trim();
+            if !v.is_empty() {
+                parts.push(format!("DEFAULT {v}"));
+            }
+        }
+        ColumnDefaultSpec::Expression(expr) => {
+            let e = expr.trim();
+            if !e.is_empty() {
+                if kind == DatabaseConnectionKind::SqliteFile
+                    && !(e.starts_with('(') && e.ends_with(')'))
+                {
+                    parts.push(format!("DEFAULT ({e})"));
+                } else {
+                    parts.push(format!("DEFAULT {e}"));
+                }
+            }
+        }
+        ColumnDefaultSpec::GeneratedStored(expr) => {
+            let e = expr.trim();
+            if !e.is_empty() && kind == DatabaseConnectionKind::Postgres {
+                parts.push(format!("GENERATED ALWAYS AS ({e}) STORED"));
+            }
+        }
+        ColumnDefaultSpec::IdentityAlways => {
+            if kind == DatabaseConnectionKind::Postgres {
+                parts.push("GENERATED ALWAYS AS IDENTITY".to_string());
+            }
+        }
+        ColumnDefaultSpec::IdentityByDefault => {
+            if kind == DatabaseConnectionKind::Postgres {
+                parts.push("GENERATED BY DEFAULT AS IDENTITY".to_string());
+            }
+        }
+    }
+    if col.not_null {
+        parts.push("NOT NULL".to_string());
+    }
+    if col.unique {
+        parts.push("UNIQUE".to_string());
+    }
+    if col.primary_key {
+        parts.push("PRIMARY KEY".to_string());
+    }
+    parts.join(" ")
+}
+
+/// Construye la lista de sentencias `ALTER TABLE` necesarias para aplicar cambios a una tabla existente.
+pub fn build_alter_table_sql(
+    kind: DatabaseConnectionKind,
+    original_schema: Option<&str>,
+    original_name: &str,
+    original_columns: &[ExistingTableColumn],
+    new_name: &str,
+    updated_columns: &[AlterTableColumnSpec],
+) -> anyhow::Result<Vec<String>> {
+    let orig_name = original_name.trim();
+    let target_name = new_name.trim();
+    if orig_name.is_empty() || target_name.is_empty() {
+        anyhow::bail!("El nombre de la tabla no puede estar vacío");
+    }
+    if updated_columns.is_empty() {
+        anyhow::bail!("La tabla debe tener al menos una columna");
+    }
+
+    let qualified_for = |tbl: &str| match (kind, original_schema.map(str::trim)) {
+        (DatabaseConnectionKind::Postgres, Some(schema)) if !schema.is_empty() => {
+            format!("{}.{}", quote_ident(schema), quote_ident(tbl))
+        }
+        _ => quote_ident(tbl),
+    };
+
+    let mut stmts: Vec<String> = Vec::new();
+    let mut current_table_name = orig_name;
+
+    if target_name != orig_name {
+        stmts.push(format!(
+            "ALTER TABLE {} RENAME TO {};",
+            qualified_for(orig_name),
+            quote_ident(target_name)
+        ));
+        current_table_name = target_name;
+    }
+
+    let table_ref = qualified_for(current_table_name);
+
+    // 1. DROP columns that were removed.
+    let kept_originals: std::collections::HashSet<&str> = updated_columns
+        .iter()
+        .filter_map(|c| c.original_name.as_deref())
+        .collect();
+    for orig_col in original_columns {
+        if !kept_originals.contains(orig_col.name.as_str()) {
+            stmts.push(format!(
+                "ALTER TABLE {table_ref} DROP COLUMN {};",
+                quote_ident(&orig_col.name)
+            ));
+        }
+    }
+
+    // 2. Rename and alter existing columns.
+    for upd in updated_columns {
+        let col_name = upd.column.name.trim();
+        let col_type = upd.column.data_type.trim();
+        if col_name.is_empty() {
+            anyhow::bail!("Todas las columnas deben tener un nombre");
+        }
+        if col_type.is_empty() {
+            anyhow::bail!("La columna '{col_name}' debe tener un tipo de dato");
+        }
+
+        if let Some(orig_col_name) = upd.original_name.as_deref() {
+            let mut active_col_name = orig_col_name;
+            if col_name != orig_col_name {
+                stmts.push(format!(
+                    "ALTER TABLE {table_ref} RENAME COLUMN {} TO {};",
+                    quote_ident(orig_col_name),
+                    quote_ident(col_name)
+                ));
+                active_col_name = col_name;
+            }
+            if kind == DatabaseConnectionKind::Postgres
+                && let Some(orig_col) = original_columns.iter().find(|c| c.name == orig_col_name)
+            {
+                let qcol = quote_ident(active_col_name);
+                if !col_type.eq_ignore_ascii_case(orig_col.data_type.trim()) {
+                    stmts.push(format!(
+                        "ALTER TABLE {table_ref} ALTER COLUMN {qcol} TYPE {col_type};"
+                    ));
+                }
+                if upd.column.not_null != orig_col.not_null {
+                    if upd.column.not_null {
+                        stmts.push(format!(
+                            "ALTER TABLE {table_ref} ALTER COLUMN {qcol} SET NOT NULL;"
+                        ));
+                    } else {
+                        stmts.push(format!(
+                            "ALTER TABLE {table_ref} ALTER COLUMN {qcol} DROP NOT NULL;"
+                        ));
+                    }
+                }
+                if upd.column.default_spec != orig_col.default_spec {
+                    match &upd.column.default_spec {
+                        ColumnDefaultSpec::None
+                        | ColumnDefaultSpec::SqliteAutoincrement
+                        | ColumnDefaultSpec::IdentityAlways
+                        | ColumnDefaultSpec::IdentityByDefault
+                        | ColumnDefaultSpec::GeneratedStored(_) => {
+                            if matches!(
+                                orig_col.default_spec,
+                                ColumnDefaultSpec::Constant(_) | ColumnDefaultSpec::Expression(_)
+                            ) {
+                                stmts.push(format!(
+                                    "ALTER TABLE {table_ref} ALTER COLUMN {qcol} DROP DEFAULT;"
+                                ));
+                            }
+                        }
+                        ColumnDefaultSpec::Constant(val) => {
+                            let v = val.trim();
+                            if !v.is_empty() {
+                                stmts.push(format!(
+                                    "ALTER TABLE {table_ref} ALTER COLUMN {qcol} SET DEFAULT {v};"
+                                ));
+                            }
+                        }
+                        ColumnDefaultSpec::Expression(expr) => {
+                            let e = expr.trim();
+                            if !e.is_empty() {
+                                stmts.push(format!(
+                                    "ALTER TABLE {table_ref} ALTER COLUMN {qcol} SET DEFAULT {e};"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            stmts.push(format!(
+                "ALTER TABLE {table_ref} ADD COLUMN {};",
+                format_column_def_fragment(kind, &upd.column)
+            ));
+        }
+    }
+
+    Ok(stmts)
 }
 
 /// Construye la sentencia `CREATE TABLE` para SQLite o PostgreSQL a partir de `spec`.
@@ -295,9 +1685,17 @@ pub async fn run_query(
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
             .fetch_all(&mut conn)
             .await?;
-        let columns: Vec<String> = rows
+        let (columns, column_types): (Vec<String>, Vec<String>) = rows
             .first()
-            .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
+            .map(|r| {
+                (
+                    r.columns().iter().map(|c| c.name().to_string()).collect(),
+                    r.columns()
+                        .iter()
+                        .map(|c| c.type_info().name().to_string())
+                        .collect(),
+                )
+            })
             .unwrap_or_default();
         let truncated = rows.len() > max_rows;
         let data: Vec<Vec<String>> = rows
@@ -307,6 +1705,7 @@ pub async fn run_query(
             .collect();
         Ok(DbQueryResult {
             columns,
+            column_types,
             rows: data,
             rows_affected: None,
             elapsed_ms: started.elapsed().as_millis() as u64,
@@ -318,6 +1717,7 @@ pub async fn run_query(
             .await?;
         Ok(DbQueryResult {
             columns: Vec::new(),
+            column_types: Vec::new(),
             rows: Vec::new(),
             rows_affected: Some(done.rows_affected()),
             elapsed_ms: started.elapsed().as_millis() as u64,
@@ -556,9 +1956,17 @@ pub async fn run_postgres_query_in_db(
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
             .fetch_all(&mut conn)
             .await?;
-        let columns: Vec<String> = rows
+        let (columns, column_types): (Vec<String>, Vec<String>) = rows
             .first()
-            .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
+            .map(|r| {
+                (
+                    r.columns().iter().map(|c| c.name().to_string()).collect(),
+                    r.columns()
+                        .iter()
+                        .map(|c| c.type_info().name().to_string())
+                        .collect(),
+                )
+            })
             .unwrap_or_default();
         let truncated = rows.len() > max_rows;
         let data: Vec<Vec<String>> = rows
@@ -572,6 +1980,7 @@ pub async fn run_postgres_query_in_db(
             .collect();
         Ok(DbQueryResult {
             columns,
+            column_types,
             rows: data,
             rows_affected: None,
             elapsed_ms: started.elapsed().as_millis() as u64,
@@ -583,6 +1992,7 @@ pub async fn run_postgres_query_in_db(
             .await?;
         Ok(DbQueryResult {
             columns: Vec::new(),
+            column_types: Vec::new(),
             rows: Vec::new(),
             rows_affected: Some(done.rows_affected()),
             elapsed_ms: started.elapsed().as_millis() as u64,
@@ -856,6 +2266,147 @@ impl DbPoolManager {
         }
     }
 
+    /// Lista las columnas y restricciones básicas de una tabla existente (SQLite o PostgreSQL).
+    pub async fn describe_table(
+        &self,
+        kind: DatabaseConnectionKind,
+        target: &str,
+        database: Option<&str>,
+        table_name: &str,
+    ) -> anyhow::Result<Vec<ExistingTableColumn>> {
+        match kind {
+            DatabaseConnectionKind::SqliteFile => {
+                let pool = self.sqlite_pool(Path::new(target), true).await?;
+                let pragma = format!("PRAGMA table_info({});", quote_ident(table_name));
+                let rows = sqlx::query(sqlx::AssertSqlSafe(pragma))
+                    .fetch_all(&pool)
+                    .await?;
+                Ok(rows
+                    .iter()
+                    .map(|r| {
+                        let name: String = r.get("name");
+                        let raw_type: String = r.get("type");
+                        let not_null: i64 = r.get("notnull");
+                        let pk: i64 = r.get("pk");
+                        let dflt: Option<String> = r.try_get("dflt_value").ok().flatten();
+                        let default_spec = match dflt {
+                            Some(v) if !v.trim().is_empty() => {
+                                if v.contains('(') {
+                                    ColumnDefaultSpec::Expression(v)
+                                } else {
+                                    ColumnDefaultSpec::Constant(v)
+                                }
+                            }
+                            _ => ColumnDefaultSpec::None,
+                        };
+                        ExistingTableColumn {
+                            name,
+                            data_type: if raw_type.trim().is_empty() {
+                                "TEXT".into()
+                            } else {
+                                raw_type.to_ascii_uppercase()
+                            },
+                            default_spec,
+                            primary_key: pk > 0,
+                            not_null: not_null != 0,
+                            unique: false,
+                        }
+                    })
+                    .collect())
+            }
+            DatabaseConnectionKind::Postgres => {
+                let pool = self.postgres_pool(target, database).await?;
+                let (schema, bare_name) = match table_name.trim().split_once('.') {
+                    Some((s, n)) => (s.trim().to_string(), n.trim().to_string()),
+                    None => ("public".to_string(), table_name.trim().to_string()),
+                };
+                let constraint_rows = sqlx::query(
+                    "SELECT kcu.column_name, tc.constraint_type \
+                     FROM information_schema.table_constraints tc \
+                     JOIN information_schema.key_column_usage kcu \
+                       ON tc.constraint_name = kcu.constraint_name \
+                      AND tc.table_schema = kcu.table_schema \
+                      AND tc.table_name = kcu.table_name \
+                     WHERE tc.table_schema = $1 AND tc.table_name = $2 \
+                       AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')",
+                )
+                .bind(&schema)
+                .bind(&bare_name)
+                .fetch_all(&pool)
+                .await?;
+                let mut pk_cols = std::collections::HashSet::new();
+                let mut uq_cols = std::collections::HashSet::new();
+                for r in constraint_rows {
+                    let col: String = r.get("column_name");
+                    let ctype: String = r.get("constraint_type");
+                    if ctype == "PRIMARY KEY" {
+                        pk_cols.insert(col);
+                    } else if ctype == "UNIQUE" {
+                        uq_cols.insert(col);
+                    }
+                }
+                let col_rows = sqlx::query(
+                    "SELECT column_name, udt_name, is_nullable, column_default, \
+                            is_identity, identity_generation, is_generated, generation_expression \
+                     FROM information_schema.columns \
+                     WHERE table_schema = $1 AND table_name = $2 \
+                     ORDER BY ordinal_position",
+                )
+                .bind(&schema)
+                .bind(&bare_name)
+                .fetch_all(&pool)
+                .await?;
+                Ok(col_rows
+                    .iter()
+                    .map(|r| {
+                        let name: String = r.get("column_name");
+                        let udt_name: String = r.get("udt_name");
+                        let is_nullable: String = r.get("is_nullable");
+                        let col_default: Option<String> = r.try_get("column_default").ok().flatten();
+                        let is_identity: String = r.get("is_identity");
+                        let id_gen: Option<String> =
+                            r.try_get("identity_generation").ok().flatten();
+                        let is_generated: String = r.get("is_generated");
+                        let gen_expr: Option<String> =
+                            r.try_get("generation_expression").ok().flatten();
+
+                        let default_spec = if is_identity.eq_ignore_ascii_case("YES") {
+                            if id_gen
+                                .as_deref()
+                                .is_some_and(|g| g.eq_ignore_ascii_case("BY DEFAULT"))
+                            {
+                                ColumnDefaultSpec::IdentityByDefault
+                            } else {
+                                ColumnDefaultSpec::IdentityAlways
+                            }
+                        } else if is_generated.eq_ignore_ascii_case("ALWAYS")
+                            && let Some(expr) = gen_expr
+                        {
+                            ColumnDefaultSpec::GeneratedStored(expr)
+                        } else if let Some(def) = col_default {
+                            if def.contains('(') || def.contains("::") {
+                                ColumnDefaultSpec::Expression(def)
+                            } else {
+                                ColumnDefaultSpec::Constant(def)
+                            }
+                        } else {
+                            ColumnDefaultSpec::None
+                        };
+
+                        ExistingTableColumn {
+                            primary_key: pk_cols.contains(&name),
+                            unique: uq_cols.contains(&name),
+                            not_null: is_nullable.eq_ignore_ascii_case("NO"),
+                            name,
+                            data_type: normalize_pg_type(&udt_name),
+                            default_spec,
+                        }
+                    })
+                    .collect())
+            }
+        }
+    }
+
     /// Ejecuta una consulta SQL reutilizando el pool compartido.
     pub async fn run_query(
         &self,
@@ -883,10 +2434,29 @@ impl DbPoolManager {
                     let rows = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
                         .fetch_all(&pool)
                         .await?;
-                    let columns: Vec<String> = rows
-                        .first()
-                        .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
-                        .unwrap_or_default();
+                    let (columns, column_types): (Vec<String>, Vec<String>) = match rows.first() {
+                        Some(r) => (
+                            r.columns().iter().map(|c| c.name().to_string()).collect(),
+                            r.columns()
+                                .iter()
+                                .map(|c| c.type_info().name().to_string())
+                                .collect(),
+                        ),
+                        None => pool
+                            .describe(sqlx::AssertSqlSafe(sql.to_owned()).into_sql_str())
+                            .await
+                            .ok()
+                            .map(|d| {
+                                (
+                                    d.columns().iter().map(|c| c.name().to_string()).collect(),
+                                    d.columns()
+                                        .iter()
+                                        .map(|c| c.type_info().name().to_string())
+                                        .collect(),
+                                )
+                            })
+                            .unwrap_or_default(),
+                    };
                     let truncated = rows.len() > max_rows;
                     let data: Vec<Vec<String>> = rows
                         .iter()
@@ -899,6 +2469,7 @@ impl DbPoolManager {
                         .collect();
                     Ok(DbQueryResult {
                         columns,
+                        column_types,
                         rows: data,
                         rows_affected: None,
                         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -910,6 +2481,7 @@ impl DbPoolManager {
                         .await?;
                     Ok(DbQueryResult {
                         columns: Vec::new(),
+                        column_types: Vec::new(),
                         rows: Vec::new(),
                         rows_affected: Some(done.rows_affected()),
                         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -923,10 +2495,29 @@ impl DbPoolManager {
                     let rows = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
                         .fetch_all(&pool)
                         .await?;
-                    let columns: Vec<String> = rows
-                        .first()
-                        .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
-                        .unwrap_or_default();
+                    let (columns, column_types): (Vec<String>, Vec<String>) = match rows.first() {
+                        Some(r) => (
+                            r.columns().iter().map(|c| c.name().to_string()).collect(),
+                            r.columns()
+                                .iter()
+                                .map(|c| c.type_info().name().to_string())
+                                .collect(),
+                        ),
+                        None => pool
+                            .describe(sqlx::AssertSqlSafe(sql.to_owned()).into_sql_str())
+                            .await
+                            .ok()
+                            .map(|d| {
+                                (
+                                    d.columns().iter().map(|c| c.name().to_string()).collect(),
+                                    d.columns()
+                                        .iter()
+                                        .map(|c| c.type_info().name().to_string())
+                                        .collect(),
+                                )
+                            })
+                            .unwrap_or_default(),
+                    };
                     let truncated = rows.len() > max_rows;
                     let data: Vec<Vec<String>> = rows
                         .iter()
@@ -939,6 +2530,7 @@ impl DbPoolManager {
                         .collect();
                     Ok(DbQueryResult {
                         columns,
+                        column_types,
                         rows: data,
                         rows_affected: None,
                         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -950,6 +2542,7 @@ impl DbPoolManager {
                         .await?;
                     Ok(DbQueryResult {
                         columns: Vec::new(),
+                        column_types: Vec::new(),
                         rows: Vec::new(),
                         rows_affected: Some(done.rows_affected()),
                         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -989,6 +2582,155 @@ mod tests {
         assert!(!is_read_only_sql("INSERT INTO t VALUES (1)"));
         assert!(!is_read_only_sql("drop table t"));
         assert!(!is_read_only_sql(""));
+    }
+
+    #[test]
+    fn build_alter_table_sql_supports_rename_add_drop_and_pg_alter() {
+        let orig = vec![
+            ExistingTableColumn {
+                name: "id".into(),
+                data_type: "integer".into(),
+                default_spec: ColumnDefaultSpec::IdentityAlways,
+                primary_key: true,
+                not_null: true,
+                unique: false,
+            },
+            ExistingTableColumn {
+                name: "old_name".into(),
+                data_type: "varchar".into(),
+                default_spec: ColumnDefaultSpec::None,
+                primary_key: false,
+                not_null: false,
+                unique: false,
+            },
+            ExistingTableColumn {
+                name: "obsolete".into(),
+                data_type: "text".into(),
+                default_spec: ColumnDefaultSpec::None,
+                primary_key: false,
+                not_null: false,
+                unique: false,
+            },
+        ];
+        let updated = vec![
+            AlterTableColumnSpec {
+                original_name: Some("id".into()),
+                column: CreateTableColumnSpec {
+                    name: "id".into(),
+                    data_type: "integer".into(),
+                    default_spec: ColumnDefaultSpec::IdentityAlways,
+                    primary_key: true,
+                    not_null: true,
+                    unique: false,
+                },
+            },
+            AlterTableColumnSpec {
+                original_name: Some("old_name".into()),
+                column: CreateTableColumnSpec {
+                    name: "name".into(),
+                    data_type: "text".into(),
+                    default_spec: ColumnDefaultSpec::Constant("'n/a'".into()),
+                    primary_key: false,
+                    not_null: true,
+                    unique: false,
+                },
+            },
+            AlterTableColumnSpec {
+                original_name: None,
+                column: CreateTableColumnSpec {
+                    name: "active".into(),
+                    data_type: "boolean".into(),
+                    default_spec: ColumnDefaultSpec::Constant("true".into()),
+                    primary_key: false,
+                    not_null: true,
+                    unique: false,
+                },
+            },
+        ];
+        let stmts = build_alter_table_sql(
+            DatabaseConnectionKind::Postgres,
+            Some("public"),
+            "users",
+            &orig,
+            "accounts",
+            &updated,
+        )
+        .unwrap();
+        assert_eq!(
+            stmts,
+            vec![
+                "ALTER TABLE \"public\".\"users\" RENAME TO \"accounts\";",
+                "ALTER TABLE \"public\".\"accounts\" DROP COLUMN \"obsolete\";",
+                "ALTER TABLE \"public\".\"accounts\" RENAME COLUMN \"old_name\" TO \"name\";",
+                "ALTER TABLE \"public\".\"accounts\" ALTER COLUMN \"name\" TYPE text;",
+                "ALTER TABLE \"public\".\"accounts\" ALTER COLUMN \"name\" SET NOT NULL;",
+                "ALTER TABLE \"public\".\"accounts\" ALTER COLUMN \"name\" SET DEFAULT 'n/a';",
+                "ALTER TABLE \"public\".\"accounts\" ADD COLUMN \"active\" boolean DEFAULT true NOT NULL;",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_table_action_sql_supports_postgres_and_sqlite() {
+        assert_eq!(
+            build_table_action_sql(
+                DatabaseConnectionKind::Postgres,
+                "public.users",
+                "table",
+                TableDestructiveAction::Empty
+            )
+            .unwrap(),
+            "DELETE FROM \"public\".\"users\";"
+        );
+        assert_eq!(
+            build_table_action_sql(
+                DatabaseConnectionKind::Postgres,
+                "users",
+                "table",
+                TableDestructiveAction::Truncate
+            )
+            .unwrap(),
+            "TRUNCATE TABLE \"users\";"
+        );
+        assert_eq!(
+            build_table_action_sql(
+                DatabaseConnectionKind::SqliteFile,
+                "users",
+                "table",
+                TableDestructiveAction::Truncate
+            )
+            .unwrap(),
+            "DELETE FROM \"users\";"
+        );
+        assert_eq!(
+            build_table_action_sql(
+                DatabaseConnectionKind::Postgres,
+                "analytics.active_users",
+                "view",
+                TableDestructiveAction::Drop
+            )
+            .unwrap(),
+            "DROP VIEW \"analytics\".\"active_users\";"
+        );
+        assert_eq!(
+            build_table_action_sql(
+                DatabaseConnectionKind::SqliteFile,
+                "items",
+                "table",
+                TableDestructiveAction::Drop
+            )
+            .unwrap(),
+            "DROP TABLE \"items\";"
+        );
+        assert!(
+            build_table_action_sql(
+                DatabaseConnectionKind::Postgres,
+                "  ",
+                "table",
+                TableDestructiveAction::Drop
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1250,5 +2992,318 @@ mod tests {
 
         let blocked = run_query(&db_path, "DELETE FROM users", true, 100).await;
         assert!(blocked.is_err());
+    }
+
+    #[test]
+    fn build_insert_row_sql_handles_defaults_types_and_escaping() {
+        let empty = build_insert_row_sql(
+            "t",
+            &[("id".into(), "".into()), ("name".into(), "   ".into())],
+        )
+        .unwrap();
+        assert_eq!(empty, r#"INSERT INTO "t" DEFAULT VALUES;"#);
+
+        let sql = build_insert_row_sql(
+            "public.users",
+            &[
+                ("id".into(), "".into()),
+                ("age".into(), "42".into()),
+                ("score".into(), "3.5".into()),
+                ("active".into(), "true".into()),
+                ("deleted_at".into(), "null".into()),
+                ("zip".into(), "0123".into()),
+                ("name".into(), "O'Brien".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            r#"INSERT INTO "public"."users" ("age", "score", "active", "deleted_at", "zip", "name") VALUES (42, 3.5, TRUE, NULL, '0123', 'O''Brien');"#
+        );
+    }
+
+    #[test]
+    fn build_update_row_sql_handles_noop_nulls_postgres_and_sqlite() {
+        let cols = vec!["id".into(), "name".into(), "note".into()];
+        let orig = vec!["1".into(), "Ana".into(), "NULL".into()];
+
+        let noop = build_update_row_sql(
+            DatabaseConnectionKind::SqliteFile,
+            "users",
+            &cols,
+            &orig,
+            &orig,
+        )
+        .unwrap();
+        assert_eq!(noop, None);
+
+        let sqlite_sql = build_update_row_sql(
+            DatabaseConnectionKind::SqliteFile,
+            "users",
+            &cols,
+            &orig,
+            &["1".into(), "O'Brien".into(), "null".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            sqlite_sql.as_deref(),
+            Some(
+                r#"UPDATE "users" SET "name" = 'O''Brien', "note" = NULL WHERE "id" = 1 AND "name" = 'Ana' AND "note" IS NULL;"#
+            )
+        );
+
+        let pg_sql = build_update_row_sql(
+            DatabaseConnectionKind::Postgres,
+            "public.users",
+            &cols,
+            &orig,
+            &["1".into(), "Ana Maria".into(), "hi".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            pg_sql.as_deref(),
+            Some(
+                r#"UPDATE "public"."users" SET "name" = 'Ana Maria', "note" = 'hi' WHERE "id" = '1' AND "name" = 'Ana' AND "note" IS NULL;"#
+            )
+        );
+    }
+
+    #[test]
+    fn build_and_detect_table_select_sort_sql() {
+        assert_eq!(
+            build_table_select_sql("users", None, 100),
+            r#"SELECT * FROM "users" LIMIT 100;"#
+        );
+        assert_eq!(
+            build_table_select_sql("public.users", Some(("name", TableSortDirection::Asc)), 50),
+            r#"SELECT * FROM "public"."users" ORDER BY "name" ASC LIMIT 50;"#
+        );
+        assert_eq!(
+            build_table_select_sql("users", Some(("age", TableSortDirection::Desc)), 100),
+            r#"SELECT * FROM "users" ORDER BY "age" DESC LIMIT 100;"#
+        );
+
+        assert_eq!(
+            is_default_table_select_sql(r#"SELECT * FROM "users" LIMIT 50;"#, "users"),
+            Some(50)
+        );
+        assert_eq!(
+            is_default_table_select_sql(
+                r#"SELECT * FROM "users" ORDER BY "name" ASC LIMIT 100;"#,
+                "users"
+            ),
+            Some(100)
+        );
+        assert_eq!(
+            is_default_table_select_sql(
+                r#"SELECT * FROM "users" WHERE "active" = 1 LIMIT 100;"#,
+                "users"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn build_delete_row_sql_handles_nulls_postgres_and_sqlite() {
+        let cols = vec!["id".into(), "name".into(), "note".into()];
+        let row = vec!["1".into(), "O'Brien".into(), "NULL".into()];
+
+        assert_eq!(
+            build_delete_row_sql(DatabaseConnectionKind::SqliteFile, "users", &cols, &row).unwrap(),
+            r#"DELETE FROM "users" WHERE "id" = 1 AND "name" = 'O''Brien' AND "note" IS NULL;"#
+        );
+        assert_eq!(
+            build_delete_row_sql(DatabaseConnectionKind::Postgres, "public.users", &cols, &row)
+                .unwrap(),
+            r#"DELETE FROM "public"."users" WHERE "id" = '1' AND "name" = 'O''Brien' AND "note" IS NULL;"#
+        );
+    }
+
+    #[test]
+    fn build_and_parse_table_filters_roundtrip() {
+        let cols = vec!["id".into(), "name".into(), "email".into()];
+        let filters = vec![
+            TableFilterSpec {
+                column: TableFilterColumn::AnyColumn,
+                operator: TableFilterOperator::Contains,
+                value: "ana".into(),
+            },
+            TableFilterSpec {
+                column: TableFilterColumn::Column("name".into()),
+                operator: TableFilterOperator::IsInList,
+                value: "alice, bob".into(),
+            },
+            TableFilterSpec {
+                column: TableFilterColumn::Column("email".into()),
+                operator: TableFilterOperator::IsNotNull,
+                value: String::new(),
+            },
+            TableFilterSpec {
+                column: TableFilterColumn::CustomSql,
+                operator: TableFilterOperator::Contains,
+                value: "id > 10".into(),
+            },
+        ];
+
+        for kind in [
+            DatabaseConnectionKind::Postgres,
+            DatabaseConnectionKind::SqliteFile,
+        ] {
+            let sql = build_filtered_table_select_sql(
+                kind,
+                "users",
+                &cols,
+                &filters,
+                Some(("id", TableSortDirection::Asc)),
+                100,
+            );
+            let parsed = parse_table_select_filters(&sql, "users", &cols).unwrap();
+            assert_eq!(parsed, filters);
+        }
+
+        let extra_ops = vec![
+            TableFilterSpec {
+                column: TableFilterColumn::Column("name".into()),
+                operator: TableFilterOperator::IsExactly,
+                value: "O'Brien".into(),
+            },
+            TableFilterSpec {
+                column: TableFilterColumn::Column("name".into()),
+                operator: TableFilterOperator::BeginsWith,
+                value: "O".into(),
+            },
+            TableFilterSpec {
+                column: TableFilterColumn::Column("name".into()),
+                operator: TableFilterOperator::EndsWith,
+                value: "en".into(),
+            },
+            TableFilterSpec {
+                column: TableFilterColumn::Column("name".into()),
+                operator: TableFilterOperator::Like,
+                value: "O%en".into(),
+            },
+            TableFilterSpec {
+                column: TableFilterColumn::Column("email".into()),
+                operator: TableFilterOperator::IsNull,
+                value: String::new(),
+            },
+        ];
+        let sql_extra = build_filtered_table_select_sql(
+            DatabaseConnectionKind::Postgres,
+            "users",
+            &cols,
+            &extra_ops,
+            None,
+            50,
+        );
+        assert_eq!(
+            parse_table_select_filters(&sql_extra, "users", &cols).unwrap(),
+            extra_ops
+        );
+    }
+
+    #[test]
+    fn column_filter_category_and_operators_match_types() {
+        assert_eq!(
+            TableColumnFilterCategory::from_sql_type("INTEGER"),
+            TableColumnFilterCategory::Numeric
+        );
+        assert_eq!(
+            TableColumnFilterCategory::from_sql_type("int4"),
+            TableColumnFilterCategory::Numeric
+        );
+        assert_eq!(
+            TableColumnFilterCategory::from_sql_type("timestamptz"),
+            TableColumnFilterCategory::Temporal
+        );
+        assert_eq!(
+            TableColumnFilterCategory::from_sql_type("boolean"),
+            TableColumnFilterCategory::Boolean
+        );
+        assert_eq!(
+            TableColumnFilterCategory::from_sql_type("uuid"),
+            TableColumnFilterCategory::Uuid
+        );
+        assert_eq!(
+            TableColumnFilterCategory::from_sql_type("varchar"),
+            TableColumnFilterCategory::Text
+        );
+        assert!(
+            TableFilterOperator::options_for(TableColumnFilterCategory::Numeric)
+                .contains(&TableFilterOperator::IsDistinctFrom)
+        );
+        assert!(
+            !TableFilterOperator::options_for(TableColumnFilterCategory::Numeric)
+                .contains(&TableFilterOperator::Contains)
+        );
+
+        let cols = vec!["id".into(), "score".into()];
+        let num_filters = vec![
+            TableFilterSpec {
+                column: TableFilterColumn::Column("id".into()),
+                operator: TableFilterOperator::IsNotInList,
+                value: "1, 2".into(),
+            },
+            TableFilterSpec {
+                column: TableFilterColumn::Column("score".into()),
+                operator: TableFilterOperator::GreaterOrEqual,
+                value: "10".into(),
+            },
+            TableFilterSpec {
+                column: TableFilterColumn::Column("score".into()),
+                operator: TableFilterOperator::LessThan,
+                value: "99".into(),
+            },
+            TableFilterSpec {
+                column: TableFilterColumn::Column("id".into()),
+                operator: TableFilterOperator::NotEquals,
+                value: "5".into(),
+            },
+            TableFilterSpec {
+                column: TableFilterColumn::Column("id".into()),
+                operator: TableFilterOperator::IsDistinctFrom,
+                value: "7".into(),
+            },
+        ];
+        let sql = build_filtered_table_select_sql(
+            DatabaseConnectionKind::Postgres,
+            "items",
+            &cols,
+            &num_filters,
+            None,
+            100,
+        );
+        assert_eq!(
+            parse_table_select_filters(&sql, "items", &cols).unwrap(),
+            num_filters
+        );
+    }
+
+    #[test]
+    fn build_table_query_sql_supports_hidden_columns_and_filter_parsing() {
+        let all_cols = vec!["id".into(), "name".into(), "email".into()];
+        let visible = vec!["id".into(), "name".into()];
+        let filters = vec![TableFilterSpec {
+            column: TableFilterColumn::Column("name".into()),
+            operator: TableFilterOperator::Contains,
+            value: "ana".into(),
+        }];
+        let sql = build_table_query_sql(
+            DatabaseConnectionKind::Postgres,
+            "users",
+            Some(&visible),
+            &all_cols,
+            &filters,
+            Some(("id", TableSortDirection::Asc)),
+            100,
+        );
+        assert_eq!(
+            sql,
+            r#"SELECT "id", "name" FROM "users" WHERE CAST("name" AS TEXT) ILIKE '%ana%' ORDER BY "id" ASC LIMIT 100;"#
+        );
+        assert_eq!(
+            parse_table_select_filters(&sql, "users", &all_cols).unwrap(),
+            filters
+        );
     }
 }

@@ -2,6 +2,7 @@ use gpui_kit::{AssetSource, Hsla, Result, SharedString, rgb};
 use std::borrow::Cow;
 
 pub const ICON_CHEVRON_RIGHT: &str = "icons/mdi/chevron-right.svg";
+pub const ICON_CHEVRON_LEFT: &str = "icons/mdi/chevron-left.svg";
 pub const ICON_FOLDER_OUTLINE: &str = "icons/mdi/folder-outline.svg";
 pub const ICON_SOURCE_MERGE: &str = "icons/mdi/source-merge.svg";
 pub const ICON_SOURCE_BRANCH_PLUS: &str = "icons/mdi/source-branch-plus.svg";
@@ -49,6 +50,12 @@ pub const ICON_COLLAPSE_ALL_OUTLINE: &str = "icons/mdi/collapse-all-outline.svg"
 pub const ICON_CONNECTION: &str = "icons/mdi/connection.svg";
 pub const ICON_PLUS: &str = "icons/mdi/plus.svg";
 pub const ICON_CHEVRON_DOWN: &str = "icons/mdi/chevron-down.svg";
+pub const ICON_CHEVRON_UP: &str = "icons/mdi/chevron-up.svg";
+pub const ICON_UNFOLD_MORE_HORIZONTAL: &str = "icons/mdi/unfold-more-horizontal.svg";
+pub const ICON_FILTER_OUTLINE: &str = "icons/mdi/filter-outline.svg";
+pub const ICON_MINUS: &str = "icons/mdi/minus.svg";
+pub const ICON_CALENDAR_OUTLINE: &str = "icons/mdi/calendar-outline.svg";
+pub const ICON_CLOCK_OUTLINE: &str = "icons/mdi/clock-outline.svg";
 pub const ICON_DATABASE: &str = "icons/mdi/database.svg";
 pub const ICON_SERVER: &str = "icons/mdi/server.svg";
 pub const ICON_POWER_PLUG_OFF: &str = "icons/mdi/power-plug-off.svg";
@@ -77,6 +84,10 @@ const MDI_ICONS: &[(&str, &[u8])] = &[
     (
         ICON_CHEVRON_RIGHT,
         include_bytes!("../assets/icons/mdi/chevron-right.svg"),
+    ),
+    (
+        ICON_CHEVRON_LEFT,
+        include_bytes!("../assets/icons/mdi/chevron-left.svg"),
     ),
     (
         ICON_FOLDER_OUTLINE,
@@ -263,6 +274,30 @@ const MDI_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/mdi/chevron-down.svg"),
     ),
     (
+        ICON_CHEVRON_UP,
+        include_bytes!("../assets/icons/mdi/chevron-up.svg"),
+    ),
+    (
+        ICON_UNFOLD_MORE_HORIZONTAL,
+        include_bytes!("../assets/icons/mdi/unfold-more-horizontal.svg"),
+    ),
+    (
+        ICON_FILTER_OUTLINE,
+        include_bytes!("../assets/icons/mdi/filter-outline.svg"),
+    ),
+    (
+        ICON_MINUS,
+        include_bytes!("../assets/icons/mdi/minus.svg"),
+    ),
+    (
+        ICON_CALENDAR_OUTLINE,
+        include_bytes!("../assets/icons/mdi/calendar-outline.svg"),
+    ),
+    (
+        ICON_CLOCK_OUTLINE,
+        include_bytes!("../assets/icons/mdi/clock-outline.svg"),
+    ),
+    (
         ICON_DATABASE,
         include_bytes!("../assets/icons/mdi/database.svg"),
     ),
@@ -361,6 +396,7 @@ mod tests {
 
         for path in [
             ICON_CHEVRON_RIGHT,
+            ICON_CHEVRON_LEFT,
             ICON_FOLDER_OUTLINE,
             ICON_SOURCE_MERGE,
             ICON_SOURCE_BRANCH_PLUS,
@@ -402,6 +438,12 @@ mod tests {
             ICON_CONNECTION,
             ICON_PLUS,
             ICON_CHEVRON_DOWN,
+            ICON_CHEVRON_UP,
+            ICON_UNFOLD_MORE_HORIZONTAL,
+            ICON_FILTER_OUTLINE,
+            ICON_MINUS,
+            ICON_CALENDAR_OUTLINE,
+            ICON_CLOCK_OUTLINE,
             ICON_DATABASE,
             ICON_SERVER,
             ICON_POWER_PLUG_OFF,

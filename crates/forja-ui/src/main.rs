@@ -25,7 +25,7 @@ use gpui_kit::{App, KeyBinding};
 use grid::{
     AppearancePreference, AppearanceSettings, AppearanceTarget, CloseActiveTab,
     DismissOverlayAction, OpenCommandPaletteAction, OpenQuickOpenAction, QuitApp,
-    SetAppearanceAction, SharedAppState, SwitchWorkspaceAction, TerminalBacktabAction,
+    RunDatabaseQueryAction, SetAppearanceAction, SharedAppState, SwitchWorkspaceAction, TerminalBacktabAction,
     TerminalTabAction, ThemeChoice, TilingGridView, apply_appearance, build_app_menus,
     install_custom_themes, open_window_for_state,
 };
@@ -278,6 +278,8 @@ fn launch_workspace_session(
         is_quitting: Arc::clone(&ctx.is_quitting),
         is_switching_workspace: Arc::clone(&ctx.is_switching_workspace),
         cross_window_drag_tab: Arc::new(Mutex::new(None)),
+        cross_window_drag_db_tab: Arc::new(Mutex::new(None)),
+        pending_removed_db_tabs: Arc::new(Mutex::new(Vec::new())),
         last_active_code_editor_id: Arc::new(Mutex::new(None)),
         last_active_markdown_editor_id: Arc::new(Mutex::new(None)),
         recent_editor_files: Arc::clone(&ctx.recent_editor_files),
@@ -397,6 +399,10 @@ fn main() -> anyhow::Result<()> {
                 KeyBinding::new("ctrl-k", OpenCommandPaletteAction, None),
                 KeyBinding::new("cmd-p", OpenQuickOpenAction, None),
                 KeyBinding::new("ctrl-p", OpenQuickOpenAction, None),
+                #[cfg(target_os = "macos")]
+                KeyBinding::new("cmd-r", RunDatabaseQueryAction, None),
+                #[cfg(not(target_os = "macos"))]
+                KeyBinding::new("ctrl-r", RunDatabaseQueryAction, None),
                 KeyBinding::new("escape", DismissOverlayAction, None),
                 KeyBinding::new("tab", TerminalTabAction, Some("ForjaTerminal")),
                 KeyBinding::new("shift-tab", TerminalBacktabAction, Some("ForjaTerminal")),

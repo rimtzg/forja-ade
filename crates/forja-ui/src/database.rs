@@ -1,6 +1,6 @@
 use forja_core::config::{DatabaseConnectionConfig, WorkspaceConfig};
-use forja_tools::{DbQueryResult, DbTable};
-use gpui_kit::component::input::EditorState;
+use forja_tools::{DbQueryResult, DbTable, TableFilterColumn, TableFilterOperator, TableSortDirection};
+use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::{App, AppContext, Entity, Hsla, ScrollHandle, Window, rgba};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -60,6 +60,43 @@ impl OpenDatabaseConnectionState {
     }
 }
 
+/// Modo del borrador editable de una fila en la tabla abierta.
+#[derive(Clone, PartialEq, Eq)]
+pub enum TableRowDraftMode {
+    Insert,
+    Update {
+        row_index: usize,
+        original_values: Vec<String>,
+    },
+}
+
+/// Borrador editable de una fila (nueva o existente) en la tabla abierta.
+#[derive(Clone)]
+pub struct TableRowDraft {
+    pub mode: TableRowDraftMode,
+    pub columns: Vec<String>,
+    pub column_types: Vec<String>,
+    pub inputs: Vec<Entity<InputState>>,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+/// Pestaña desplegable del panel de consulta sobre la tabla de resultados.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatabaseQueryPanelTab {
+    Filters,
+    Sql,
+}
+
+/// Estado de una fila de filtro por columna (estilo Postico 2).
+#[derive(Clone)]
+pub struct TableFilterRowState {
+    pub column: TableFilterColumn,
+    pub operator: TableFilterOperator,
+    pub value_input: Entity<InputState>,
+    pub _subscription: Option<Arc<gpui_kit::Subscription>>,
+}
+
 /// Pestaña abierta de una tabla dentro de una instancia de la herramienta de Bases de datos.
 pub struct DatabaseTableTab {
     pub id: Uuid,
@@ -70,6 +107,14 @@ pub struct DatabaseTableTab {
     pub result: Arc<Mutex<Option<Result<DbQueryResult, String>>>>,
     pub result_scroll: ScrollHandle,
     pub in_flight: Arc<AtomicBool>,
+    pub row_draft: Option<TableRowDraft>,
+    pub sort: Option<(String, TableSortDirection)>,
+    pub client_sorted: bool,
+    pub query_panel: Option<DatabaseQueryPanelTab>,
+    pub filters: Vec<TableFilterRowState>,
+    pub hidden_columns: Vec<String>,
+    pub known_columns: Vec<String>,
+    pub known_column_types: Vec<String>,
 }
 
 /// Estado local del cliente de base de datos (SQLite / PostgreSQL) en una celda del grid.
