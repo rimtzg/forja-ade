@@ -35,6 +35,10 @@ pub struct DbQueryResult {
     pub rows_affected: Option<u64>,
     pub elapsed_ms: u64,
     pub truncated: bool,
+    #[serde(default)]
+    pub total_count: Option<u64>,
+    #[serde(default)]
+    pub offset: u64,
 }
 
 /// Modo de valor por defecto / generación de una columna en `CREATE TABLE`.
@@ -1721,6 +1725,8 @@ pub async fn run_query(
             rows_affected: None,
             elapsed_ms: started.elapsed().as_millis() as u64,
             truncated,
+            total_count: None,
+            offset: 0,
         })
     } else {
         let done = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
@@ -1733,6 +1739,8 @@ pub async fn run_query(
             rows_affected: Some(done.rows_affected()),
             elapsed_ms: started.elapsed().as_millis() as u64,
             truncated: false,
+            total_count: None,
+            offset: 0,
         })
     }
 }
@@ -1996,6 +2004,8 @@ pub async fn run_postgres_query_in_db(
             rows_affected: None,
             elapsed_ms: started.elapsed().as_millis() as u64,
             truncated,
+            total_count: None,
+            offset: 0,
         })
     } else {
         let done = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
@@ -2008,6 +2018,8 @@ pub async fn run_postgres_query_in_db(
             rows_affected: Some(done.rows_affected()),
             elapsed_ms: started.elapsed().as_millis() as u64,
             truncated: false,
+            total_count: None,
+            offset: 0,
         })
     }
 }
@@ -2221,8 +2233,25 @@ impl DbPoolManager {
         let sort_doc = build_mongo_sort_doc(&spec.sort);
         let proj_doc = build_mongo_projection_doc(&spec.hidden_fields);
         let limit = spec.limit.max(1);
+        let skip = spec.skip;
 
-        let mut find_action = coll.find(filter).limit(limit + 1);
+        let total_count = if filter.is_empty() {
+            tokio::time::timeout(Duration::from_secs(15), coll.estimated_document_count())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("tiempo de espera agotado al contar documentos en MongoDB (15s)")
+                })?
+                .with_context(|| "error al contar documentos en MongoDB")?
+        } else {
+            tokio::time::timeout(Duration::from_secs(15), coll.count_documents(filter.clone()))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("tiempo de espera agotado al contar documentos en MongoDB (15s)")
+                })?
+                .with_context(|| "error al contar documentos en MongoDB")?
+        };
+
+        let mut find_action = coll.find(filter).skip(skip).limit(limit);
         if !sort_doc.is_empty() {
             find_action = find_action.sort(sort_doc);
         }
@@ -2239,13 +2268,9 @@ impl DbPoolManager {
         while let Some(res) = cursor.next().await {
             let doc = res.with_context(|| "error al leer documento de MongoDB")?;
             raw_docs.push(doc);
-            if raw_docs.len() > limit as usize {
+            if raw_docs.len() >= limit as usize {
                 break;
             }
-        }
-        let truncated = raw_docs.len() > limit as usize;
-        if truncated {
-            raw_docs.truncate(limit as usize);
         }
 
         let mut field_set = std::collections::BTreeSet::new();
@@ -2254,6 +2279,7 @@ impl DbPoolManager {
             collect_field_paths(doc, "", 0, &mut field_set);
             documents.push(document_to_item(doc));
         }
+        let truncated = skip.saturating_add(documents.len() as u64) < total_count;
 
         Ok(MongoQueryResult {
             documents,
@@ -2261,6 +2287,8 @@ impl DbPoolManager {
             filter_preview,
             elapsed_ms: started.elapsed().as_millis() as u64,
             truncated,
+            total_count,
+            skip,
         })
     }
 
@@ -2707,6 +2735,8 @@ impl DbPoolManager {
                         rows_affected: None,
                         elapsed_ms: started.elapsed().as_millis() as u64,
                         truncated,
+                        total_count: None,
+                        offset: 0,
                     })
                 } else {
                     let done = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
@@ -2719,6 +2749,8 @@ impl DbPoolManager {
                         rows_affected: Some(done.rows_affected()),
                         elapsed_ms: started.elapsed().as_millis() as u64,
                         truncated: false,
+                        total_count: None,
+                        offset: 0,
                     })
                 }
             }
@@ -2768,6 +2800,8 @@ impl DbPoolManager {
                         rows_affected: None,
                         elapsed_ms: started.elapsed().as_millis() as u64,
                         truncated,
+                        total_count: None,
+                        offset: 0,
                     })
                 } else {
                     let done = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
@@ -2780,6 +2814,8 @@ impl DbPoolManager {
                         rows_affected: Some(done.rows_affected()),
                         elapsed_ms: started.elapsed().as_millis() as u64,
                         truncated: false,
+                        total_count: None,
+                        offset: 0,
                     })
                 }
             }
@@ -2788,6 +2824,105 @@ impl DbPoolManager {
             }
         }
     }
+
+    /// Ejecuta una consulta SQL paginada (`LIMIT`/`OFFSET` y `SELECT COUNT(*)` para `SELECT`/`WITH`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_paginated_query(
+        &self,
+        kind: DatabaseConnectionKind,
+        target: &str,
+        database: Option<&str>,
+        sql: &str,
+        read_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> anyhow::Result<DbQueryResult> {
+        let Some(count_sql) = build_sql_count_query(sql) else {
+            return self
+                .run_query(kind, target, database, sql, read_only, limit)
+                .await;
+        };
+        let total_count: Option<u64> = match kind {
+            DatabaseConnectionKind::SqliteFile => {
+                let pool = self.sqlite_pool(Path::new(target), true).await?;
+                sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql))
+                    .fetch_one(&pool)
+                    .await
+                    .ok()
+                    .and_then(|n| u64::try_from(n).ok())
+            }
+            DatabaseConnectionKind::Postgres => {
+                let pool = self.postgres_pool(target, database).await?;
+                sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql))
+                    .fetch_one(&pool)
+                    .await
+                    .ok()
+                    .and_then(|n| u64::try_from(n).ok())
+            }
+            DatabaseConnectionKind::MongoDb => {
+                anyhow::bail!("MongoDB no soporta consultas SQL; usa DbPoolManager::find_mongo_documents")
+            }
+        };
+        let paged_sql = apply_sql_pagination(sql, limit, offset);
+        let mut res = self
+            .run_query(kind, target, database, &paged_sql, read_only, limit)
+            .await?;
+        res.total_count = total_count;
+        res.offset = offset as u64;
+        res.truncated = total_count
+            .is_some_and(|t| (offset as u64).saturating_add(res.rows.len() as u64) < t);
+        Ok(res)
+    }
+}
+
+/// Elimina el `;` final y una cláusula `LIMIT <n> [OFFSET <m>]` de nivel superior al final de `sql`.
+pub fn strip_trailing_limit_offset(sql: &str) -> &str {
+    let mut s = sql.trim().trim_end_matches(';').trim_end();
+    if let Some(lim_pos) = find_top_level_keyword(s, "LIMIT") {
+        let after = s[lim_pos + 5..].trim();
+        let mut tokens = after.split_whitespace();
+        let first_ok = tokens
+            .next()
+            .is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit()) || t.eq_ignore_ascii_case("all"));
+        let rest_ok = match (tokens.next(), tokens.next(), tokens.next()) {
+            (None, None, None) => true,
+            (Some(kw), Some(num), None) => {
+                kw.eq_ignore_ascii_case("OFFSET") && num.bytes().all(|b| b.is_ascii_digit())
+            }
+            _ => false,
+        };
+        if first_ok && rest_ok {
+            s = s[..lim_pos].trim_end();
+        }
+    }
+    s
+}
+
+/// Aplica `LIMIT <limit>` (y `OFFSET <offset>` si es mayor a 0) reemplazando cualquier `LIMIT`/`OFFSET` final.
+pub fn apply_sql_pagination(sql: &str, limit: usize, offset: usize) -> String {
+    let base = strip_trailing_limit_offset(sql);
+    if offset > 0 {
+        format!("{base} LIMIT {limit} OFFSET {offset};")
+    } else {
+        format!("{base} LIMIT {limit};")
+    }
+}
+
+/// Construye `SELECT COUNT(*) FROM (<base>) AS _forja_cnt;` para consultas `SELECT`/`WITH`.
+pub fn build_sql_count_query(sql: &str) -> Option<String> {
+    let cleaned = strip_leading_sql_noise(sql);
+    let upper_prefix = cleaned
+        .split_whitespace()
+        .next()
+        .map(str::to_ascii_uppercase)?;
+    if upper_prefix != "SELECT" && upper_prefix != "WITH" {
+        return None;
+    }
+    let base = strip_trailing_limit_offset(sql);
+    if base.is_empty() || base.contains(';') {
+        return None;
+    }
+    Some(format!("SELECT COUNT(*) FROM ({base}) AS _forja_cnt;"))
 }
 
 /// Ejecuta una consulta SQL según el tipo de conexión (`SqliteFile` o `Postgres`).
@@ -3541,5 +3676,26 @@ mod tests {
             parse_table_select_filters(&sql, "users", &all_cols).unwrap(),
             filters
         );
+    }
+
+    #[test]
+    fn sql_pagination_helpers_strip_and_apply_limit_offset() {
+        assert_eq!(
+            apply_sql_pagination(r#"SELECT * FROM "users" LIMIT 50;"#, 100, 0),
+            r#"SELECT * FROM "users" LIMIT 100;"#
+        );
+        assert_eq!(
+            apply_sql_pagination(
+                r#"SELECT * FROM "users" ORDER BY "id" ASC LIMIT 100 OFFSET 200;"#,
+                20,
+                40
+            ),
+            r#"SELECT * FROM "users" ORDER BY "id" ASC LIMIT 20 OFFSET 40;"#
+        );
+        assert_eq!(
+            build_sql_count_query(r#"SELECT * FROM "users" LIMIT 100;"#).as_deref(),
+            Some(r#"SELECT COUNT(*) FROM (SELECT * FROM "users") AS _forja_cnt;"#)
+        );
+        assert_eq!(build_sql_count_query("DELETE FROM users;"), None);
     }
 }

@@ -1,8 +1,8 @@
 use forja_core::config::{DatabaseConnectionConfig, WorkspaceConfig};
 use forja_tools::{
-    DbQueryResult, DbTable, MongoFieldType, MongoFilterOperator, MongoLogicalCombinator,
-    MongoQueryResult, MongoSortDirection, TableFilterColumn, TableFilterOperator,
-    TableSortDirection,
+    DbQueryResult, DbTable, MongoEditFieldSpec, MongoFieldType, MongoFilterOperator,
+    MongoLogicalCombinator, MongoQueryResult, MongoSortDirection, MongoValue, TableFilterColumn,
+    TableFilterOperator, TableSortDirection,
 };
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::{App, AppContext, Entity, Hsla, ScrollHandle, Window, rgba};
@@ -130,13 +130,163 @@ pub struct MongoProjectRowState {
     pub field_input: Entity<InputState>,
 }
 
-/// Fila editable individual en el editor in situ de un documento MongoDB.
+/// Fila editable individual (recursiva para `Object` y `Array`) en el editor in situ de MongoDB.
 #[derive(Clone)]
 pub struct MongoEditFieldRow {
     pub key_input: Entity<InputState>,
     pub field_type: MongoFieldType,
     pub value_input: Entity<InputState>,
     pub is_id: bool,
+    pub children: Vec<MongoEditFieldRow>,
+    pub expanded: bool,
+}
+
+impl MongoEditFieldRow {
+    /// Construye una fila editable recursiva a partir de un `MongoValue`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_mongo_value(
+        key: &str,
+        value: &MongoValue,
+        is_id: bool,
+        path_str: &str,
+        doc_idx: usize,
+        expanded_paths: &HashSet<(usize, String)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let (field_type, raw_val) = match value {
+            MongoValue::Document(_) => (MongoFieldType::Object, String::new()),
+            MongoValue::Array(_) => (MongoFieldType::Array, String::new()),
+            other => MongoFieldType::from_mongo_value(other),
+        };
+        let key_owned = key.to_string();
+        let key_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("field");
+            st.set_value(key_owned, window, cx);
+            st
+        });
+        let value_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("value");
+            if !raw_val.is_empty() {
+                st.set_value(raw_val, window, cx);
+            }
+            st
+        });
+        let expanded = expanded_paths.contains(&(doc_idx, path_str.to_string()));
+        let children = match value {
+            MongoValue::Document(sub_fields) => sub_fields
+                .iter()
+                .map(|(k, v)| {
+                    let child_path = format!("{path_str}.{k}");
+                    Self::from_mongo_value(
+                        k,
+                        v,
+                        false,
+                        &child_path,
+                        doc_idx,
+                        expanded_paths,
+                        window,
+                        cx,
+                    )
+                })
+                .collect(),
+            MongoValue::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let k = i.to_string();
+                    let child_path = format!("{path_str}.{k}");
+                    Self::from_mongo_value(
+                        &k,
+                        v,
+                        false,
+                        &child_path,
+                        doc_idx,
+                        expanded_paths,
+                        window,
+                        cx,
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Self {
+            key_input,
+            field_type,
+            value_input,
+            is_id,
+            children,
+            expanded,
+        }
+    }
+
+    /// Convierte la fila editable (y sus hijos) a `MongoEditFieldSpec` para serialización.
+    pub fn to_spec(&self, cx: &App) -> MongoEditFieldSpec {
+        MongoEditFieldSpec {
+            key: self.key_input.read(cx).value().to_string(),
+            field_type: self.field_type,
+            value: self.value_input.read(cx).value().to_string(),
+            children: self.children.iter().map(|c| c.to_spec(cx)).collect(),
+        }
+    }
+}
+
+/// Busca una fila editable mutable dado un camino de índices.
+pub fn mongo_edit_row_mut<'a>(
+    rows: &'a mut [MongoEditFieldRow],
+    path: &[usize],
+) -> Option<&'a mut MongoEditFieldRow> {
+    let (first, rest) = path.split_first()?;
+    let row = rows.get_mut(*first)?;
+    if rest.is_empty() {
+        Some(row)
+    } else {
+        mongo_edit_row_mut(&mut row.children, rest)
+    }
+}
+
+/// Elimina una fila editable en el camino indicado (si no es `_id` de primer nivel).
+pub fn mongo_edit_remove_at(rows: &mut Vec<MongoEditFieldRow>, path: &[usize]) {
+    if let Some((last, parents)) = path.split_last() {
+        if parents.is_empty() {
+            if *last < rows.len() && !rows[*last].is_id {
+                rows.remove(*last);
+            }
+        } else if let Some(parent) = mongo_edit_row_mut(rows, parents)
+            && *last < parent.children.len()
+        {
+            parent.children.remove(*last);
+        }
+    }
+}
+
+/// Inserta una fila hermana inmediatamente después del camino indicado.
+pub fn mongo_edit_insert_after(
+    rows: &mut Vec<MongoEditFieldRow>,
+    path: &[usize],
+    new_row: MongoEditFieldRow,
+) {
+    if let Some((last, parents)) = path.split_last() {
+        if parents.is_empty() {
+            let at = (*last + 1).min(rows.len());
+            rows.insert(at, new_row);
+        } else if let Some(parent) = mongo_edit_row_mut(rows, parents) {
+            let at = (*last + 1).min(parent.children.len());
+            parent.children.insert(at, new_row);
+        }
+    }
+}
+
+/// Agrega una fila hija al final de un nodo `Array` u `Object` y lo expande.
+pub fn mongo_edit_push_child(
+    rows: &mut [MongoEditFieldRow],
+    path: &[usize],
+    new_row: MongoEditFieldRow,
+) {
+    if let Some(parent) = mongo_edit_row_mut(rows, path) {
+        parent.expanded = true;
+        parent.children.push(new_row);
+    }
 }
 
 /// Modo del borrador editable de un documento MongoDB.
@@ -171,6 +321,8 @@ pub struct MongoTabState {
     pub draft: Option<MongoDocumentDraft>,
     pub collapsed_docs: HashSet<usize>,
     pub expanded_paths: HashSet<(usize, String)>,
+    pub page_size: i64,
+    pub page_index: u64,
 }
 
 impl MongoTabState {
@@ -197,6 +349,8 @@ impl MongoTabState {
             draft: None,
             collapsed_docs: HashSet::new(),
             expanded_paths: HashSet::new(),
+            page_size: 100,
+            page_index: 0,
         }
     }
 }
@@ -220,6 +374,8 @@ pub struct DatabaseTableTab {
     pub known_columns: Vec<String>,
     pub known_column_types: Vec<String>,
     pub mongo: Option<MongoTabState>,
+    pub page_size: usize,
+    pub page_index: u64,
 }
 
 /// Estado local del cliente de base de datos (SQLite / PostgreSQL) en una celda del grid.

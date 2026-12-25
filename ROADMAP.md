@@ -48,6 +48,7 @@ This document tracks the phase-by-phase progress of **Forja ADE** (*Agentic Deve
 ## Phase 5 — In Progress
 
 - **Part 5.1 (Completed):** **Command Palette (`Cmd/Ctrl+K`) and File Quick Open (`Cmd/Ctrl+P`)** (`forja-tools/files` + `forja-ui/palette`) with relevance-ranked *fuzzy* search, direct execution of tools/themes/layouts, and instant opening in the active grid.
+- **TODO Tool (Completed):** Two-panel native **TODO** manager (`ToolTab::Todo`, singleton) persisted in SQLite (`0007_todo_topics_and_tasks.sql` via `forja-storage`), featuring a left topic sidebar with per-topic progress percentages/bars and task previews, and a right task list with circular completion checkboxes, inline topic/task creation, renaming, and deletion.
 - **Recent UI, Terminal & Explorer Improvements:** file explorer view modes (`FileManagerViewMode`), per-tab terminal working directory (`cwd`), and styled ANSI terminal view (`StyledTerminalView`).
 - **Pending — Parts 5.2–5.3:** Cross-platform packaging/distribution and final polish (MySQL remains a future extension for the database client).
 

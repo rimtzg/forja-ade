@@ -65,6 +65,7 @@ pub const ICON_CONTENT_DUPLICATE: &str = "icons/mdi/content-duplicate.svg";
 pub const ICON_SORT: &str = "icons/mdi/sort.svg";
 pub const ICON_EYE_OFF_OUTLINE: &str = "icons/mdi/eye-off-outline.svg";
 pub const ICON_LEAF: &str = "icons/mdi/leaf.svg";
+pub const ICON_CHECK: &str = "icons/mdi/check.svg";
 
 const MDI_ICONS: &[(&str, &[u8])] = &[
     (
@@ -339,6 +340,10 @@ const MDI_ICONS: &[(&str, &[u8])] = &[
         ICON_LEAF,
         include_bytes!("../assets/icons/mdi/leaf.svg"),
     ),
+    (
+        ICON_CHECK,
+        include_bytes!("../assets/icons/mdi/check.svg"),
+    ),
 ];
 
 /// Fuente de assets de Forja ADE que combina los SVG MDI embebidos con los de `gpui_kit::assets::Assets`.
@@ -483,6 +488,7 @@ mod tests {
             ICON_SORT,
             ICON_EYE_OFF_OUTLINE,
             ICON_LEAF,
+            ICON_CHECK,
         ] {
             let bytes = ForjaAssets
                 .load(path)

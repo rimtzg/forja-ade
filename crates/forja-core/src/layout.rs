@@ -147,6 +147,7 @@ pub enum ToolTab {
     DockerManager,
     MediaPdfViewer { path: String },
     RestClient { active_collection_id: Option<Uuid> },
+    Todo,
 }
 
 impl WorkspaceLayout {
@@ -1760,7 +1761,10 @@ impl ToolTab {
     pub fn is_singleton(&self) -> bool {
         matches!(
             self,
-            Self::ProcessOrchestrator { .. } | Self::GitVisual { .. } | Self::DockerManager
+            Self::ProcessOrchestrator { .. }
+                | Self::GitVisual { .. }
+                | Self::DockerManager
+                | Self::Todo
         )
     }
 
@@ -1771,6 +1775,7 @@ impl ToolTab {
             (Self::ProcessOrchestrator { .. }, Self::ProcessOrchestrator { .. })
                 | (Self::GitVisual { .. }, Self::GitVisual { .. })
                 | (Self::DockerManager, Self::DockerManager)
+                | (Self::Todo, Self::Todo)
         )
     }
 
@@ -1789,6 +1794,7 @@ impl ToolTab {
             Self::DockerManager => "Docker".into(),
             Self::MediaPdfViewer { path } => format!("Media: {}", short_name(path)),
             Self::RestClient { .. } => "REST Client".into(),
+            Self::Todo => "TODO".into(),
         }
     }
 
@@ -1807,6 +1813,7 @@ impl ToolTab {
             Self::DockerManager => "DOCKER",
             Self::MediaPdfViewer { .. } => "MEDIA",
             Self::RestClient { .. } => "HTTP",
+            Self::Todo => "TODO",
         }
     }
 
@@ -1851,6 +1858,7 @@ impl ToolTab {
                 Some(id) => format!("Colección REST activa: {id}"),
                 None => "Cliente HTTP/REST listo".into(),
             },
+            Self::Todo => "Lista de notas y tareas TODO".into(),
         }
     }
 }
@@ -2579,6 +2587,7 @@ mod tests {
             repository_id: "repo-b".into(),
         };
         let docker = ToolTab::DockerManager;
+        let todo = ToolTab::Todo;
         let terminal = ToolTab::Terminal {
             pty_id: Uuid::new_v4(),
             title: "zsh".into(),
@@ -2599,6 +2608,7 @@ mod tests {
         assert!(proc_a.is_singleton());
         assert!(git_a.is_singleton());
         assert!(docker.is_singleton());
+        assert!(todo.is_singleton());
         assert!(!terminal.is_singleton());
         assert!(!chat.is_singleton());
         assert!(!files.is_singleton());
@@ -2607,8 +2617,10 @@ mod tests {
         assert!(proc_a.matches_singleton(&proc_b));
         assert!(git_a.matches_singleton(&git_b));
         assert!(docker.matches_singleton(&ToolTab::DockerManager));
+        assert!(todo.matches_singleton(&ToolTab::Todo));
         assert!(!proc_a.matches_singleton(&git_a));
         assert!(!git_a.matches_singleton(&docker));
+        assert!(!todo.matches_singleton(&docker));
         assert!(!terminal.matches_singleton(&terminal));
     }
 

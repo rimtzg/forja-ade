@@ -84,6 +84,30 @@ pub struct RestVariableRecord {
     pub enabled: bool,
 }
 
+/// Tema/lista dentro de la herramienta TODO (persistido por workspace en SQLite).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoTopicRecord {
+    pub id: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub position: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Tarea perteneciente a un tema TODO (puede tener subtareas mediante `parent_task_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoTaskRecord {
+    pub id: String,
+    pub topic_id: String,
+    pub parent_task_id: Option<String>,
+    pub title: String,
+    pub completed: bool,
+    pub position: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// Repositorio principal de persistencia SQLite para Forja ADE.
 #[derive(Clone)]
 pub struct Storage {
@@ -571,6 +595,142 @@ impl Storage {
             })
             .collect())
     }
+
+    /// Lista los temas TODO de un workspace ordenados por posición y creación.
+    pub async fn list_todo_topics(
+        &self,
+        workspace_id: &str,
+    ) -> anyhow::Result<Vec<TodoTopicRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, title, position,
+                    CAST(created_at AS TEXT) AS created_at,
+                    CAST(updated_at AS TEXT) AS updated_at
+             FROM todo_topics
+             WHERE workspace_id = ?
+             ORDER BY position ASC, created_at ASC",
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| TodoTopicRecord {
+                id: r.get("id"),
+                workspace_id: r.get("workspace_id"),
+                title: r.get("title"),
+                position: r.get("position"),
+                created_at: r.get("created_at"),
+                updated_at: r.get("updated_at"),
+            })
+            .collect())
+    }
+
+    /// Crea o actualiza un tema TODO.
+    pub async fn upsert_todo_topic(&self, topic: &TodoTopicRecord) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO todo_topics (id, workspace_id, title, position, created_at, updated_at)
+             VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+             ON CONFLICT(id) DO UPDATE SET
+               title = excluded.title,
+               position = excluded.position,
+               updated_at = CURRENT_TIMESTAMP",
+        )
+        .bind(&topic.id)
+        .bind(&topic.workspace_id)
+        .bind(&topic.title)
+        .bind(topic.position)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Elimina un tema TODO y en cascada todas sus tareas.
+    pub async fn delete_todo_topic(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM todo_topics WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Lista todas las tareas TODO pertenecientes a los temas de un workspace.
+    pub async fn list_todo_tasks_for_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> anyhow::Result<Vec<TodoTaskRecord>> {
+        let rows = sqlx::query(
+            "SELECT t.id, t.topic_id, t.parent_task_id, t.title, t.completed, t.position,
+                    CAST(t.created_at AS TEXT) AS created_at,
+                    CAST(t.updated_at AS TEXT) AS updated_at
+             FROM todo_tasks t
+             INNER JOIN todo_topics p ON p.id = t.topic_id
+             WHERE p.workspace_id = ?
+             ORDER BY t.position ASC, t.created_at ASC",
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| TodoTaskRecord {
+                id: r.get("id"),
+                topic_id: r.get("topic_id"),
+                parent_task_id: r.get("parent_task_id"),
+                title: r.get("title"),
+                completed: r.get::<i64, _>("completed") != 0,
+                position: r.get("position"),
+                created_at: r.get("created_at"),
+                updated_at: r.get("updated_at"),
+            })
+            .collect())
+    }
+
+    /// Crea o actualiza una tarea TODO.
+    pub async fn upsert_todo_task(&self, task: &TodoTaskRecord) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO todo_tasks (id, topic_id, parent_task_id, title, completed, position, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+             ON CONFLICT(id) DO UPDATE SET
+               topic_id = excluded.topic_id,
+               parent_task_id = excluded.parent_task_id,
+               title = excluded.title,
+               completed = excluded.completed,
+               position = excluded.position,
+               updated_at = CURRENT_TIMESTAMP",
+        )
+        .bind(&task.id)
+        .bind(&task.topic_id)
+        .bind(&task.parent_task_id)
+        .bind(&task.title)
+        .bind(if task.completed { 1_i64 } else { 0_i64 })
+        .bind(task.position)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Actualiza únicamente el estado completado de una tarea TODO.
+    pub async fn set_todo_task_completed(&self, id: &str, completed: bool) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE todo_tasks SET completed = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+        .bind(if completed { 1_i64 } else { 0_i64 })
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Elimina una tarea TODO por su ID.
+    pub async fn delete_todo_task(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM todo_tasks WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 fn row_to_workspace(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<WorkspaceRecord> {
@@ -838,5 +998,124 @@ mod tests {
         storage.delete_rest_variable_store("st-a").await.unwrap();
         assert!(storage.list_rest_variable_stores("ws-a").await.unwrap().is_empty());
         assert!(storage.list_rest_variables("st-a").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn todo_topics_and_tasks_crud_and_cascade_delete() {
+        let storage = Storage::open_in_memory().await.unwrap();
+
+        let topic_a = TodoTopicRecord {
+            id: "topic-a".into(),
+            workspace_id: "ws-1".into(),
+            title: "Forja-ADE".into(),
+            position: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let topic_b = TodoTopicRecord {
+            id: "topic-b".into(),
+            workspace_id: "ws-1".into(),
+            title: "Personal".into(),
+            position: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let topic_other_ws = TodoTopicRecord {
+            id: "topic-other".into(),
+            workspace_id: "ws-2".into(),
+            title: "Other".into(),
+            position: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        storage.upsert_todo_topic(&topic_b).await.unwrap();
+        storage.upsert_todo_topic(&topic_a).await.unwrap();
+        storage.upsert_todo_topic(&topic_other_ws).await.unwrap();
+
+        let topics = storage.list_todo_topics("ws-1").await.unwrap();
+        assert_eq!(topics.len(), 2);
+        assert_eq!(topics[0].id, "topic-a");
+        assert_eq!(topics[1].id, "topic-b");
+
+        let task_1 = TodoTaskRecord {
+            id: "task-1".into(),
+            topic_id: "topic-a".into(),
+            parent_task_id: None,
+            title: "First".into(),
+            completed: false,
+            position: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let task_0 = TodoTaskRecord {
+            id: "task-0".into(),
+            topic_id: "topic-a".into(),
+            parent_task_id: None,
+            title: "Zeroth".into(),
+            completed: true,
+            position: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let subtask_1a = TodoTaskRecord {
+            id: "sub-1a".into(),
+            topic_id: "topic-a".into(),
+            parent_task_id: Some("task-1".into()),
+            title: "Subtask 1A".into(),
+            completed: false,
+            position: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let task_b = TodoTaskRecord {
+            id: "task-b".into(),
+            topic_id: "topic-b".into(),
+            parent_task_id: None,
+            title: "In topic B".into(),
+            completed: false,
+            position: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        storage.upsert_todo_task(&task_1).await.unwrap();
+        storage.upsert_todo_task(&task_0).await.unwrap();
+        storage.upsert_todo_task(&subtask_1a).await.unwrap();
+        storage.upsert_todo_task(&task_b).await.unwrap();
+
+        let tasks = storage.list_todo_tasks_for_workspace("ws-1").await.unwrap();
+        assert_eq!(tasks.len(), 4);
+        let topic_a_top: Vec<&TodoTaskRecord> = tasks
+            .iter()
+            .filter(|t| t.topic_id == "topic-a" && t.parent_task_id.is_none())
+            .collect();
+        assert_eq!(topic_a_top.len(), 2);
+        assert_eq!(topic_a_top[0].id, "task-0");
+        assert!(topic_a_top[0].completed);
+        assert_eq!(topic_a_top[1].id, "task-1");
+        assert!(!topic_a_top[1].completed);
+        let loaded_sub = tasks.iter().find(|t| t.id == "sub-1a").unwrap();
+        assert_eq!(loaded_sub.parent_task_id.as_deref(), Some("task-1"));
+
+        storage.set_todo_task_completed("sub-1a", true).await.unwrap();
+        let tasks = storage.list_todo_tasks_for_workspace("ws-1").await.unwrap();
+        assert!(tasks.iter().find(|t| t.id == "sub-1a").unwrap().completed);
+
+        // Deleting a parent task cascades to its subtasks
+        storage.delete_todo_task("task-1").await.unwrap();
+        let tasks = storage.list_todo_tasks_for_workspace("ws-1").await.unwrap();
+        assert!(tasks.iter().all(|t| t.id != "task-1" && t.id != "sub-1a"));
+        assert_eq!(tasks.len(), 2);
+
+        // Deleting topic-a cascades to remaining tasks in topic-a, leaving topic-b and task-b intact
+        storage.delete_todo_topic("topic-a").await.unwrap();
+        let topics = storage.list_todo_topics("ws-1").await.unwrap();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].id, "topic-b");
+
+        let tasks = storage.list_todo_tasks_for_workspace("ws-1").await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "task-b");
     }
 }

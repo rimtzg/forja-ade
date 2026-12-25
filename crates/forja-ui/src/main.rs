@@ -13,6 +13,7 @@ mod media;
 mod mobile;
 mod palette;
 mod rest;
+mod todo;
 
 use chat::ChatHub;
 use forja_core::{Locale, PortAllocator, WorkspaceConfig};

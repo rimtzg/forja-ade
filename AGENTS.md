@@ -13,7 +13,7 @@
 - `crates/forja-agents`: `AgentProvider` / `ExecutionMode` / `AgentEvent` contracts (`provider`), `CliAgentAdapter` (`cli_adapter`), and `OrchestratorDispatcher` (`orchestrator`).
 - `crates/forja-tools`: Local utilities (`pty`, `process`, `files` Miller Columns, `rest` HTTP client, `cdp` Chromium CDP controller, `git` Git engine with Squash & Merge, `docker` Docker manager, `database` SQLite/PostgreSQL client with shared `DbPoolManager` pools, `CREATE`/`ALTER`/`DELETE`/`TRUNCATE`/`DROP` table builders, row `INSERT`/`UPDATE`/`DELETE` builders, and type-aware Postico 2-style query/filter SQL builder & parser, `mongodb` MongoDB client/URI parser, `$and`/`$or` query/sort/projection builders, Extended JSON & `MongoValue` tree conversion, `mobile` iOS/Android simulators, `media` media/PDF viewer).
 - `crates/forja-mcp`: Built-in MCP server (`protocol`, `server`, `ipc`), authenticated loopback TCP IPC, and `forja-mcp-bridge` binary.
-- `crates/forja-ui`: GPUI + `gpui-kit 1.0` application (`Forja-ADE` binary) with `tree-sitter` grammars, native system menus, automatic language detection, and light/dark mode (`main.rs`, `launcher.rs`, `icons.rs`, `grid.rs`, `chat.rs`, `editor.rs`, `markdown.rs`, `diff.rs`, `rest.rs`, `cdp.rs`, `git.rs`, `docker.rs`, `database.rs`, `mobile.rs`, `media.rs`, `palette.rs`).
+- `crates/forja-ui`: GPUI + `gpui-kit 1.0` application (`Forja-ADE` binary) with `tree-sitter` grammars, native system menus, automatic language detection, and light/dark mode (`main.rs`, `launcher.rs`, `icons.rs`, `grid.rs`, `chat.rs`, `editor.rs`, `markdown.rs`, `diff.rs`, `rest.rs`, `cdp.rs`, `git.rs`, `docker.rs`, `database.rs`, `mobile.rs`, `media.rs`, `todo.rs`, `palette.rs`).
 
 ## Conventions & Mandatory Verification
 

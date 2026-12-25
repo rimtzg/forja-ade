@@ -5,6 +5,7 @@ use crate::database::{
     MongoDocumentDraft, MongoDocumentDraftMode, MongoEditFieldRow, MongoFilterRowState,
     MongoProjectRowState, MongoQueryPanelTab, MongoSortRowState, MongoTabState,
     OpenDatabaseConnectionState, TableFilterRowState, TableRowDraft, TableRowDraftMode,
+    mongo_edit_insert_after, mongo_edit_push_child, mongo_edit_remove_at, mongo_edit_row_mut,
     parse_hex_color,
 };
 use crate::diff::{DiffLineKind, DiffViewMode, compute_line_diff, to_split_rows};
@@ -14,7 +15,7 @@ use crate::editor::{
 };
 use crate::git::{GitPanelState, UnifiedDiffLineKind, parse_unified_diff};
 use crate::icons::{
-    ICON_CALENDAR_OUTLINE, ICON_CHEVRON_DOWN, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT,
+    ICON_CALENDAR_OUTLINE, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT,
     ICON_CHEVRON_UP, ICON_CLOCK_OUTLINE, ICON_CODE_TAGS,
     ICON_COLLAPSE_ALL_OUTLINE, ICON_CONTENT_COPY, ICON_CONTENT_DUPLICATE, ICON_EYE_OFF_OUTLINE,
     ICON_FILTER_OUTLINE, ICON_LEAF, ICON_MINUS, ICON_PENCIL_OUTLINE, ICON_SORT,
@@ -39,6 +40,7 @@ use crate::rest::{
     RestClientState, RestEditTarget, RestHistoryEntry, RestInlineEdit, RestRequestTab,
     RestResponseTab, RestSidebarMode, RestVariableStoreState,
 };
+use crate::todo::{TodoPanelState, TodoTask, TodoTopic};
 use forja_agents::ExecutionMode;
 use forja_core::{
     CodeEditorFile, ColumnInsertEdge, FileManagerViewMode, GridCellNode, Locale,
@@ -56,14 +58,16 @@ use forja_storage::{
 use forja_tools::{
     COMMON_HTTP_HEADERS, CdpController, ColumnDefaultSpec, CreateTableColumnSpec, CreateTableSpec,
     AlterTableColumnSpec, DbPoolManager, ExistingTableColumn, HttpMethod, MediaKind,
-    MobilePlatform, MongoDocumentItem, MongoFieldType, MongoFilterCondition, MongoFilterOperator, MongoFindSpec,
+    MobilePlatform, MongoDocumentItem, MongoEditFieldSpec, MongoFieldType, MongoFilterCondition,
+    MongoFilterOperator, MongoFindSpec,
     MongoLogicalCombinator, MongoSortDirection, MongoSortSpec, MongoValue,
     OpenApiImportResult, ProcessOrchestrator, ProcessStatus,
     PtyManager, RestBodyKind, RestFormField, RestGroup, RestHeader, RestOpenApiSource,
     RestRequestSpec, TableColumnFilterCategory, TableDestructiveAction, TableFilterColumn,
     TableFilterOperator,
     TableFilterSpec, TableSortDirection, boot_device, build_alter_table_sql,
-    build_create_table_sql, build_delete_row_sql, build_extjson_from_fields, build_insert_row_sql, build_multi_root_file_tree, build_table_action_sql,
+    build_create_table_sql, build_delete_row_sql, build_extjson_from_field_tree,
+    build_insert_row_sql, build_multi_root_file_tree, build_table_action_sql,
     build_table_select_sql, build_update_row_sql, is_default_table_select_sql,
     build_table_query_sql, parse_table_select_filters,
     build_multi_root_miller_columns_with_options, capture_device_logs, capture_screenshot,
@@ -661,10 +665,11 @@ pub enum ToolKind {
     DockerManager,
     MobileEmulator,
     MediaPdfViewer,
+    Todo,
 }
 
 impl ToolKind {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Chat,
         Self::FileManager,
         Self::Terminal,
@@ -678,6 +683,7 @@ impl ToolKind {
         Self::DockerManager,
         Self::MobileEmulator,
         Self::MediaPdfViewer,
+        Self::Todo,
     ];
 
     pub fn menu_label(self, locale: Locale) -> &'static str {
@@ -695,6 +701,7 @@ impl ToolKind {
             Self::DockerManager => t(locale, TextKey::ToolDocker),
             Self::MobileEmulator => t(locale, TextKey::ToolMobile),
             Self::MediaPdfViewer => t(locale, TextKey::ToolMediaPdf),
+            Self::Todo => t(locale, TextKey::ToolTodo),
         }
     }
 
@@ -740,6 +747,7 @@ impl ToolKind {
             Self::MediaPdfViewer => ToolTab::MediaPdfViewer {
                 path: "docs/diagram.png".into(),
             },
+            Self::Todo => ToolTab::Todo,
         }
     }
 }
@@ -1415,6 +1423,14 @@ struct DockerDeleteConfirmModal {
 }
 
 #[derive(Clone)]
+struct TodoDeleteConfirmModal {
+    cell_id: Uuid,
+    topic_id: String,
+    topic_title: String,
+    task_count: usize,
+}
+
+#[derive(Clone)]
 struct GitRepoMenu {
     cell_id: Uuid,
     position: Point<Pixels>,
@@ -1435,7 +1451,9 @@ enum MongoDropdownKind {
     FilterOperator(usize),
     SortField(usize),
     ProjectField(usize),
-    EditFieldType(usize),
+    EditFieldType(Vec<usize>),
+    PageSize,
+    SqlPageSize,
 }
 
 struct MongoDropdownMenu {
@@ -1510,6 +1528,7 @@ pub struct TilingGridView {
     database_panels: HashMap<Uuid, DatabasePanelState>,
     mobile_panels: HashMap<Uuid, MobilePanelState>,
     media_viewers: HashMap<Uuid, MediaViewerState>,
+    todo_panels: HashMap<Uuid, TodoPanelState>,
     palette: Option<PaletteOverlayState>,
     selected_process_id: Option<String>,
     process_list_scroll_handle: ScrollHandle,
@@ -1521,6 +1540,7 @@ pub struct TilingGridView {
     docker_create_modal: Option<DockerCreateModal>,
     docker_context_menu: Option<DockerContextMenu>,
     docker_delete_confirm: Option<DockerDeleteConfirmModal>,
+    todo_delete_confirm: Option<TodoDeleteConfirmModal>,
     database_context_menu: Option<DatabaseContextMenu>,
     database_node_context_menu: Option<DatabaseNodeContextMenu>,
     database_table_context_menu: Option<DatabaseTableContextMenu>,
@@ -1829,6 +1849,7 @@ impl TilingGridView {
             database_panels: HashMap::new(),
             mobile_panels: HashMap::new(),
             media_viewers: HashMap::new(),
+            todo_panels: HashMap::new(),
             palette: None,
             selected_process_id,
             process_list_scroll_handle: ScrollHandle::new(),
@@ -1840,6 +1861,7 @@ impl TilingGridView {
             docker_create_modal: None,
             docker_context_menu: None,
             docker_delete_confirm: None,
+            todo_delete_confirm: None,
             database_context_menu: None,
             database_node_context_menu: None,
             database_table_context_menu: None,
@@ -2589,6 +2611,16 @@ impl TilingGridView {
             }
             ToolTab::MediaPdfViewer { .. } => {
                 self.media_viewers.remove(&cell_id);
+            }
+            ToolTab::Todo => {
+                self.todo_panels.remove(&cell_id);
+                if self
+                    .todo_delete_confirm
+                    .as_ref()
+                    .is_some_and(|c| c.cell_id == cell_id)
+                {
+                    self.todo_delete_confirm = None;
+                }
             }
             _ => {}
         }
@@ -11429,6 +11461,8 @@ impl TilingGridView {
                 known_columns: Vec::new(),
                 known_column_types: Vec::new(),
                 mongo: is_mongo_conn.then(|| MongoTabState::new(window, cx)),
+                page_size: 100,
+                page_index: 0,
             });
         }
 
@@ -11570,6 +11604,8 @@ impl TilingGridView {
                 known_columns: Vec::new(),
                 known_column_types: Vec::new(),
                 mongo: mongo_state,
+                page_size: 100,
+                page_index: 0,
             });
             panel.active_table_tab_id = Some(new_tab_id);
         }
@@ -11625,6 +11661,16 @@ impl TilingGridView {
             return;
         }
         let read_only = !panel.allow_writes;
+        let sql_pagination: Option<(usize, usize)> = tab_id.and_then(|tid| {
+            panel
+                .table_tabs
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| {
+                    let ps = t.page_size.max(1);
+                    (ps, (t.page_index as usize).saturating_mul(ps))
+                })
+        });
         if let Some(tid) = tab_id
             && let Some(panel) = self.database_panels.get_mut(&cell_id)
             && let Some(tab) = panel.table_tabs.iter_mut().find(|t| t.id == tid)
@@ -11642,9 +11688,23 @@ impl TilingGridView {
             "Running SQL query...".into()
         };
         let handle = self.state.runtime.spawn(async move {
-            pools
-                .run_query(kind, &target, selected_db.as_deref(), &sql, read_only, 500)
-                .await
+            if let Some((limit, offset)) = sql_pagination {
+                pools
+                    .run_paginated_query(
+                        kind,
+                        &target,
+                        selected_db.as_deref(),
+                        &sql,
+                        read_only,
+                        limit,
+                        offset,
+                    )
+                    .await
+            } else {
+                pools
+                    .run_query(kind, &target, selected_db.as_deref(), &sql, read_only, 500)
+                    .await
+            }
         });
         cx.spawn(async move |this, cx| {
             let outcome = handle.await;
@@ -12248,6 +12308,8 @@ impl TilingGridView {
                 known_columns: Vec::new(),
                 known_column_types: Vec::new(),
                 mongo: is_mongo_conn.then(|| MongoTabState::new(window, cx)),
+                page_size: 100,
+                page_index: 0,
             };
             let conn_cfg = if let Some(p) = self.database_panels.get_mut(&target_panel_id) {
                 if let Some(target_tid) = insert_before_tab_id
@@ -12845,12 +12907,14 @@ impl TilingGridView {
             .map(|p| p.field_input.read(cx).value().to_string())
             .filter(|s| !s.trim().is_empty())
             .collect();
+        let page_size = mongo.page_size.max(1);
         let spec = MongoFindSpec {
             combinator: mongo.combinator,
             filters,
             sort,
             hidden_fields,
-            limit: 50,
+            skip: mongo.page_index.saturating_mul(page_size as u64),
+            limit: page_size,
         };
         let layout_rev = Arc::clone(&self.state.layout_revision);
         let pools = self.state.db_pools.clone();
@@ -13123,6 +13187,518 @@ impl TilingGridView {
         rows
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_mongo_edit_rows(
+        &self,
+        cell_id: Uuid,
+        tab_id: Uuid,
+        doc_idx: usize,
+        rows: &[MongoEditFieldRow],
+        parent_path: &[usize],
+        depth: usize,
+        in_array: bool,
+        edit_actions: &mut Option<AnyElement>,
+        is_dark: bool,
+        card_border: Hsla,
+        btn_bg: Hsla,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let oid_color = Hsla::from(rgb(0xe06c53));
+        let str_color = if is_dark {
+            Hsla::from(rgb(0x4ec970))
+        } else {
+            Hsla::from(rgb(0x16a34a))
+        };
+        let date_color = if is_dark {
+            Hsla::from(rgb(0x4fc1ff))
+        } else {
+            Hsla::from(rgb(0x0284c7))
+        };
+        let num_color = Hsla::from(rgb(0xd19a66));
+        let bool_color = theme.foreground;
+        let null_color = theme.muted_foreground;
+        let row_hover_bg = if is_dark {
+            hsla(0.0, 0.0, 1.0, 0.05)
+        } else {
+            theme.secondary
+        };
+        let gutter_btn_hover = theme.secondary;
+        let indent = px((depth as f32) * 16.0);
+        let mut out: Vec<AnyElement> = Vec::new();
+
+        for (r_idx, row) in rows.iter().enumerate() {
+            let mut path = parent_path.to_vec();
+            path.push(r_idx);
+            let path_key = path
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join("-");
+            let is_top_id = depth == 0 && row.is_id;
+            let ftype = row.field_type;
+            let key_input = row.key_input.clone();
+            let val_input = row.value_input.clone();
+            let val_color = match ftype {
+                MongoFieldType::ObjectId => oid_color,
+                MongoFieldType::String => str_color,
+                MongoFieldType::Date => date_color,
+                MongoFieldType::Int32
+                | MongoFieldType::Int64
+                | MongoFieldType::Double
+                | MongoFieldType::Decimal128 => num_color,
+                MongoFieldType::Boolean => bool_color,
+                MongoFieldType::Null => null_color,
+                MongoFieldType::Object | MongoFieldType::Array => theme.foreground,
+            };
+
+            let value_widget: AnyElement = if is_top_id {
+                let id_text = match ftype {
+                    MongoFieldType::ObjectId => {
+                        format!("ObjectId('{}')", val_input.read(cx).value())
+                    }
+                    MongoFieldType::String => {
+                        format!("\"{}\"", val_input.read(cx).value())
+                    }
+                    _ => val_input.read(cx).value().to_string(),
+                };
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_xs()
+                    .text_color(val_color)
+                    .child(id_text)
+                    .into_any_element()
+            } else {
+                match ftype {
+                    MongoFieldType::Null => div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(null_color)
+                        .child("null")
+                        .into_any_element(),
+                    MongoFieldType::Boolean => {
+                        let is_true = val_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .eq_ignore_ascii_case("true");
+                        let val_toggle = val_input.clone();
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("mg-ed-bool-{cell_id}-{doc_idx}-{path_key}").into(),
+                                    ))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(card_border)
+                                    .bg(btn_bg)
+                                    .text_xs()
+                                    .text_color(bool_color)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |_, _, window, cx| {
+                                        let next = if is_true { "false" } else { "true" };
+                                        val_toggle.update(cx, |st, cx| {
+                                            st.set_value(next, window, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(if is_true { "true" } else { "false" }),
+                            )
+                            .into_any_element()
+                    }
+                    MongoFieldType::String => div()
+                        .h_flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(str_color)
+                        .child("\"")
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&val_input)
+                                    .xsmall()
+                                    .h(px(20.0))
+                                    .py_0()
+                                    .text_xs()
+                                    .appearance(false)
+                                    .text_color(str_color),
+                            ),
+                        )
+                        .child("\"")
+                        .into_any_element(),
+                    MongoFieldType::ObjectId => div()
+                        .h_flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(oid_color)
+                        .child("ObjectId('")
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&val_input)
+                                    .xsmall()
+                                    .h(px(20.0))
+                                    .py_0()
+                                    .text_xs()
+                                    .appearance(false)
+                                    .text_color(oid_color),
+                            ),
+                        )
+                        .child("')")
+                        .into_any_element(),
+                    MongoFieldType::Array | MongoFieldType::Object => {
+                        let is_arr = ftype == MongoFieldType::Array;
+                        let count = row.children.len();
+                        let label = if is_arr {
+                            format!("Array ({count})")
+                        } else {
+                            "Object".to_string()
+                        };
+                        let chevron = if row.expanded {
+                            ICON_CHEVRON_DOWN
+                        } else {
+                            ICON_CHEVRON_RIGHT
+                        };
+                        let path_toggle = path.clone();
+                        let path_push = path.clone();
+                        let add_hover = gutter_btn_hover;
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("mg-ed-exp-{cell_id}-{doc_idx}-{path_key}").into(),
+                                    ))
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                            && let Some(t) =
+                                                p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && let Some(m) = t.mongo.as_mut()
+                                            && let Some(d) = m.draft.as_mut()
+                                            && let MongoDocumentDraftMode::Edit { rows, .. } =
+                                                &mut d.mode
+                                            && let Some(target_row) =
+                                                mongo_edit_row_mut(rows, &path_toggle)
+                                        {
+                                            target_row.expanded = !target_row.expanded;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(chevron)
+                                            .size(px(12.0))
+                                            .text_color(theme.muted_foreground),
+                                    )
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("mg-ed-push-{cell_id}-{doc_idx}-{path_key}").into(),
+                                    ))
+                                    .p_0p5()
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(add_hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let new_row = MongoEditFieldRow {
+                                            key_input: cx.new(|cx| {
+                                                InputState::new(window, cx).placeholder("field")
+                                            }),
+                                            field_type: MongoFieldType::String,
+                                            value_input: cx.new(|cx| {
+                                                InputState::new(window, cx).placeholder("value")
+                                            }),
+                                            is_id: false,
+                                            children: Vec::new(),
+                                            expanded: false,
+                                        };
+                                        if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                            && let Some(t) =
+                                                p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && let Some(m) = t.mongo.as_mut()
+                                            && let Some(d) = m.draft.as_mut()
+                                            && let MongoDocumentDraftMode::Edit { rows, .. } =
+                                                &mut d.mode
+                                        {
+                                            mongo_edit_push_child(rows, &path_push, new_row);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_PLUS)
+                                            .size(px(12.0))
+                                            .text_color(theme.muted_foreground),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                    _ => div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            Input::new(&val_input)
+                                .xsmall()
+                                .h(px(20.0))
+                                .py_0()
+                                .text_xs()
+                                .appearance(false)
+                                .text_color(val_color),
+                        )
+                        .into_any_element(),
+                }
+            };
+
+            let key_widget: AnyElement = if in_array {
+                div()
+                    .pl(indent)
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.foreground)
+                    .child(r_idx.to_string())
+                    .into_any_element()
+            } else if is_top_id {
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.foreground)
+                    .child("_id")
+                    .into_any_element()
+            } else {
+                div()
+                    .pl(indent)
+                    .w(px(150.0) + indent)
+                    .flex_shrink_0()
+                    .child(
+                        Input::new(&key_input)
+                            .xsmall()
+                            .h(px(20.0))
+                            .py_0()
+                            .text_xs()
+                            .appearance(false)
+                            .font_semibold()
+                            .text_color(theme.foreground),
+                    )
+                    .into_any_element()
+            };
+
+            let path_rem = path.clone();
+            let path_add = path.clone();
+            let path_type = path.clone();
+            let hover_fg = theme.foreground;
+
+            out.push(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .w_full()
+                    .gap_1p5()
+                    .px_1()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .hover(move |s| s.bg(row_hover_bg))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap_0p5()
+                            .w(px(36.0))
+                            .child(if is_top_id {
+                                div().w(px(36.0)).into_any_element()
+                            } else {
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .w(px(36.0))
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("mg-ed-rem-{cell_id}-{doc_idx}-{path_key}")
+                                                    .into(),
+                                            ))
+                                            .p_0p5()
+                                            .rounded(px(3.0))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(gutter_btn_hover))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(p) =
+                                                    this.database_panels.get_mut(&cell_id)
+                                                    && let Some(t) = p
+                                                        .table_tabs
+                                                        .iter_mut()
+                                                        .find(|t| t.id == tab_id)
+                                                    && let Some(m) = t.mongo.as_mut()
+                                                    && let Some(d) = m.draft.as_mut()
+                                                    && let MongoDocumentDraftMode::Edit {
+                                                        rows,
+                                                        ..
+                                                    } = &mut d.mode
+                                                {
+                                                    mongo_edit_remove_at(rows, &path_rem);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path(ICON_TRASH_CAN_OUTLINE)
+                                                    .size(px(12.0))
+                                                    .text_color(theme.muted_foreground),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("mg-ed-add-{cell_id}-{doc_idx}-{path_key}")
+                                                    .into(),
+                                            ))
+                                            .p_0p5()
+                                            .rounded(px(3.0))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(gutter_btn_hover))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let new_row = MongoEditFieldRow {
+                                                    key_input: cx.new(|cx| {
+                                                        InputState::new(window, cx)
+                                                            .placeholder("field")
+                                                    }),
+                                                    field_type: MongoFieldType::String,
+                                                    value_input: cx.new(|cx| {
+                                                        InputState::new(window, cx)
+                                                            .placeholder("value")
+                                                    }),
+                                                    is_id: false,
+                                                    children: Vec::new(),
+                                                    expanded: false,
+                                                };
+                                                if let Some(p) =
+                                                    this.database_panels.get_mut(&cell_id)
+                                                    && let Some(t) = p
+                                                        .table_tabs
+                                                        .iter_mut()
+                                                        .find(|t| t.id == tab_id)
+                                                    && let Some(m) = t.mongo.as_mut()
+                                                    && let Some(d) = m.draft.as_mut()
+                                                    && let MongoDocumentDraftMode::Edit {
+                                                        rows,
+                                                        ..
+                                                    } = &mut d.mode
+                                                {
+                                                    mongo_edit_insert_after(
+                                                        rows, &path_add, new_row,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path(ICON_PLUS)
+                                                    .size(px(12.0))
+                                                    .text_color(theme.muted_foreground),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(key_widget)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(":"),
+                    )
+                    .child(value_widget)
+                    .when(!is_top_id, |el| {
+                        el.child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("mg-ed-type-{cell_id}-{doc_idx}-{path_key}").into(),
+                                ))
+                                .flex_shrink_0()
+                                .w(px(76.0))
+                                .text_right()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(hover_fg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        this.mongo_dropdown_menu = Some(MongoDropdownMenu {
+                                            cell_id,
+                                            tab_id,
+                                            kind: MongoDropdownKind::EditFieldType(
+                                                path_type.clone(),
+                                            ),
+                                            fields: Vec::new(),
+                                            position: ev.position,
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(ftype.label()),
+                        )
+                    })
+                    .when_some(
+                        if depth == 0 && r_idx == 0 {
+                            edit_actions.take()
+                        } else {
+                            None
+                        },
+                        |el, acts| el.child(acts),
+                    )
+                    .into_any_element(),
+            );
+
+            if matches!(ftype, MongoFieldType::Array | MongoFieldType::Object) && row.expanded {
+                out.extend(self.render_mongo_edit_rows(
+                    cell_id,
+                    tab_id,
+                    doc_idx,
+                    &row.children,
+                    &path,
+                    depth + 1,
+                    ftype == MongoFieldType::Array,
+                    edit_actions,
+                    is_dark,
+                    card_border,
+                    btn_bg,
+                    cx,
+                ));
+            }
+        }
+        out
+    }
+
     fn render_mongo_tab_content(
         &mut self,
         cell_id: Uuid,
@@ -13158,6 +13734,8 @@ impl TilingGridView {
         let draft = mongo.draft.clone();
         let collapsed_docs = mongo.collapsed_docs.clone();
         let expanded_paths = mongo.expanded_paths.clone();
+        let page_size = mongo.page_size.max(1);
+        let page_index = mongo.page_index;
         let result = mongo
             .result
             .lock()
@@ -13293,6 +13871,7 @@ impl TilingGridView {
                                         m.filters = vec![f_row];
                                         m.sorts = vec![s_row];
                                         m.projections = vec![p_row];
+                                        m.page_index = 0;
                                     }
                                     this.mongo_dropdown_menu = None;
                                     this.run_mongo_find_query(cell_id, tab_id, cx);
@@ -13310,6 +13889,13 @@ impl TilingGridView {
                                     "Run"
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                        && let Some(t) =
+                                            p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                        && let Some(m) = t.mongo.as_mut()
+                                    {
+                                        m.page_index = 0;
+                                    }
                                     this.mongo_dropdown_menu = None;
                                     this.run_mongo_find_query(cell_id, tab_id, cx);
                                 })),
@@ -14195,19 +14781,10 @@ impl TilingGridView {
             Some(Err(err)) => (err.clone(), theme.danger),
             Some(Ok(res)) => {
                 let msg = format!(
-                    "{} {} · {} ms{}",
+                    "{} {} · {} ms",
                     res.documents.len(),
                     if is_es { "documentos" } else { "documents" },
                     res.elapsed_ms,
-                    if res.truncated {
-                        if is_es {
-                            " · truncado"
-                        } else {
-                            " · truncated"
-                        }
-                    } else {
-                        ""
-                    }
                 );
                 for (doc_idx, doc_item) in res.documents.iter().enumerate() {
                     let doc_item_ref: &MongoDocumentItem = doc_item;
@@ -14230,26 +14807,6 @@ impl TilingGridView {
                             } => (id_extjson.clone(), rows.clone()),
                             MongoDocumentDraftMode::Insert { .. } => (String::new(), Vec::new()),
                         };
-                        let oid_color = Hsla::from(rgb(0xe06c53));
-                        let str_color = if is_dark {
-                            Hsla::from(rgb(0x4ec970))
-                        } else {
-                            Hsla::from(rgb(0x16a34a))
-                        };
-                        let date_color = if is_dark {
-                            Hsla::from(rgb(0x4fc1ff))
-                        } else {
-                            Hsla::from(rgb(0x0284c7))
-                        };
-                        let num_color = Hsla::from(rgb(0xd19a66));
-                        let bool_color = theme.foreground;
-                        let null_color = theme.muted_foreground;
-                        let row_hover_bg = if is_dark {
-                            hsla(0.0, 0.0, 1.0, 0.05)
-                        } else {
-                            theme.secondary
-                        };
-                        let gutter_btn_hover = theme.secondary;
                         let db_save = db_name.clone();
                         let coll_save = coll_name.clone();
                         let conn_save = conn_id.clone();
@@ -14338,30 +14895,18 @@ impl TilingGridView {
                                                 else {
                                                     return None;
                                                 };
-                                                let specs: Vec<(String, MongoFieldType, String)> =
-                                                    rows.iter()
-                                                        .filter(|r| !r.is_id)
-                                                        .map(|r| {
-                                                            (
-                                                                r.key_input
-                                                                    .read(cx)
-                                                                    .value()
-                                                                    .to_string(),
-                                                                r.field_type,
-                                                                r.value_input
-                                                                    .read(cx)
-                                                                    .value()
-                                                                    .to_string(),
-                                                            )
-                                                        })
-                                                        .collect();
+                                                let specs: Vec<MongoEditFieldSpec> = rows
+                                                    .iter()
+                                                    .filter(|r| !r.is_id)
+                                                    .map(|r| r.to_spec(cx))
+                                                    .collect();
                                                 Some((c.target.clone(), specs))
                                             })
                                         else {
                                             return;
                                         };
-                                        let doc_json = match build_extjson_from_fields(&field_specs)
-                                        {
+                                        let doc_json =
+                                            match build_extjson_from_field_tree(&field_specs) {
                                             Ok(j) => j,
                                             Err(err) => {
                                                 if let Some(p) =
@@ -14466,368 +15011,20 @@ impl TilingGridView {
                                 .into_any_element(),
                         );
 
-                        let rendered_rows: Vec<AnyElement> = edit_rows
-                            .iter()
-                            .enumerate()
-                            .map(|(r_idx, row)| {
-                                let is_id = row.is_id;
-                                let ftype = row.field_type;
-                                let key_input = row.key_input.clone();
-                                let val_input = row.value_input.clone();
-                                let val_color = match ftype {
-                                    MongoFieldType::ObjectId => oid_color,
-                                    MongoFieldType::String => str_color,
-                                    MongoFieldType::Date => date_color,
-                                    MongoFieldType::Int32
-                                    | MongoFieldType::Int64
-                                    | MongoFieldType::Double
-                                    | MongoFieldType::Decimal128 => num_color,
-                                    MongoFieldType::Boolean => bool_color,
-                                    MongoFieldType::Null => null_color,
-                                    MongoFieldType::Object | MongoFieldType::Array => {
-                                        theme.foreground
-                                    }
-                                };
-                                let value_widget: AnyElement = if is_id {
-                                    let id_text = match ftype {
-                                        MongoFieldType::ObjectId => {
-                                            format!("ObjectId('{}')", val_input.read(cx).value())
-                                        }
-                                        MongoFieldType::String => {
-                                            format!("\"{}\"", val_input.read(cx).value())
-                                        }
-                                        _ => val_input.read(cx).value().to_string(),
-                                    };
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(val_color)
-                                        .child(id_text)
-                                        .into_any_element()
-                                } else {
-                                    match ftype {
-                                        MongoFieldType::Null => div()
-                                            .text_xs()
-                                            .text_color(null_color)
-                                            .child("null")
-                                            .into_any_element(),
-                                        MongoFieldType::Boolean => {
-                                            let is_true = val_input
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .eq_ignore_ascii_case("true");
-                                            let val_toggle = val_input.clone();
-                                            div()
-                                                .id(ElementId::Name(
-                                                    format!(
-                                                        "mg-ed-bool-{cell_id}-{doc_idx}-{r_idx}"
-                                                    )
-                                                    .into(),
-                                                ))
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded(px(4.0))
-                                                .border_1()
-                                                .border_color(card_border)
-                                                .bg(btn_bg)
-                                                .text_xs()
-                                                .text_color(bool_color)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |_, _, window, cx| {
-                                                    let next = if is_true {
-                                                        "false"
-                                                    } else {
-                                                        "true"
-                                                    };
-                                                    val_toggle.update(cx, |st, cx| {
-                                                        st.set_value(next, window, cx);
-                                                    });
-                                                    cx.notify();
-                                                }))
-                                                .child(if is_true { "true" } else { "false" })
-                                                .into_any_element()
-                                        }
-                                        MongoFieldType::String => div()
-                                            .h_flex()
-                                            .items_center()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .text_color(str_color)
-                                            .child("\"")
-                                            .child(
-                                                div().flex_1().min_w_0().child(
-                                                    Input::new(&val_input)
-                                                        .xsmall()
-                                                        .h(px(20.0))
-                                                        .py_0()
-                                                        .text_xs()
-                                                        .appearance(false)
-                                                        .text_color(str_color),
-                                                ),
-                                            )
-                                            .child("\"")
-                                            .into_any_element(),
-                                        MongoFieldType::ObjectId => div()
-                                            .h_flex()
-                                            .items_center()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .text_color(oid_color)
-                                            .child("ObjectId('")
-                                            .child(
-                                                div().flex_1().min_w_0().child(
-                                                    Input::new(&val_input)
-                                                        .xsmall()
-                                                        .h(px(20.0))
-                                                        .py_0()
-                                                        .text_xs()
-                                                        .appearance(false)
-                                                        .text_color(oid_color),
-                                                ),
-                                            )
-                                            .child("')")
-                                            .into_any_element(),
-                                        _ => div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(
-                                                Input::new(&val_input)
-                                                    .xsmall()
-                                                    .h(px(20.0))
-                                                    .py_0()
-                                                    .text_xs()
-                                                    .appearance(false)
-                                                    .text_color(val_color),
-                                            )
-                                            .into_any_element(),
-                                    }
-                                };
-
-                                let key_widget: AnyElement = if is_id {
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(theme.foreground)
-                                        .child("_id")
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .w(px(150.0))
-                                        .flex_shrink_0()
-                                        .child(
-                                            Input::new(&key_input)
-                                                .xsmall()
-                                                .h(px(20.0))
-                                                .py_0()
-                                                .text_xs()
-                                                .appearance(false)
-                                                .font_semibold()
-                                                .text_color(theme.foreground),
-                                        )
-                                        .into_any_element()
-                                };
-
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .w_full()
-                                    .gap_1p5()
-                                    .px_1()
-                                    .py_0p5()
-                                    .rounded(px(4.0))
-                                    .hover(move |s| s.bg(row_hover_bg))
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .flex_shrink_0()
-                                            .gap_0p5()
-                                            .w(px(36.0))
-                                            .child(if is_id {
-                                                div().w(px(36.0)).into_any_element()
-                                            } else {
-                                                div()
-                                                    .h_flex()
-                                                    .items_center()
-                                                    .gap_0p5()
-                                                    .w(px(36.0))
-                                                    .child(
-                                                        div()
-                                                            .id(ElementId::Name(
-                                                                format!(
-                                                                    "mg-ed-rem-{cell_id}-{doc_idx}-{r_idx}"
-                                                                )
-                                                                .into(),
-                                                            ))
-                                                            .p_0p5()
-                                                            .rounded(px(3.0))
-                                                            .cursor_pointer()
-                                                            .hover(move |s| s.bg(gutter_btn_hover))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    if let Some(p) = this
-                                                                        .database_panels
-                                                                        .get_mut(&cell_id)
-                                                                        && let Some(t) = p
-                                                                            .table_tabs
-                                                                            .iter_mut()
-                                                                            .find(|t| t.id == tab_id)
-                                                                        && let Some(m) =
-                                                                            t.mongo.as_mut()
-                                                                        && let Some(d) =
-                                                                            m.draft.as_mut()
-                                                                        && let MongoDocumentDraftMode::Edit {
-                                                                            rows,
-                                                                            ..
-                                                                        } = &mut d.mode
-                                                                        && r_idx < rows.len()
-                                                                        && !rows[r_idx].is_id
-                                                                    {
-                                                                        rows.remove(r_idx);
-                                                                    }
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(
-                                                                svg()
-                                                                    .path(ICON_TRASH_CAN_OUTLINE)
-                                                                    .size(px(12.0))
-                                                                    .text_color(
-                                                                        theme.muted_foreground,
-                                                                    ),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id(ElementId::Name(
-                                                                format!(
-                                                                    "mg-ed-add-{cell_id}-{doc_idx}-{r_idx}"
-                                                                )
-                                                                .into(),
-                                                            ))
-                                                            .p_0p5()
-                                                            .rounded(px(3.0))
-                                                            .cursor_pointer()
-                                                            .hover(move |s| s.bg(gutter_btn_hover))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    let new_row = MongoEditFieldRow {
-                                                                        key_input: cx.new(|cx| {
-                                                                            InputState::new(window, cx)
-                                                                                .placeholder("field")
-                                                                        }),
-                                                                        field_type: MongoFieldType::String,
-                                                                        value_input: cx.new(|cx| {
-                                                                            InputState::new(window, cx)
-                                                                                .placeholder("value")
-                                                                        }),
-                                                                        is_id: false,
-                                                                    };
-                                                                    if let Some(p) = this
-                                                                        .database_panels
-                                                                        .get_mut(&cell_id)
-                                                                        && let Some(t) = p
-                                                                            .table_tabs
-                                                                            .iter_mut()
-                                                                            .find(|t| t.id == tab_id)
-                                                                        && let Some(m) =
-                                                                            t.mongo.as_mut()
-                                                                        && let Some(d) =
-                                                                            m.draft.as_mut()
-                                                                        && let MongoDocumentDraftMode::Edit {
-                                                                            rows,
-                                                                            ..
-                                                                        } = &mut d.mode
-                                                                    {
-                                                                        let insert_at =
-                                                                            (r_idx + 1).min(rows.len());
-                                                                        rows.insert(
-                                                                            insert_at, new_row,
-                                                                        );
-                                                                    }
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(
-                                                                svg()
-                                                                    .path(ICON_PLUS)
-                                                                    .size(px(12.0))
-                                                                    .text_color(
-                                                                        theme.muted_foreground,
-                                                                    ),
-                                                            ),
-                                                    )
-                                                    .into_any_element()
-                                            }),
-                                    )
-                                    .child(key_widget)
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(":"),
-                                    )
-                                    .child(value_widget)
-                                    .when(!is_id, |el| {
-                                        let hover_fg = theme.foreground;
-                                        el.child(
-                                            div()
-                                                .id(ElementId::Name(
-                                                    format!(
-                                                        "mg-ed-type-{cell_id}-{doc_idx}-{r_idx}"
-                                                    )
-                                                    .into(),
-                                                ))
-                                                .flex_shrink_0()
-                                                .w(px(76.0))
-                                                .text_right()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .cursor_pointer()
-                                                .hover(move |s| s.text_color(hover_fg))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(
-                                                        move |this,
-                                                              ev: &MouseDownEvent,
-                                                              _,
-                                                              cx| {
-                                                            this.mongo_dropdown_menu =
-                                                                Some(MongoDropdownMenu {
-                                                                    cell_id,
-                                                                    tab_id,
-                                                                    kind: MongoDropdownKind::EditFieldType(
-                                                                        r_idx,
-                                                                    ),
-                                                                    fields: Vec::new(),
-                                                                    position: ev.position,
-                                                                });
-                                                            cx.notify();
-                                                        },
-                                                    ),
-                                                )
-                                                .child(ftype.label()),
-                                        )
-                                    })
-                                    .when_some(
-                                        if r_idx == 0 {
-                                            edit_actions.take()
-                                        } else {
-                                            None
-                                        },
-                                        |el, acts| el.child(acts),
-                                    )
-                                    .into_any_element()
-                            })
-                            .collect();
+                        let rendered_rows = self.render_mongo_edit_rows(
+                            cell_id,
+                            tab_id,
+                            doc_idx,
+                            &edit_rows,
+                            &[],
+                            0,
+                            false,
+                            &mut edit_actions,
+                            is_dark,
+                            card_border,
+                            btn_bg,
+                            cx,
+                        );
 
                         cards.push(
                             div()
@@ -14992,32 +15189,28 @@ impl TilingGridView {
                                                 let Some(id_extjson) = id_opt.clone() else {
                                                     return;
                                                 };
+                                                let expanded_snapshot = this
+                                                    .database_panels
+                                                    .get(&cell_id)
+                                                    .and_then(|p| {
+                                                        p.table_tabs.iter().find(|t| t.id == tab_id)
+                                                    })
+                                                    .and_then(|t| t.mongo.as_ref())
+                                                    .map(|m| m.expanded_paths.clone())
+                                                    .unwrap_or_default();
                                                 let rows: Vec<MongoEditFieldRow> = f_list
                                                     .iter()
                                                     .map(|(k, v)| {
-                                                        let (field_type, raw_val) =
-                                                            MongoFieldType::from_mongo_value(v);
-                                                        let k_val = k.clone();
-                                                        let key_input = cx.new(|cx| {
-                                                            let mut st =
-                                                                InputState::new(window, cx)
-                                                                    .placeholder("field");
-                                                            st.set_value(k_val, window, cx);
-                                                            st
-                                                        });
-                                                        let value_input = cx.new(|cx| {
-                                                            let mut st =
-                                                                InputState::new(window, cx)
-                                                                    .placeholder("value");
-                                                            st.set_value(raw_val, window, cx);
-                                                            st
-                                                        });
-                                                        MongoEditFieldRow {
-                                                            key_input,
-                                                            field_type,
-                                                            value_input,
-                                                            is_id: k == "_id",
-                                                        }
+                                                        MongoEditFieldRow::from_mongo_value(
+                                                            k,
+                                                            v,
+                                                            k == "_id",
+                                                            k,
+                                                            doc_idx,
+                                                            &expanded_snapshot,
+                                                            window,
+                                                            cx,
+                                                        )
                                                     })
                                                     .collect();
                                                 if let Some(p) =
@@ -15163,6 +15356,30 @@ impl TilingGridView {
             Some(MongoDocumentDraftMode::Insert { .. })
         );
         let add_hover_bg = theme.secondary;
+        let (range_text, can_prev, can_next) = match &result {
+            Some(Ok(res)) => {
+                let count = res.documents.len() as u64;
+                let total = res.total_count;
+                let start = if count == 0 { 0 } else { res.skip + 1 };
+                let end = if count == 0 { 0 } else { res.skip + count };
+                let range = if count == 0 {
+                    if is_es {
+                        format!("0 de {total}")
+                    } else {
+                        format!("0 of {total}")
+                    }
+                } else if is_es {
+                    format!("{start} – {end} de {total}")
+                } else {
+                    format!("{start} – {end} of {total}")
+                };
+                let prev = page_index > 0 && !in_flight;
+                let next = end < total && !in_flight;
+                (range, prev, next)
+            }
+            _ => (String::new(), false, false),
+        };
+        let page_btn_hover = theme.background;
         let status_bar = div()
             .h_flex()
             .items_center()
@@ -15175,15 +15392,6 @@ impl TilingGridView {
             .border_t_1()
             .border_color(theme.border)
             .bg(theme.secondary)
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_xs()
-                    .text_color(summary_color)
-                    .child(summary),
-            )
             .when(show_add_btn, |el| {
                 el.child(
                     div()
@@ -15227,6 +15435,163 @@ impl TilingGridView {
                         }))
                         .child(svg().path(ICON_PLUS).size(px(12.0)).text_color(theme.foreground))
                         .child(if is_es { "Añadir" } else { "Add" }),
+                )
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_xs()
+                    .text_color(summary_color)
+                    .child(summary),
+            )
+            .when(!range_text.is_empty(), |el| {
+                el.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("mg-page-size-{cell_id}").into()))
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background)
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(page_btn_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        this.mongo_dropdown_menu = Some(MongoDropdownMenu {
+                                            cell_id,
+                                            tab_id,
+                                            kind: MongoDropdownKind::PageSize,
+                                            fields: Vec::new(),
+                                            position: ev.position,
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(page_size.to_string())
+                                .child(
+                                    svg()
+                                        .path(ICON_CHEVRON_DOWN)
+                                        .size(px(12.0))
+                                        .text_color(theme.muted_foreground),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(range_text),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("mg-page-prev-{cell_id}").into()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background)
+                                .opacity(if can_prev { 1.0 } else { 0.4 })
+                                .when(can_prev, |b| {
+                                    b.cursor_pointer()
+                                        .hover(move |s| s.bg(page_btn_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let changed = if let Some(p) =
+                                                this.database_panels.get_mut(&cell_id)
+                                                && let Some(t) = p
+                                                    .table_tabs
+                                                    .iter_mut()
+                                                    .find(|t| t.id == tab_id)
+                                            {
+                                                if let Some(m) = t.mongo.as_mut()
+                                                    && m.page_index > 0
+                                                {
+                                                    m.page_index -= 1;
+                                                    t.result_scroll
+                                                        .set_offset(point(px(0.0), px(0.0)));
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            };
+                                            if changed {
+                                                this.run_mongo_find_query(cell_id, tab_id, cx);
+                                            }
+                                        }))
+                                })
+                                .child(
+                                    svg()
+                                        .path(ICON_CHEVRON_LEFT)
+                                        .size(px(13.0))
+                                        .text_color(theme.foreground),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("mg-page-next-{cell_id}").into()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background)
+                                .opacity(if can_next { 1.0 } else { 0.4 })
+                                .when(can_next, |b| {
+                                    b.cursor_pointer()
+                                        .hover(move |s| s.bg(page_btn_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let changed = if let Some(p) =
+                                                this.database_panels.get_mut(&cell_id)
+                                                && let Some(t) = p
+                                                    .table_tabs
+                                                    .iter_mut()
+                                                    .find(|t| t.id == tab_id)
+                                            {
+                                                if let Some(m) = t.mongo.as_mut() {
+                                                    m.page_index += 1;
+                                                    t.result_scroll
+                                                        .set_offset(point(px(0.0), px(0.0)));
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            };
+                                            if changed {
+                                                this.run_mongo_find_query(cell_id, tab_id, cx);
+                                            }
+                                        }))
+                                })
+                                .child(
+                                    svg()
+                                        .path(ICON_CHEVRON_RIGHT)
+                                        .size(px(13.0))
+                                        .text_color(theme.foreground),
+                                ),
+                        ),
                 )
             });
 
@@ -15301,6 +15666,8 @@ impl TilingGridView {
             active_client_sorted,
             active_query_panel,
             active_filters,
+            active_sql_page_size,
+            active_sql_page_index,
         ) = if let Some(tid) = active_tab_id
             && let Some(tab) = panel.table_tabs.iter().find(|t| t.id == tid)
         {
@@ -15319,6 +15686,8 @@ impl TilingGridView {
                 tab.client_sorted,
                 tab.query_panel,
                 tab.filters.clone(),
+                tab.page_size.max(1),
+                tab.page_index,
             )
         } else {
             (
@@ -15332,6 +15701,8 @@ impl TilingGridView {
                 false,
                 None,
                 Vec::new(),
+                100usize,
+                0u64,
             )
         };
         let sql_for_run = sql_input.clone();
@@ -16245,8 +16616,9 @@ impl TilingGridView {
                                             t.client_sorted = false;
                                             t.row_draft = None;
                                             t.filters = vec![fresh_row];
+                                            t.page_index = 0;
                                             let default_sql =
-                                                build_table_select_sql(&t.table_name, None, 100);
+                                                build_table_select_sql(&t.table_name, None, t.page_size.max(1));
                                             Some((default_sql, t.sql_input.clone()))
                                         } else {
                                             None
@@ -16282,6 +16654,12 @@ impl TilingGridView {
                                     if active_query_panel == Some(DatabaseQueryPanelTab::Filters)
                                         && let Some(tid) = active_tab_id
                                     {
+                                        if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                            && let Some(t) =
+                                                p.table_tabs.iter_mut().find(|t| t.id == tid)
+                                        {
+                                            t.page_index = 0;
+                                        }
                                         if let Some(sql) = this.sync_database_filters_to_sql(
                                             cell_id, tid, window, cx,
                                         ) {
@@ -16296,6 +16674,7 @@ impl TilingGridView {
                                     {
                                         t.sort = None;
                                         t.client_sorted = false;
+                                        t.page_index = 0;
                                     }
                                     let sql = sql_for_run.read(cx).value().to_string();
                                     if let Some(tid) = active_tab_id {
@@ -16609,6 +16988,33 @@ impl TilingGridView {
             .child(query_toolbar)
             .children(query_drawer);
 
+        let sql_pagination_meta: Option<(String, bool, bool)> = active_tab_id.and_then(|_| {
+            let Some(Ok(res)) = result.as_ref() else {
+                return None;
+            };
+            if res.rows_affected.is_some() {
+                return None;
+            }
+            let total = res.total_count?;
+            let count = res.rows.len() as u64;
+            let start = if count == 0 { 0 } else { res.offset + 1 };
+            let end = if count == 0 { 0 } else { res.offset + count };
+            let range = if count == 0 {
+                if is_es {
+                    format!("0 de {total}")
+                } else {
+                    format!("0 of {total}")
+                }
+            } else if is_es {
+                format!("{start} – {end} de {total}")
+            } else {
+                format!("{start} – {end} of {total}")
+            };
+            let can_prev = active_sql_page_index > 0 && !in_flight;
+            let can_next = end < total && !in_flight;
+            Some((range, can_prev, can_next))
+        });
+
         let (summary, summary_color, result_columns, grid): (
             String,
             Hsla,
@@ -16637,14 +17043,9 @@ impl TilingGridView {
                 let summary = match res.rows_affected {
                     Some(n) => format!("{n} filas afectadas · {} ms", res.elapsed_ms),
                     None => format!(
-                        "{} filas · {} ms{}",
+                        "{} filas · {} ms",
                         res.rows.len(),
                         res.elapsed_ms,
-                        if res.truncated {
-                            " · resultado truncado"
-                        } else {
-                            ""
-                        }
                     ),
                 };
                 let sort_hover_bg = theme.background;
@@ -17397,6 +17798,7 @@ impl TilingGridView {
             None
         };
 
+        let sql_page_btn_hover = theme.background;
         let result_panel = div()
             .v_flex()
             .flex_1()
@@ -17418,6 +17820,7 @@ impl TilingGridView {
                     .border_t_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
+                    .children(status_actions)
                     .child(
                         div()
                             .min_w_0()
@@ -17427,7 +17830,171 @@ impl TilingGridView {
                             .text_color(status_text_color)
                             .child(status_text),
                     )
-                    .children(status_actions),
+                    .when_some(sql_pagination_meta, |el, (range_text, can_prev, can_next)| {
+                        let Some(tid) = active_tab_id else {
+                            return el;
+                        };
+                        el.child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("db-page-size-{cell_id}").into(),
+                                        ))
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.background)
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(sql_page_btn_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, ev: &MouseDownEvent, _, cx| {
+                                                    this.mongo_dropdown_menu =
+                                                        Some(MongoDropdownMenu {
+                                                            cell_id,
+                                                            tab_id: tid,
+                                                            kind: MongoDropdownKind::SqlPageSize,
+                                                            fields: Vec::new(),
+                                                            position: ev.position,
+                                                        });
+                                                    cx.notify();
+                                                },
+                                            ),
+                                        )
+                                        .child(active_sql_page_size.to_string())
+                                        .child(
+                                            svg()
+                                                .path(ICON_CHEVRON_DOWN)
+                                                .size(px(12.0))
+                                                .text_color(theme.muted_foreground),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(range_text),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("db-page-prev-{cell_id}").into(),
+                                        ))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.background)
+                                        .opacity(if can_prev { 1.0 } else { 0.4 })
+                                        .when(can_prev, |b| {
+                                            b.cursor_pointer()
+                                                .hover(move |s| s.bg(sql_page_btn_hover))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let sql_opt = if let Some(p) =
+                                                        this.database_panels.get_mut(&cell_id)
+                                                        && let Some(t) = p
+                                                            .table_tabs
+                                                            .iter_mut()
+                                                            .find(|t| t.id == tid)
+                                                        && t.page_index > 0
+                                                    {
+                                                        t.page_index -= 1;
+                                                        t.result_scroll
+                                                            .set_offset(point(px(0.0), px(0.0)));
+                                                        Some(
+                                                            t.sql_input.read(cx).value().to_string(),
+                                                        )
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if let Some(q) = sql_opt {
+                                                        this.run_database_query(
+                                                            cell_id,
+                                                            Some(tid),
+                                                            q,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }))
+                                        })
+                                        .child(
+                                            svg()
+                                                .path(ICON_CHEVRON_LEFT)
+                                                .size(px(13.0))
+                                                .text_color(theme.foreground),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("db-page-next-{cell_id}").into(),
+                                        ))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.background)
+                                        .opacity(if can_next { 1.0 } else { 0.4 })
+                                        .when(can_next, |b| {
+                                            b.cursor_pointer()
+                                                .hover(move |s| s.bg(sql_page_btn_hover))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let sql_opt = if let Some(p) =
+                                                        this.database_panels.get_mut(&cell_id)
+                                                        && let Some(t) = p
+                                                            .table_tabs
+                                                            .iter_mut()
+                                                            .find(|t| t.id == tid)
+                                                    {
+                                                        t.page_index += 1;
+                                                        t.result_scroll
+                                                            .set_offset(point(px(0.0), px(0.0)));
+                                                        Some(
+                                                            t.sql_input.read(cx).value().to_string(),
+                                                        )
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if let Some(q) = sql_opt {
+                                                        this.run_database_query(
+                                                            cell_id,
+                                                            Some(tid),
+                                                            q,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }))
+                                        })
+                                        .child(
+                                            svg()
+                                                .path(ICON_CHEVRON_RIGHT)
+                                                .size(px(13.0))
+                                                .text_color(theme.foreground),
+                                        ),
+                                ),
+                        )
+                    }),
             );
 
         let drop_indicator_color = theme.primary;
@@ -18159,6 +18726,1455 @@ impl TilingGridView {
                     .child(left_sidebar)
                     .child(right_panel),
             )
+            .into_any_element()
+    }
+
+    fn ensure_todo_panel(
+        &mut self,
+        cell_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.todo_panels.contains_key(&cell_id) {
+            return;
+        }
+        let locale = self.state.locale;
+        let ws_id = self.state.workspace_id.clone();
+        let storage = self.state.storage.clone();
+        let (topic_records, task_records) = self.state.runtime.block_on(async move {
+            let topics = storage.list_todo_topics(&ws_id).await.unwrap_or_default();
+            let tasks = storage
+                .list_todo_tasks_for_workspace(&ws_id)
+                .await
+                .unwrap_or_default();
+            (topics, tasks)
+        });
+        let topics: Vec<TodoTopic> = topic_records.into_iter().map(TodoTopic::from).collect();
+        let tasks: Vec<TodoTask> = task_records.into_iter().map(TodoTask::from).collect();
+        let selected_topic_id = topics.first().map(|t| t.id.clone());
+
+        let new_topic_placeholder = t(locale, TextKey::TodoNewTopicPlaceholder);
+        let new_task_placeholder = t(locale, TextKey::TodoNewTaskPlaceholder);
+        let new_subtask_placeholder = t(locale, TextKey::TodoNewSubtaskPlaceholder);
+        let new_task_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(new_task_placeholder));
+        let new_subtask_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(new_subtask_placeholder));
+        let edit_topic_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(new_topic_placeholder));
+        let edit_task_input = cx.new(|cx| InputState::new(window, cx));
+
+        let mut subs = Vec::with_capacity(4);
+        subs.push(cx.subscribe_in(
+            &new_task_input,
+            window,
+            move |this, _, event: &base_input::InputEvent, window, cx| {
+                if matches!(event, base_input::InputEvent::PressEnter { .. }) {
+                    this.todo_create_task(cell_id, window, cx);
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &new_subtask_input,
+            window,
+            move |this, input, event: &base_input::InputEvent, window, cx| {
+                match event {
+                    base_input::InputEvent::PressEnter { .. } => {
+                        this.todo_create_subtask(cell_id, window, cx);
+                    }
+                    base_input::InputEvent::Blur => {
+                        if input.read(cx).value().trim().is_empty()
+                            && let Some(panel) = this.todo_panels.get_mut(&cell_id)
+                            && panel.adding_subtask_for.take().is_some()
+                        {
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &edit_topic_input,
+            window,
+            move |this, _, event: &base_input::InputEvent, _, cx| {
+                if matches!(
+                    event,
+                    base_input::InputEvent::PressEnter { .. } | base_input::InputEvent::Blur
+                ) {
+                    this.todo_commit_rename_topic(cell_id, cx);
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &edit_task_input,
+            window,
+            move |this, _, event: &base_input::InputEvent, _, cx| {
+                if matches!(
+                    event,
+                    base_input::InputEvent::PressEnter { .. } | base_input::InputEvent::Blur
+                ) {
+                    this.todo_commit_rename_task(cell_id, cx);
+                }
+            },
+        ));
+
+        self.todo_panels.insert(
+            cell_id,
+            TodoPanelState {
+                topics,
+                tasks,
+                selected_topic_id,
+                new_task_input,
+                adding_subtask_for: None,
+                new_subtask_input,
+                collapsed_task_ids: HashSet::new(),
+                editing_topic_id: None,
+                edit_topic_input,
+                editing_task_id: None,
+                edit_task_input,
+                topics_scroll: ScrollHandle::new(),
+                tasks_scroll: ScrollHandle::new(),
+                _subscriptions: subs,
+            },
+        );
+    }
+
+    fn todo_create_blank_topic(
+        &mut self,
+        cell_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.todo_commit_rename_topic(cell_id, cx);
+        let Some(panel) = self.todo_panels.get_mut(&cell_id) else {
+            return;
+        };
+        let next_pos = panel.topics.iter().map(|t| t.position).max().unwrap_or(-1) + 1;
+        let new_id = Uuid::new_v4().to_string();
+        panel.topics.push(TodoTopic {
+            id: new_id.clone(),
+            workspace_id: self.state.workspace_id.clone(),
+            title: String::new(),
+            position: next_pos,
+        });
+        panel.selected_topic_id = Some(new_id.clone());
+        panel.editing_topic_id = Some(new_id);
+        let input = panel.edit_topic_input.clone();
+        input.update(cx, |st, cx| {
+            st.set_value("", window, cx);
+            st.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn todo_delete_topic(&mut self, cell_id: Uuid, topic_id: String, cx: &mut Context<Self>) {
+        let Some(panel) = self.todo_panels.get_mut(&cell_id) else {
+            return;
+        };
+        panel.topics.retain(|t| t.id != topic_id);
+        panel.tasks.retain(|t| t.topic_id != topic_id);
+        if panel.selected_topic_id.as_deref() == Some(topic_id.as_str()) {
+            panel.selected_topic_id = panel.topics.first().map(|t| t.id.clone());
+        }
+        if panel.editing_topic_id.as_deref() == Some(topic_id.as_str()) {
+            panel.editing_topic_id = None;
+        }
+        let storage = self.state.storage.clone();
+        self.state.runtime.spawn(async move {
+            let _ = storage.delete_todo_topic(&topic_id).await;
+        });
+        cx.notify();
+    }
+
+    fn todo_start_rename_topic(
+        &mut self,
+        cell_id: Uuid,
+        topic_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (input, current_title) = {
+            let Some(panel) = self.todo_panels.get_mut(&cell_id) else {
+                return;
+            };
+            let Some(title) = panel
+                .topics
+                .iter()
+                .find(|t| t.id == topic_id)
+                .map(|t| t.title.clone())
+            else {
+                return;
+            };
+            panel.editing_topic_id = Some(topic_id);
+            (panel.edit_topic_input.clone(), title)
+        };
+        input.update(cx, |st, cx| {
+            st.set_value(current_title, window, cx);
+            st.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn todo_commit_rename_topic(&mut self, cell_id: Uuid, cx: &mut Context<Self>) {
+        let Some((topic_id, input)) = self.todo_panels.get(&cell_id).and_then(|p| {
+            p.editing_topic_id
+                .clone()
+                .map(|id| (id, p.edit_topic_input.clone()))
+        }) else {
+            return;
+        };
+        let new_title = input.read(cx).value().trim().to_string();
+        let mut record_to_save = None;
+        if let Some(panel) = self.todo_panels.get_mut(&cell_id) {
+            panel.editing_topic_id = None;
+            if !new_title.is_empty() {
+                if let Some(topic) = panel.topics.iter_mut().find(|t| t.id == topic_id)
+                    && topic.title != new_title
+                {
+                    topic.title = new_title;
+                    record_to_save = Some(topic.to_record());
+                }
+            } else if panel
+                .topics
+                .iter()
+                .any(|t| t.id == topic_id && t.title.is_empty())
+            {
+                panel.topics.retain(|t| t.id != topic_id);
+                if panel.selected_topic_id.as_deref() == Some(topic_id.as_str()) {
+                    panel.selected_topic_id = panel.topics.first().map(|t| t.id.clone());
+                }
+            }
+        }
+        if let Some(record) = record_to_save {
+            let storage = self.state.storage.clone();
+            self.state.runtime.spawn(async move {
+                let _ = storage.upsert_todo_topic(&record).await;
+            });
+        }
+        cx.notify();
+    }
+
+    fn todo_create_task(&mut self, cell_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.todo_panels.get(&cell_id) else {
+            return;
+        };
+        let Some(topic_id) = panel.selected_topic_id.clone() else {
+            return;
+        };
+        let title = panel.new_task_input.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let next_pos = panel
+            .tasks
+            .iter()
+            .filter(|t| t.topic_id == topic_id && t.parent_task_id.is_none())
+            .map(|t| t.position)
+            .max()
+            .unwrap_or(-1)
+            + 1;
+        let task = TodoTask {
+            id: Uuid::new_v4().to_string(),
+            topic_id,
+            parent_task_id: None,
+            title,
+            completed: false,
+            position: next_pos,
+        };
+        let record = task.to_record();
+        let input = panel.new_task_input.clone();
+        input.update(cx, |st, cx| st.set_value("", window, cx));
+
+        if let Some(panel) = self.todo_panels.get_mut(&cell_id) {
+            panel.tasks.push(task);
+        }
+        let storage = self.state.storage.clone();
+        self.state.runtime.spawn(async move {
+            let _ = storage.upsert_todo_task(&record).await;
+        });
+        cx.notify();
+    }
+
+    fn todo_start_add_subtask(
+        &mut self,
+        cell_id: Uuid,
+        parent_task_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = {
+            let Some(panel) = self.todo_panels.get_mut(&cell_id) else {
+                return;
+            };
+            panel.collapsed_task_ids.remove(&parent_task_id);
+            panel.adding_subtask_for = Some(parent_task_id);
+            panel.new_subtask_input.clone()
+        };
+        input.update(cx, |st, cx| {
+            st.set_value("", window, cx);
+            st.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn todo_create_subtask(
+        &mut self,
+        cell_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.todo_panels.get(&cell_id) else {
+            return;
+        };
+        let Some(parent_id) = panel.adding_subtask_for.clone() else {
+            return;
+        };
+        let Some(topic_id) = panel
+            .tasks
+            .iter()
+            .find(|t| t.id == parent_id)
+            .map(|t| t.topic_id.clone())
+        else {
+            return;
+        };
+        let title = panel.new_subtask_input.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let next_pos = panel
+            .tasks
+            .iter()
+            .filter(|t| t.parent_task_id.as_deref() == Some(parent_id.as_str()))
+            .map(|t| t.position)
+            .max()
+            .unwrap_or(-1)
+            + 1;
+        let subtask = TodoTask {
+            id: Uuid::new_v4().to_string(),
+            topic_id,
+            parent_task_id: Some(parent_id.clone()),
+            title,
+            completed: false,
+            position: next_pos,
+        };
+        let record = subtask.to_record();
+        let input = panel.new_subtask_input.clone();
+        input.update(cx, |st, cx| {
+            st.set_value("", window, cx);
+            st.focus(window, cx);
+        });
+
+        let mut reopen_parent_id = None;
+        if let Some(panel) = self.todo_panels.get_mut(&cell_id) {
+            if let Some(parent) = panel.tasks.iter_mut().find(|t| t.id == parent_id)
+                && parent.completed
+            {
+                parent.completed = false;
+                reopen_parent_id = Some(parent_id);
+            }
+            panel.tasks.push(subtask);
+        }
+        let storage = self.state.storage.clone();
+        self.state.runtime.spawn(async move {
+            let _ = storage.upsert_todo_task(&record).await;
+            if let Some(pid) = reopen_parent_id {
+                let _ = storage.set_todo_task_completed(&pid, false).await;
+            }
+        });
+        cx.notify();
+    }
+
+    fn todo_toggle_task(&mut self, cell_id: Uuid, task_id: String, cx: &mut Context<Self>) {
+        let Some(panel) = self.todo_panels.get_mut(&cell_id) else {
+            return;
+        };
+        let Some((current_completed, parent_id)) = panel
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .map(|t| (t.completed, t.parent_task_id.clone()))
+        else {
+            return;
+        };
+        let new_completed = !current_completed;
+        let mut updates: Vec<(String, bool)> = Vec::new();
+
+        if let Some(task) = panel.tasks.iter_mut().find(|t| t.id == task_id) {
+            task.completed = new_completed;
+            updates.push((task_id.clone(), new_completed));
+        }
+
+        if let Some(pid) = parent_id {
+            // Subtask toggled: sync parent completion to whether all subtasks are complete
+            let all_done = panel
+                .tasks
+                .iter()
+                .filter(|t| t.parent_task_id.as_deref() == Some(pid.as_str()))
+                .all(|t| t.completed);
+            if let Some(parent) = panel.tasks.iter_mut().find(|t| t.id == pid)
+                && parent.completed != all_done
+            {
+                parent.completed = all_done;
+                updates.push((pid, all_done));
+            }
+        } else {
+            // Parent task toggled: propagate to all subtasks
+            for sub in panel
+                .tasks
+                .iter_mut()
+                .filter(|t| t.parent_task_id.as_deref() == Some(task_id.as_str()))
+            {
+                if sub.completed != new_completed {
+                    sub.completed = new_completed;
+                    updates.push((sub.id.clone(), new_completed));
+                }
+            }
+        }
+
+        let storage = self.state.storage.clone();
+        self.state.runtime.spawn(async move {
+            for (id, completed) in updates {
+                let _ = storage.set_todo_task_completed(&id, completed).await;
+            }
+        });
+        cx.notify();
+    }
+
+    fn todo_delete_task(&mut self, cell_id: Uuid, task_id: String, cx: &mut Context<Self>) {
+        let Some(panel) = self.todo_panels.get_mut(&cell_id) else {
+            return;
+        };
+        let parent_id = panel
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .and_then(|t| t.parent_task_id.clone());
+
+        panel.tasks.retain(|t| {
+            t.id != task_id && t.parent_task_id.as_deref() != Some(task_id.as_str())
+        });
+        panel.collapsed_task_ids.remove(&task_id);
+        if panel.editing_task_id.as_deref() == Some(task_id.as_str()) {
+            panel.editing_task_id = None;
+        }
+        if panel.adding_subtask_for.as_deref() == Some(task_id.as_str()) {
+            panel.adding_subtask_for = None;
+        }
+
+        let mut parent_sync: Option<(String, bool)> = None;
+        if let Some(pid) = parent_id {
+            let mut has_subs = false;
+            let mut all_done = true;
+            for t in panel
+                .tasks
+                .iter()
+                .filter(|t| t.parent_task_id.as_deref() == Some(pid.as_str()))
+            {
+                has_subs = true;
+                if !t.completed {
+                    all_done = false;
+                }
+            }
+            if has_subs
+                && let Some(parent) = panel.tasks.iter_mut().find(|t| t.id == pid)
+                && parent.completed != all_done
+            {
+                parent.completed = all_done;
+                parent_sync = Some((pid, all_done));
+            }
+        }
+
+        let storage = self.state.storage.clone();
+        self.state.runtime.spawn(async move {
+            let _ = storage.delete_todo_task(&task_id).await;
+            if let Some((pid, completed)) = parent_sync {
+                let _ = storage.set_todo_task_completed(&pid, completed).await;
+            }
+        });
+        cx.notify();
+    }
+
+    fn todo_start_rename_task(
+        &mut self,
+        cell_id: Uuid,
+        task_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (input, current_title) = {
+            let Some(panel) = self.todo_panels.get_mut(&cell_id) else {
+                return;
+            };
+            let Some(title) = panel
+                .tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .map(|t| t.title.clone())
+            else {
+                return;
+            };
+            panel.editing_task_id = Some(task_id);
+            (panel.edit_task_input.clone(), title)
+        };
+        input.update(cx, |st, cx| {
+            st.set_value(current_title, window, cx);
+            st.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn todo_commit_rename_task(&mut self, cell_id: Uuid, cx: &mut Context<Self>) {
+        let Some((task_id, input)) = self.todo_panels.get(&cell_id).and_then(|p| {
+            p.editing_task_id
+                .clone()
+                .map(|id| (id, p.edit_task_input.clone()))
+        }) else {
+            return;
+        };
+        let new_title = input.read(cx).value().trim().to_string();
+        let mut record_to_save = None;
+        if let Some(panel) = self.todo_panels.get_mut(&cell_id) {
+            panel.editing_task_id = None;
+            if !new_title.is_empty()
+                && let Some(task) = panel.tasks.iter_mut().find(|t| t.id == task_id)
+                && task.title != new_title
+            {
+                task.title = new_title;
+                record_to_save = Some(task.to_record());
+            }
+        }
+        if let Some(record) = record_to_save {
+            let storage = self.state.storage.clone();
+            self.state.runtime.spawn(async move {
+                let _ = storage.upsert_todo_task(&record).await;
+            });
+        }
+        cx.notify();
+    }
+
+    fn render_todo_body(
+        &mut self,
+        cell_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.ensure_todo_panel(cell_id, window, cx);
+        let theme = cx.theme().clone();
+        let locale = self.state.locale;
+
+        let Some(panel) = self.todo_panels.get(&cell_id) else {
+            return div().flex_1().into_any_element();
+        };
+
+        let new_task_input = panel.new_task_input.clone();
+        let new_subtask_input = panel.new_subtask_input.clone();
+        let adding_subtask_for = panel.adding_subtask_for.clone();
+        let collapsed_task_ids = panel.collapsed_task_ids.clone();
+        let edit_topic_input = panel.edit_topic_input.clone();
+        let edit_task_input = panel.edit_task_input.clone();
+        let editing_topic_id = panel.editing_topic_id.clone();
+        let editing_task_id = panel.editing_task_id.clone();
+        let selected_topic_id = panel.selected_topic_id.clone();
+        let topics_scroll = panel.topics_scroll.clone();
+        let tasks_scroll = panel.tasks_scroll.clone();
+
+        let topic_count = panel.topics.len();
+        let mut topic_cards: Vec<AnyElement> = Vec::with_capacity(topic_count);
+        for topic in &panel.topics {
+            let tid = topic.id.clone();
+            let tid_rename = tid.clone();
+            let tid_delete = tid.clone();
+            let topic_title_del = topic.title.clone();
+            let is_selected = selected_topic_id.as_deref() == Some(tid.as_str());
+            let is_editing = editing_topic_id.as_deref() == Some(tid.as_str());
+            let (completed, total, percent) = panel.topic_stats(&tid);
+            let preview_text = panel
+                .topic_preview(&tid)
+                .map(str::to_string)
+                .unwrap_or_default();
+
+            let card_bg = if is_selected {
+                theme.primary
+            } else {
+                theme.transparent
+            };
+            let title_color = if is_selected {
+                theme.primary_foreground
+            } else {
+                theme.foreground
+            };
+            let sub_color = if is_selected {
+                theme.primary_foreground.opacity(0.85)
+            } else {
+                theme.muted_foreground
+            };
+            let track_bg = if is_selected {
+                theme.primary_foreground.opacity(0.28)
+            } else {
+                theme.border
+            };
+            let fill_bg = if is_selected {
+                theme.primary_foreground
+            } else {
+                theme.primary
+            };
+            let icon_color = if is_selected {
+                theme.primary_foreground.opacity(0.85)
+            } else {
+                theme.muted_foreground
+            };
+            let hover_bg = if is_selected {
+                theme.primary
+            } else {
+                theme.secondary.opacity(0.7)
+            };
+
+            let title_el: AnyElement = if is_editing {
+                div()
+                    .id(ElementId::Name(
+                        format!("todo-topic-edit-wrap-{tid}").into(),
+                    ))
+                    .flex_1()
+                    .min_w_0()
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .child(Input::new(&edit_topic_input).small())
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(title_color)
+                    .truncate()
+                    .child(topic.title.clone())
+                    .into_any_element()
+            };
+
+            let bar_fill = div().h_full().rounded_full().bg(fill_bg);
+            let mut bar_fill_el = bar_fill;
+            bar_fill_el.style().size.width = Some(relative(percent as f32 / 100.0).into());
+
+            let card = div()
+                .id(ElementId::Name(format!("todo-topic-{tid}").into()))
+                .v_flex()
+                .gap_1()
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(card_bg)
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(p) = this.todo_panels.get_mut(&cell_id) {
+                        p.selected_topic_id = Some(tid.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .child(title_el)
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(title_color)
+                                .child(format!("{percent}%")),
+                        ),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(sub_color)
+                                .child(format!("{completed}/{total}")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(sub_color)
+                                .truncate()
+                                .child(preview_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(track_bg)
+                                .overflow_hidden()
+                                .child(bar_fill_el),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("todo-topic-rename-{tid_rename}").into(),
+                                        ))
+                                        .p_0p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.todo_start_rename_topic(
+                                                cell_id,
+                                                tid_rename.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(ICON_PENCIL_OUTLINE)
+                                                .size(px(13.0))
+                                                .text_color(icon_color),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("todo-topic-delete-{tid_delete}").into(),
+                                        ))
+                                        .p_0p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.todo_delete_confirm =
+                                                Some(TodoDeleteConfirmModal {
+                                                    cell_id,
+                                                    topic_id: tid_delete.clone(),
+                                                    topic_title: topic_title_del.clone(),
+                                                    task_count: total,
+                                                });
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(ICON_TRASH_CAN_OUTLINE)
+                                                .size(px(13.0))
+                                                .text_color(icon_color),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element();
+            topic_cards.push(card);
+        }
+
+        let topics_body: AnyElement = if topic_cards.is_empty() {
+            div()
+                .flex_1()
+                .p_4()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(t(locale, TextKey::TodoEmptyTopics))
+                .into_any_element()
+        } else {
+            div()
+                .id(ElementId::Name(format!("todo-topics-scroll-{cell_id}").into()))
+                .v_flex()
+                .flex_1()
+                .min_h_0()
+                .gap_1()
+                .p_2()
+                .overflow_y_scroll()
+                .track_scroll(&topics_scroll)
+                .children(topic_cards)
+                .into_any_element()
+        };
+
+        let left_panel = div()
+            .v_flex()
+            .w(px(260.0))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(t(locale, TextKey::TodoTopics)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("({topic_count})")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("todo-add-topic-{cell_id}").into()))
+                            .flex_shrink_0()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded_md()
+                            .bg(theme.primary)
+                            .h_flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.todo_create_blank_topic(cell_id, window, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(ICON_PLUS)
+                                    .size(px(13.0))
+                                    .text_color(theme.primary_foreground),
+                            ),
+                    ),
+            )
+            .child(topics_body);
+
+        let selected_topic = selected_topic_id
+            .as_deref()
+            .and_then(|sid| panel.topics.iter().find(|t| t.id == sid));
+
+        let right_panel: AnyElement = if let Some(topic) = selected_topic {
+            let sid = topic.id.clone();
+            let topic_title = topic.title.clone();
+            let (completed, total, percent) = panel.topic_stats(&sid);
+
+            let mut task_rows: Vec<AnyElement> = Vec::new();
+            for task in panel
+                .tasks
+                .iter()
+                .filter(|t| t.topic_id == sid && t.parent_task_id.is_none())
+            {
+                let task_id = task.id.clone();
+                let task_id_collapse = task_id.clone();
+                let task_id_check = task_id.clone();
+                let task_id_add_sub = task_id.clone();
+                let task_id_rename = task_id.clone();
+                let task_id_delete = task_id.clone();
+                let is_done = task.completed;
+                let is_editing = editing_task_id.as_deref() == Some(task_id.as_str());
+
+                let subtasks: Vec<&TodoTask> = panel
+                    .tasks
+                    .iter()
+                    .filter(|t| t.parent_task_id.as_deref() == Some(task_id.as_str()))
+                    .collect();
+                let sub_total = subtasks.len();
+                let sub_done = subtasks.iter().filter(|s| s.completed).count();
+                let is_collapsed = collapsed_task_ids.contains(&task_id);
+                let is_adding_sub = adding_subtask_for.as_deref() == Some(task_id.as_str());
+
+                let checkbox_el = if is_done {
+                    div()
+                        .id(ElementId::Name(
+                            format!("todo-task-check-{task_id_check}").into(),
+                        ))
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(theme.primary)
+                        .h_flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.todo_toggle_task(cell_id, task_id_check.clone(), cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(ICON_CHECK)
+                                .size(px(12.0))
+                                .text_color(theme.primary_foreground),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(ElementId::Name(
+                            format!("todo-task-check-{task_id_check}").into(),
+                        ))
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.muted_foreground)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(theme.primary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.todo_toggle_task(cell_id, task_id_check.clone(), cx);
+                        }))
+                        .into_any_element()
+                };
+
+                let task_title_el: AnyElement = if is_editing {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&edit_task_input).small())
+                        .into_any_element()
+                } else {
+                    let mut text_div = div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(if is_done {
+                            theme.muted_foreground
+                        } else {
+                            theme.foreground
+                        })
+                        .child(task.title.clone());
+                    if is_done {
+                        text_div = text_div.line_through();
+                    }
+                    text_div.into_any_element()
+                };
+
+                let mut row = div()
+                    .id(ElementId::Name(format!("todo-task-row-{task_id}").into()))
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .hover(|s| s.bg(theme.secondary.opacity(0.6)))
+                    .child(checkbox_el)
+                    .child(task_title_el);
+
+                if sub_total > 0 {
+                    row = row
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{sub_done}/{sub_total}")),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("todo-task-collapse-{task_id_collapse}").into(),
+                                ))
+                                .p_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.secondary))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(p) = this.todo_panels.get_mut(&cell_id) {
+                                        if !p.collapsed_task_ids.remove(&task_id_collapse) {
+                                            p.collapsed_task_ids
+                                                .insert(task_id_collapse.clone());
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg()
+                                        .path(if is_collapsed {
+                                            ICON_CHEVRON_RIGHT
+                                        } else {
+                                            ICON_CHEVRON_DOWN
+                                        })
+                                        .size(px(14.0))
+                                        .text_color(theme.muted_foreground),
+                                ),
+                        );
+                }
+
+                row = row.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("todo-subtask-add-{task_id_add_sub}").into(),
+                                ))
+                                .p_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.secondary))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.todo_start_add_subtask(
+                                        cell_id,
+                                        task_id_add_sub.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    svg()
+                                        .path(ICON_PLUS)
+                                        .size(px(13.0))
+                                        .text_color(theme.muted_foreground),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("todo-task-rename-{task_id_rename}").into(),
+                                ))
+                                .p_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.secondary))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.todo_start_rename_task(
+                                        cell_id,
+                                        task_id_rename.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    svg()
+                                        .path(ICON_PENCIL_OUTLINE)
+                                        .size(px(13.0))
+                                        .text_color(theme.muted_foreground),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("todo-task-delete-{task_id_delete}").into(),
+                                ))
+                                .p_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.secondary))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.todo_delete_task(
+                                        cell_id,
+                                        task_id_delete.clone(),
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    svg()
+                                        .path(ICON_TRASH_CAN_OUTLINE)
+                                        .size(px(13.0))
+                                        .text_color(theme.muted_foreground),
+                                ),
+                        ),
+                );
+
+                let show_children = (sub_total > 0 && !is_collapsed) || is_adding_sub;
+                if show_children {
+                    let mut child_elements: Vec<AnyElement> =
+                        Vec::with_capacity(sub_total + usize::from(is_adding_sub));
+
+                    if !is_collapsed {
+                        for sub in subtasks {
+                            let sub_id = sub.id.clone();
+                            let sub_id_check = sub_id.clone();
+                            let sub_id_rename = sub_id.clone();
+                            let sub_id_delete = sub_id.clone();
+                            let sub_done = sub.completed;
+                            let sub_editing =
+                                editing_task_id.as_deref() == Some(sub_id.as_str());
+
+                            let sub_check = if sub_done {
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("todo-subtask-check-{sub_id_check}").into(),
+                                    ))
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(theme.primary)
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.todo_toggle_task(
+                                            cell_id,
+                                            sub_id_check.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_CHECK)
+                                            .size(px(10.0))
+                                            .text_color(theme.primary_foreground),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("todo-subtask-check-{sub_id_check}").into(),
+                                    ))
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme.muted_foreground)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(theme.primary))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.todo_toggle_task(
+                                            cell_id,
+                                            sub_id_check.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .into_any_element()
+                            };
+
+                            let sub_title_el: AnyElement = if sub_editing {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&edit_task_input).small())
+                                    .into_any_element()
+                            } else {
+                                let mut text_div = div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(if sub_done {
+                                        theme.muted_foreground
+                                    } else {
+                                        theme.foreground
+                                    })
+                                    .child(sub.title.clone());
+                                if sub_done {
+                                    text_div = text_div.line_through();
+                                }
+                                text_div.into_any_element()
+                            };
+
+                            child_elements.push(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("todo-subtask-row-{sub_id}").into(),
+                                    ))
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .hover(|s| s.bg(theme.secondary.opacity(0.45)))
+                                    .child(sub_check)
+                                    .child(sub_title_el)
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!(
+                                                            "todo-subtask-rename-{sub_id_rename}"
+                                                        )
+                                                        .into(),
+                                                    ))
+                                                    .p_0p5()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme.secondary))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.todo_start_rename_task(
+                                                                cell_id,
+                                                                sub_id_rename.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        svg()
+                                                            .path(ICON_PENCIL_OUTLINE)
+                                                            .size(px(12.0))
+                                                            .text_color(theme.muted_foreground),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!(
+                                                            "todo-subtask-delete-{sub_id_delete}"
+                                                        )
+                                                        .into(),
+                                                    ))
+                                                    .p_0p5()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme.secondary))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.todo_delete_task(
+                                                                cell_id,
+                                                                sub_id_delete.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        svg()
+                                                            .path(ICON_TRASH_CAN_OUTLINE)
+                                                            .size(px(12.0))
+                                                            .text_color(theme.muted_foreground),
+                                                    ),
+                                            ),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+
+                    if is_adding_sub {
+                        child_elements.push(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&new_subtask_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("todo-subtask-confirm-{task_id}").into(),
+                                        ))
+                                        .flex_shrink_0()
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded_md()
+                                        .bg(theme.primary)
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.todo_create_subtask(cell_id, window, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(ICON_PLUS)
+                                                .size(px(13.0))
+                                                .text_color(theme.primary_foreground),
+                                        ),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+
+                    task_rows.push(
+                        div()
+                            .v_flex()
+                            .w_full()
+                            .child(row)
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap_0p5()
+                                    .pl_4()
+                                    .ml_3()
+                                    .border_l_1()
+                                    .border_color(theme.border)
+                                    .children(child_elements),
+                            )
+                            .into_any_element(),
+                    );
+                } else {
+                    task_rows.push(row.into_any_element());
+                }
+            }
+
+            let mut header_bar_fill = div().h_full().rounded_full().bg(theme.primary);
+            header_bar_fill.style().size.width = Some(relative(percent as f32 / 100.0).into());
+
+            let tasks_list: AnyElement = if task_rows.is_empty() {
+                div()
+                    .flex_1()
+                    .py_6()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(t(locale, TextKey::TodoEmptyTasks))
+                    .into_any_element()
+            } else {
+                div()
+                    .id(ElementId::Name(format!("todo-tasks-scroll-{cell_id}").into()))
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_1()
+                    .overflow_y_scroll()
+                    .track_scroll(&tasks_scroll)
+                    .children(task_rows)
+                    .into_any_element()
+            };
+
+            div()
+                .v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .min_h_0()
+                .px_5()
+                .py_4()
+                .gap_3()
+                .bg(theme.background)
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_baseline()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(topic_title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!(
+                                            "{completed}/{total} {} · {percent}%",
+                                            t(locale, TextKey::TodoTasksLabel)
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(theme.border)
+                                .overflow_hidden()
+                                .child(header_bar_fill),
+                        ),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&new_task_input).small()),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("todo-add-task-{cell_id}").into()))
+                                .flex_shrink_0()
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded_md()
+                                .bg(theme.primary)
+                                .h_flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.todo_create_task(cell_id, window, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(ICON_PLUS)
+                                        .size(px(14.0))
+                                        .text_color(theme.primary_foreground),
+                                ),
+                        ),
+                )
+                .child(tasks_list)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .h_full()
+                .h_flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.background)
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(t(locale, TextKey::TodoSelectTopic))
+                .into_any_element()
+        };
+
+        div()
+            .h_flex()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .overflow_hidden()
+            .child(left_panel)
+            .child(right_panel)
             .into_any_element()
     }
 
@@ -21007,6 +23023,7 @@ impl TilingGridView {
             Some(ToolTab::MediaPdfViewer { path }) => {
                 self.render_media_viewer_body(cell_id, path, window, cx)
             }
+            Some(ToolTab::Todo) => self.render_todo_body(cell_id, window, cx),
             None => div()
                 .flex_1()
                 .p_4()
@@ -28321,15 +30338,86 @@ impl Render for TilingGridView {
                             })
                             .collect()
                     }
-                    MongoDropdownKind::EditFieldType(row_idx) => {
-                        let r_idx = *row_idx;
+                    MongoDropdownKind::SqlPageSize => [20usize, 50, 100, 250, 500]
+                        .into_iter()
+                        .map(|sz| {
+                            div()
+                                .id(ElementId::Name(format!("db-dd-ps-{cell_id}-{sz}").into()))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_item_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let sql_opt = if let Some(p) =
+                                        this.database_panels.get_mut(&cell_id)
+                                        && let Some(t) =
+                                            p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                    {
+                                        t.page_size = sz;
+                                        t.page_index = 0;
+                                        t.result_scroll.set_offset(point(px(0.0), px(0.0)));
+                                        Some(t.sql_input.read(cx).value().to_string())
+                                    } else {
+                                        None
+                                    };
+                                    this.mongo_dropdown_menu = None;
+                                    if let Some(q) = sql_opt {
+                                        this.run_database_query(cell_id, Some(tab_id), q, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(sz.to_string())
+                                .into_any_element()
+                        })
+                        .collect(),
+                    MongoDropdownKind::PageSize => [20i64, 50, 100, 250, 500]
+                        .into_iter()
+                        .map(|sz| {
+                            div()
+                                .id(ElementId::Name(format!("mg-dd-ps-{cell_id}-{sz}").into()))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_item_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(p) = this.database_panels.get_mut(&cell_id)
+                                        && let Some(t) =
+                                            p.table_tabs.iter_mut().find(|t| t.id == tab_id)
+                                        && let Some(m) = t.mongo.as_mut()
+                                    {
+                                        m.page_size = sz;
+                                        m.page_index = 0;
+                                        t.result_scroll.set_offset(point(px(0.0), px(0.0)));
+                                    }
+                                    this.mongo_dropdown_menu = None;
+                                    this.run_mongo_find_query(cell_id, tab_id, cx);
+                                }))
+                                .child(sz.to_string())
+                                .into_any_element()
+                        })
+                        .collect(),
+                    MongoDropdownKind::EditFieldType(row_path) => {
+                        let path_key = row_path
+                            .iter()
+                            .map(|i| i.to_string())
+                            .collect::<Vec<_>>()
+                            .join("-");
                         MongoFieldType::ALL
                             .iter()
                             .copied()
                             .map(|ft| {
+                                let p_for_click = row_path.clone();
                                 div()
                                     .id(ElementId::Name(
-                                        format!("mg-dd-ft-{cell_id}-{r_idx}-{}", ft.label()).into(),
+                                        format!("mg-dd-ft-{cell_id}-{path_key}-{}", ft.label())
+                                            .into(),
                                     ))
                                     .px_2()
                                     .py_1()
@@ -28348,16 +30436,21 @@ impl Render for TilingGridView {
                                             && let Some(d) = m.draft.as_mut()
                                             && let MongoDocumentDraftMode::Edit { rows, .. } =
                                                 &mut d.mode
-                                            && let Some(row) = rows.get_mut(r_idx)
+                                            && let Some(row) =
+                                                mongo_edit_row_mut(rows, &p_for_click)
                                         {
                                             row.field_type = ft;
                                             if ft == MongoFieldType::Boolean {
+                                                row.children.clear();
                                                 set_val =
                                                     Some((row.value_input.clone(), "false"));
-                                            } else if ft == MongoFieldType::Object {
-                                                set_val = Some((row.value_input.clone(), "{}"));
-                                            } else if ft == MongoFieldType::Array {
-                                                set_val = Some((row.value_input.clone(), "[]"));
+                                            } else if matches!(
+                                                ft,
+                                                MongoFieldType::Object | MongoFieldType::Array
+                                            ) {
+                                                row.expanded = true;
+                                            } else {
+                                                row.children.clear();
                                             }
                                         }
                                         if let Some((input, default_str)) = set_val {
@@ -28414,7 +30507,9 @@ impl Render for TilingGridView {
                                                     m.projections.get(i).map(|r| r.field_input.clone())
                                                 }
                                                 MongoDropdownKind::FilterOperator(_)
-                                                | MongoDropdownKind::EditFieldType(_) => None,
+                                                | MongoDropdownKind::EditFieldType(_)
+                                                | MongoDropdownKind::PageSize
+                                                | MongoDropdownKind::SqlPageSize => None,
                                             });
                                         if let Some(input) = input_opt {
                                             let val = fname_set.clone();
@@ -28432,15 +30527,28 @@ impl Render for TilingGridView {
                     }
                 };
                 let vp = window.viewport_size();
-                let menu_w = px(170.0);
+                let is_page_size = matches!(
+                    kind,
+                    MongoDropdownKind::PageSize | MongoDropdownKind::SqlPageSize
+                );
+                let menu_w = if is_page_size { px(76.0) } else { px(170.0) };
                 let menu_h = px(260.0);
-                let clamped_x = pos
-                    .x
+                let est_h = px(((items.len() as f32) * 26.0 + 12.0).min(260.0));
+                let raw_x = if is_page_size {
+                    pos.x - px(28.0)
+                } else {
+                    pos.x
+                };
+                let clamped_x = raw_x
                     .min((vp.width - menu_w - px(8.0)).max(px(8.0)))
                     .max(px(8.0));
-                let clamped_y = (pos.y + px(4.0))
-                    .min((vp.height - menu_h - px(8.0)).max(px(8.0)))
-                    .max(px(8.0));
+                let clamped_y = if is_page_size {
+                    (pos.y - est_h - px(14.0)).max(px(8.0))
+                } else {
+                    (pos.y + px(4.0))
+                        .min((vp.height - est_h - px(8.0)).max(px(8.0)))
+                        .max(px(8.0))
+                };
                 div()
                     .id("mg-dropdown-backdrop")
                     .occlude()
@@ -31090,6 +33198,121 @@ impl Render for TilingGridView {
                     .into_any_element()
             });
 
+        let todo_delete_confirm_overlay: Option<AnyElement> =
+            self.todo_delete_confirm.as_ref().map(|confirm| {
+                let cell_id = confirm.cell_id;
+                let topic_id = confirm.topic_id.clone();
+                let topic_title = confirm.topic_title.clone();
+                let task_count = confirm.task_count;
+                let is_es = self.state.locale == Locale::Es;
+                let title = if is_es {
+                    "Eliminar nota"
+                } else {
+                    "Delete note"
+                };
+                let display_name = if topic_title.is_empty() {
+                    if is_es { "sin título" } else { "untitled" }
+                } else {
+                    topic_title.as_str()
+                };
+                let prompt = if is_es {
+                    if task_count > 0 {
+                        format!(
+                            "¿Deseas eliminar la nota \"{display_name}\"? Se eliminarán también {task_count} tarea(s)."
+                        )
+                    } else {
+                        format!("¿Deseas eliminar la nota \"{display_name}\"?")
+                    }
+                } else if task_count > 0 {
+                    format!(
+                        "Do you want to delete the note \"{display_name}\"? {task_count} task(s) will also be deleted."
+                    )
+                } else {
+                    format!("Do you want to delete the note \"{display_name}\"?")
+                };
+
+                div()
+                    .id("todo-del-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.todo_delete_confirm = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("todo-del-modal")
+                            .occlude()
+                            .v_flex()
+                            .w(px(380.0))
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(prompt),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("todo-del-cancel")
+                                            .small()
+                                            .ghost()
+                                            .label(if is_es { "Cancelar" } else { "Cancel" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.todo_delete_confirm = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("todo-del-confirm")
+                                            .small()
+                                            .danger()
+                                            .label(if is_es { "Eliminar" } else { "Delete" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.todo_delete_confirm = None;
+                                                this.todo_delete_topic(
+                                                    cell_id,
+                                                    topic_id.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
         let docker_delete_confirm_overlay: Option<AnyElement> =
             self.docker_delete_confirm.as_ref().map(|confirm| {
                 let cell_id = confirm.cell_id;
@@ -31882,6 +34105,9 @@ impl Render for TilingGridView {
                 if this.docker_delete_confirm.take().is_some() {
                     changed = true;
                 }
+                if this.todo_delete_confirm.take().is_some() {
+                    changed = true;
+                }
                 if this.database_context_menu.take().is_some() {
                     changed = true;
                 }
@@ -32092,6 +34318,7 @@ impl Render for TilingGridView {
                 el.child(overlay)
             })
             .when_some(docker_delete_confirm_overlay, |el, overlay| el.child(overlay))
+            .when_some(todo_delete_confirm_overlay, |el, overlay| el.child(overlay))
             .when_some(git_repo_menu_overlay, |el, overlay| el.child(overlay))
             .when_some(git_clone_modal_overlay, |el, overlay| el.child(overlay))
     }

@@ -164,6 +164,7 @@ pub struct MongoFindSpec {
     pub filters: Vec<MongoFilterCondition>,
     pub sort: Vec<MongoSortSpec>,
     pub hidden_fields: Vec<String>,
+    pub skip: u64,
     pub limit: i64,
 }
 
@@ -174,7 +175,8 @@ impl Default for MongoFindSpec {
             filters: Vec::new(),
             sort: Vec::new(),
             hidden_fields: Vec::new(),
-            limit: 50,
+            skip: 0,
+            limit: 100,
         }
     }
 }
@@ -214,6 +216,8 @@ pub struct MongoQueryResult {
     pub filter_preview: String,
     pub elapsed_ms: u64,
     pub truncated: bool,
+    pub total_count: u64,
+    pub skip: u64,
 }
 
 fn escape_regex(input: &str) -> String {
@@ -781,6 +785,110 @@ pub fn build_extjson_from_fields(fields: &[(String, MongoFieldType, String)]) ->
         .with_context(|| "No se pudo serializar el documento a JSON")
 }
 
+/// Especificación recursiva de un campo editable (incluye `Object` y `Array` anidados).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MongoEditFieldSpec {
+    pub key: String,
+    pub field_type: MongoFieldType,
+    pub value: String,
+    pub children: Vec<MongoEditFieldSpec>,
+}
+
+fn mongo_field_spec_to_json(spec: &MongoEditFieldSpec, label: &str) -> Result<JsonValue> {
+    let trimmed = spec.value.trim();
+    match spec.field_type {
+        MongoFieldType::String => Ok(JsonValue::String(spec.value.clone())),
+        MongoFieldType::ObjectId => {
+            if !is_hex_24(trimmed) {
+                anyhow::bail!("'{label}': ObjectId inválido (deben ser 24 caracteres hex)");
+            }
+            let mut m = serde_json::Map::new();
+            m.insert("$oid".into(), JsonValue::String(trimmed.to_string()));
+            Ok(JsonValue::Object(m))
+        }
+        MongoFieldType::Int32 => {
+            let n = i32::from_str(trimmed)
+                .with_context(|| format!("'{label}': Int32 inválido ('{trimmed}')"))?;
+            Ok(JsonValue::Number(n.into()))
+        }
+        MongoFieldType::Int64 => {
+            let n = i64::from_str(trimmed)
+                .with_context(|| format!("'{label}': Int64 inválido ('{trimmed}')"))?;
+            Ok(JsonValue::Number(n.into()))
+        }
+        MongoFieldType::Double => {
+            let f = f64::from_str(trimmed)
+                .with_context(|| format!("'{label}': Double inválido ('{trimmed}')"))?;
+            let num = serde_json::Number::from_f64(f)
+                .ok_or_else(|| anyhow::anyhow!("'{label}': el número debe ser finito"))?;
+            Ok(JsonValue::Number(num))
+        }
+        MongoFieldType::Decimal128 => {
+            if trimmed.is_empty() {
+                anyhow::bail!("'{label}': Decimal128 no puede estar vacío");
+            }
+            let mut m = serde_json::Map::new();
+            m.insert("$numberDecimal".into(), JsonValue::String(trimmed.to_string()));
+            Ok(JsonValue::Object(m))
+        }
+        MongoFieldType::Boolean => {
+            if trimmed.eq_ignore_ascii_case("true") {
+                Ok(JsonValue::Bool(true))
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                Ok(JsonValue::Bool(false))
+            } else {
+                anyhow::bail!("'{label}': Boolean debe ser 'true' o 'false'");
+            }
+        }
+        MongoFieldType::Date => {
+            let dt = chrono::DateTime::parse_from_rfc3339(trimmed)
+                .with_context(|| format!("'{label}': fecha ISO-8601 inválida ('{trimmed}')"))?;
+            let mut m = serde_json::Map::new();
+            m.insert("$date".into(), JsonValue::String(dt.to_rfc3339()));
+            Ok(JsonValue::Object(m))
+        }
+        MongoFieldType::Null => Ok(JsonValue::Null),
+        MongoFieldType::Object => {
+            let mut map = serde_json::Map::new();
+            for child in &spec.children {
+                let k = child.key.trim();
+                if k.is_empty() {
+                    anyhow::bail!("El nombre del campo no puede estar vacío");
+                }
+                let child_label = if label.is_empty() {
+                    k.to_string()
+                } else {
+                    format!("{label}.{k}")
+                };
+                map.insert(k.to_string(), mongo_field_spec_to_json(child, &child_label)?);
+            }
+            Ok(JsonValue::Object(map))
+        }
+        MongoFieldType::Array => {
+            let mut arr = Vec::with_capacity(spec.children.len());
+            for (idx, child) in spec.children.iter().enumerate() {
+                let child_label = format!("{label}[{idx}]");
+                arr.push(mongo_field_spec_to_json(child, &child_label)?);
+            }
+            Ok(JsonValue::Array(arr))
+        }
+    }
+}
+
+/// Serializa un árbol recursivo de campos editados a Relaxed Extended JSON válido para MongoDB.
+pub fn build_extjson_from_field_tree(fields: &[MongoEditFieldSpec]) -> Result<String> {
+    let mut map = serde_json::Map::new();
+    for spec in fields {
+        let k = spec.key.trim();
+        if k.is_empty() {
+            anyhow::bail!("El nombre del campo no puede estar vacío");
+        }
+        map.insert(k.to_string(), mongo_field_spec_to_json(spec, k)?);
+    }
+    serde_json::to_string(&JsonValue::Object(map))
+        .with_context(|| "No se pudo serializar el documento a JSON")
+}
+
 /// Recolecta rutas de campos (incluyendo subdocumentos con notación de punto hasta profundidad 3).
 pub fn collect_field_paths(
     doc: &Document,
@@ -1043,5 +1151,72 @@ mod tests {
         )])
         .unwrap_err();
         assert!(err.to_string().contains("ObjectId"));
+    }
+
+    #[test]
+    fn build_extjson_from_field_tree_handles_nested_arrays_and_objects() {
+        let tree = vec![
+            MongoEditFieldSpec {
+                key: "products".into(),
+                field_type: MongoFieldType::Array,
+                value: String::new(),
+                children: vec![MongoEditFieldSpec {
+                    key: "0".into(),
+                    field_type: MongoFieldType::Object,
+                    value: String::new(),
+                    children: vec![
+                        MongoEditFieldSpec {
+                            key: "_id".into(),
+                            field_type: MongoFieldType::ObjectId,
+                            value: "53ec4c25b648ca0c1e8d5e0e".into(),
+                            children: Vec::new(),
+                        },
+                        MongoEditFieldSpec {
+                            key: "name".into(),
+                            field_type: MongoFieldType::String,
+                            value: "coca cola".into(),
+                            children: Vec::new(),
+                        },
+                        MongoEditFieldSpec {
+                            key: "price".into(),
+                            field_type: MongoFieldType::Double,
+                            value: "28.5".into(),
+                            children: Vec::new(),
+                        },
+                    ],
+                }],
+            },
+            MongoEditFieldSpec {
+                key: "tags".into(),
+                field_type: MongoFieldType::Array,
+                value: String::new(),
+                children: vec![
+                    MongoEditFieldSpec {
+                        key: "0".into(),
+                        field_type: MongoFieldType::String,
+                        value: "drink".into(),
+                        children: Vec::new(),
+                    },
+                    MongoEditFieldSpec {
+                        key: "1".into(),
+                        field_type: MongoFieldType::Int32,
+                        value: "2".into(),
+                        children: Vec::new(),
+                    },
+                ],
+            },
+        ];
+        let json = build_extjson_from_field_tree(&tree).unwrap();
+        let doc = parse_extjson_document(&json).unwrap();
+        let products = doc.get_array("products").unwrap();
+        assert_eq!(products.len(), 1);
+        let p0 = products[0].as_document().unwrap();
+        assert!(matches!(p0.get("_id").unwrap(), Bson::ObjectId(_)));
+        assert_eq!(p0.get_str("name").unwrap(), "coca cola");
+        assert_eq!(p0.get_f64("price").unwrap(), 28.5);
+        let tags = doc.get_array("tags").unwrap();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].as_str().unwrap(), "drink");
+        assert_eq!(tags[1].as_i32().unwrap(), 2);
     }
 }

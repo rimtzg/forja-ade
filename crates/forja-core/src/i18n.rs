@@ -93,6 +93,15 @@ pub enum TextKey {
     ToolDocker,
     ToolMobile,
     ToolMediaPdf,
+    ToolTodo,
+    TodoTopics,
+    TodoNewTopicPlaceholder,
+    TodoNewTaskPlaceholder,
+    TodoNewSubtaskPlaceholder,
+    TodoEmptyTopics,
+    TodoSelectTopic,
+    TodoEmptyTasks,
+    TodoTasksLabel,
     StatusLayoutLoaded,
     StatusDetachedWindow,
     StatusLayoutReset,
@@ -263,6 +272,33 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ToolMediaPdf) => "Media / PDF Viewer",
         (Locale::Es, TextKey::ToolMediaPdf) => "Visor Media / PDF",
+
+        (Locale::En, TextKey::ToolTodo) => "TODO",
+        (Locale::Es, TextKey::ToolTodo) => "TODO",
+
+        (Locale::En, TextKey::TodoTopics) => "Notes",
+        (Locale::Es, TextKey::TodoTopics) => "Notas",
+
+        (Locale::En, TextKey::TodoNewTopicPlaceholder) => "New note...",
+        (Locale::Es, TextKey::TodoNewTopicPlaceholder) => "Nueva nota...",
+
+        (Locale::En, TextKey::TodoNewTaskPlaceholder) => "Add a task...",
+        (Locale::Es, TextKey::TodoNewTaskPlaceholder) => "Agregar una tarea...",
+
+        (Locale::En, TextKey::TodoNewSubtaskPlaceholder) => "Add a subtask...",
+        (Locale::Es, TextKey::TodoNewSubtaskPlaceholder) => "Agregar una subtarea...",
+
+        (Locale::En, TextKey::TodoEmptyTopics) => "No notes yet. Create one to get started.",
+        (Locale::Es, TextKey::TodoEmptyTopics) => "Aún no hay notas. Crea una para comenzar.",
+
+        (Locale::En, TextKey::TodoSelectTopic) => "Select or create a note on the left",
+        (Locale::Es, TextKey::TodoSelectTopic) => "Selecciona o crea una nota a la izquierda",
+
+        (Locale::En, TextKey::TodoEmptyTasks) => "No tasks in this note yet.",
+        (Locale::Es, TextKey::TodoEmptyTasks) => "Aún no hay tareas en esta nota.",
+
+        (Locale::En, TextKey::TodoTasksLabel) => "tasks",
+        (Locale::Es, TextKey::TodoTasksLabel) => "tareas",
 
         (Locale::En, TextKey::StatusLayoutLoaded) => "Layout loaded from SQLite",
         (Locale::Es, TextKey::StatusLayoutLoaded) => "Layout cargado desde SQLite",
